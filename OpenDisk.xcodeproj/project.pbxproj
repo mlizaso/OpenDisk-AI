@@ -1,0 +1,793 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1A5E86EE3011253B0056F96E /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 1A5E86ED3011253B0056F96E /* Sparkle */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		1AE9EC032E67533D00E04C69 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1AE9EBEC2E67533B00E04C69 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 1AE9EBF32E67533B00E04C69;
+			remoteInfo = OpenDisk;
+		};
+		1AE9EC0D2E67533D00E04C69 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1AE9EBEC2E67533B00E04C69 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 1AE9EBF32E67533B00E04C69;
+			remoteInfo = OpenDisk;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		1AE9EBF42E67533B00E04C69 /* OpenDisk.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenDisk.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1AE9EC022E67533D00E04C69 /* OpenDiskTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenDiskTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		1AE9EC0C2E67533D00E04C69 /* OpenDiskUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenDiskUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AAAA0000000000000000A008 /* OpenDisk MAS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "OpenDisk MAS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		CA7A00000000000000000001 /* Exceptions for "OpenDisk" folder in "OpenDisk" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Services/Scanning/CatalogScanner.swift,
+				Services/Scanning/SystemInterop/SearchFS.swift,
+			);
+			target = 1AE9EBF32E67533B00E04C69 /* OpenDisk */;
+		};
+		CA7A00000000000000000002 /* Exceptions for "OpenDisk" folder in "OpenDisk MAS" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Services/Scanning/CatalogScanner.swift,
+				Services/Scanning/SystemInterop/SearchFS.swift,
+			);
+			target = AAAA0000000000000000A001 /* OpenDisk MAS */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		1AE9EBF62E67533B00E04C69 /* OpenDisk */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				CA7A00000000000000000001 /* Exceptions for "OpenDisk" folder in "OpenDisk" target */,
+				CA7A00000000000000000002 /* Exceptions for "OpenDisk" folder in "OpenDisk MAS" target */,
+			);
+			path = OpenDisk;
+			sourceTree = "<group>";
+		};
+		1AE9EC052E67533D00E04C69 /* OpenDiskTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = OpenDiskTests;
+			sourceTree = "<group>";
+		};
+		1AE9EC0F2E67533D00E04C69 /* OpenDiskUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = OpenDiskUITests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		1AE9EBF12E67533B00E04C69 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1A5E86EE3011253B0056F96E /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1AE9EBFF2E67533D00E04C69 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1AE9EC092E67533D00E04C69 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AAAA0000000000000000A003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1A5E86EC3011253B0056F96E /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		1AE9EBEB2E67533B00E04C69 = {
+			isa = PBXGroup;
+			children = (
+				1AE9EBF62E67533B00E04C69 /* OpenDisk */,
+				1AE9EC052E67533D00E04C69 /* OpenDiskTests */,
+				1AE9EC0F2E67533D00E04C69 /* OpenDiskUITests */,
+				1A5E86EC3011253B0056F96E /* Frameworks */,
+				1AE9EBF52E67533B00E04C69 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		1AE9EBF52E67533B00E04C69 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1AE9EBF42E67533B00E04C69 /* OpenDisk.app */,
+				1AE9EC022E67533D00E04C69 /* OpenDiskTests.xctest */,
+				1AE9EC0C2E67533D00E04C69 /* OpenDiskUITests.xctest */,
+				AAAA0000000000000000A008 /* OpenDisk MAS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		1AE9EBF32E67533B00E04C69 /* OpenDisk */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1AE9EC162E67533D00E04C69 /* Build configuration list for PBXNativeTarget "OpenDisk" */;
+			buildPhases = (
+				1AE9EBF02E67533B00E04C69 /* Sources */,
+				1AE9EBF12E67533B00E04C69 /* Frameworks */,
+				1AE9EBF22E67533B00E04C69 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				1AE9EBF62E67533B00E04C69 /* OpenDisk */,
+			);
+			name = OpenDisk;
+			packageProductDependencies = (
+				1A5E86ED3011253B0056F96E /* Sparkle */,
+			);
+			productName = OpenDisk;
+			productReference = 1AE9EBF42E67533B00E04C69 /* OpenDisk.app */;
+			productType = "com.apple.product-type.application";
+		};
+		1AE9EC012E67533D00E04C69 /* OpenDiskTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1AE9EC192E67533D00E04C69 /* Build configuration list for PBXNativeTarget "OpenDiskTests" */;
+			buildPhases = (
+				1AE9EBFE2E67533D00E04C69 /* Sources */,
+				1AE9EBFF2E67533D00E04C69 /* Frameworks */,
+				1AE9EC002E67533D00E04C69 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1AE9EC042E67533D00E04C69 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				1AE9EC052E67533D00E04C69 /* OpenDiskTests */,
+			);
+			name = OpenDiskTests;
+			packageProductDependencies = (
+			);
+			productName = OpenDiskTests;
+			productReference = 1AE9EC022E67533D00E04C69 /* OpenDiskTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		1AE9EC0B2E67533D00E04C69 /* OpenDiskUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1AE9EC1C2E67533D00E04C69 /* Build configuration list for PBXNativeTarget "OpenDiskUITests" */;
+			buildPhases = (
+				1AE9EC082E67533D00E04C69 /* Sources */,
+				1AE9EC092E67533D00E04C69 /* Frameworks */,
+				1AE9EC0A2E67533D00E04C69 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1AE9EC0E2E67533D00E04C69 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				1AE9EC0F2E67533D00E04C69 /* OpenDiskUITests */,
+			);
+			name = OpenDiskUITests;
+			packageProductDependencies = (
+			);
+			productName = OpenDiskUITests;
+			productReference = 1AE9EC0C2E67533D00E04C69 /* OpenDiskUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		AAAA0000000000000000A001 /* OpenDisk MAS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AAAA0000000000000000A005 /* Build configuration list for PBXNativeTarget "OpenDisk MAS" */;
+			buildPhases = (
+				AAAA0000000000000000A002 /* Sources */,
+				AAAA0000000000000000A003 /* Frameworks */,
+				AAAA0000000000000000A004 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				1AE9EBF62E67533B00E04C69 /* OpenDisk */,
+			);
+			name = "OpenDisk MAS";
+			packageProductDependencies = (
+			);
+			productName = "OpenDisk MAS";
+			productReference = AAAA0000000000000000A008 /* OpenDisk MAS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1AE9EBEC2E67533B00E04C69 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1640;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					1AE9EBF32E67533B00E04C69 = {
+						CreatedOnToolsVersion = 16.4;
+					};
+					1AE9EC012E67533D00E04C69 = {
+						CreatedOnToolsVersion = 16.4;
+						TestTargetID = 1AE9EBF32E67533B00E04C69;
+					};
+					1AE9EC0B2E67533D00E04C69 = {
+						CreatedOnToolsVersion = 16.4;
+						TestTargetID = 1AE9EBF32E67533B00E04C69;
+					};
+					AAAA0000000000000000A001 = {
+						CreatedOnToolsVersion = 16.4;
+					};
+				};
+			};
+			buildConfigurationList = 1AE9EBEF2E67533B00E04C69 /* Build configuration list for PBXProject "OpenDisk" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 1AE9EBEB2E67533B00E04C69;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				1A7D13B1300FF6A90016D506 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 1AE9EBF52E67533B00E04C69 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				1AE9EBF32E67533B00E04C69 /* OpenDisk */,
+				AAAA0000000000000000A001 /* OpenDisk MAS */,
+				1AE9EC012E67533D00E04C69 /* OpenDiskTests */,
+				1AE9EC0B2E67533D00E04C69 /* OpenDiskUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		1AE9EBF22E67533B00E04C69 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1AE9EC002E67533D00E04C69 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1AE9EC0A2E67533D00E04C69 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AAAA0000000000000000A004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1AE9EBF02E67533B00E04C69 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1AE9EBFE2E67533D00E04C69 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1AE9EC082E67533D00E04C69 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AAAA0000000000000000A002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1AE9EC042E67533D00E04C69 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 1AE9EBF32E67533B00E04C69 /* OpenDisk */;
+			targetProxy = 1AE9EC032E67533D00E04C69 /* PBXContainerItemProxy */;
+		};
+		1AE9EC0E2E67533D00E04C69 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 1AE9EBF32E67533B00E04C69 /* OpenDisk */;
+			targetProxy = 1AE9EC0D2E67533D00E04C69 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1AE9EC142E67533D00E04C69 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		1AE9EC152E67533D00E04C69 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		1AE9EC172E67533D00E04C69 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = OpenDisk;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = OpenDisk/Resources/OpenDisk.entitlements;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 17;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "OpenDisk-Info.plist";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.2.5;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		1AE9EC182E67533D00E04C69 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = OpenDisk;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_COVERAGE_MAPPING = NO;
+				CLANG_ENABLE_CODE_COVERAGE = NO;
+				CODE_SIGN_ENTITLEMENTS = OpenDisk/Resources/OpenDisk.entitlements;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 17;
+				DEAD_CODE_STRIPPING = YES;
+				DEPLOYMENT_POSTPROCESSING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				ENABLE_CODE_COVERAGE = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "OpenDisk-Info.plist";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LLVM_LTO = YES;
+				MARKETING_VERSION = 1.2.5;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = all;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		1AE9EC1A2E67533D00E04C69 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDisk.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDisk";
+			};
+			name = Debug;
+		};
+		1AE9EC1B2E67533D00E04C69 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDisk.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDisk";
+			};
+			name = Release;
+		};
+		1AE9EC1D2E67533D00E04C69 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TEST_TARGET_NAME = OpenDisk;
+			};
+			name = Debug;
+		};
+		1AE9EC1E2E67533D00E04C69 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TEST_TARGET_NAME = OpenDisk;
+			};
+			name = Release;
+		};
+		AAAA0000000000000000A006 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = OpenDisk;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "OpenDisk/Resources/OpenDisk-MAS.entitlements";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 17;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = OpenDisk;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.2.5;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		AAAA0000000000000000A007 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = OpenDisk;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_COVERAGE_MAPPING = NO;
+				CLANG_ENABLE_CODE_COVERAGE = NO;
+				CODE_SIGN_ENTITLEMENTS = "OpenDisk/Resources/OpenDisk-MAS.entitlements";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 17;
+				DEAD_CODE_STRIPPING = YES;
+				DEPLOYMENT_POSTPROCESSING = YES;
+				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				ENABLE_CODE_COVERAGE = NO;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = OpenDisk;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LLVM_LTO = YES;
+				MARKETING_VERSION = 1.2.5;
+				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = all;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1AE9EBEF2E67533B00E04C69 /* Build configuration list for PBXProject "OpenDisk" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1AE9EC142E67533D00E04C69 /* Debug */,
+				1AE9EC152E67533D00E04C69 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1AE9EC162E67533D00E04C69 /* Build configuration list for PBXNativeTarget "OpenDisk" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1AE9EC172E67533D00E04C69 /* Debug */,
+				1AE9EC182E67533D00E04C69 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1AE9EC192E67533D00E04C69 /* Build configuration list for PBXNativeTarget "OpenDiskTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1AE9EC1A2E67533D00E04C69 /* Debug */,
+				1AE9EC1B2E67533D00E04C69 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1AE9EC1C2E67533D00E04C69 /* Build configuration list for PBXNativeTarget "OpenDiskUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1AE9EC1D2E67533D00E04C69 /* Debug */,
+				1AE9EC1E2E67533D00E04C69 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AAAA0000000000000000A005 /* Build configuration list for PBXNativeTarget "OpenDisk MAS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AAAA0000000000000000A006 /* Debug */,
+				AAAA0000000000000000A007 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		1A7D13B1300FF6A90016D506 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.9.4;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		1A5E86ED3011253B0056F96E /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 1A7D13B1300FF6A90016D506 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 1AE9EBEC2E67533B00E04C69 /* Project object */;
+}

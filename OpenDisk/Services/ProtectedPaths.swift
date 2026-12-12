@@ -9,26 +9,30 @@ enum ProtectedPaths {
     ]
 
     static func reason(for path: String) -> String? {
-        let p = normalized(path)
+        let original = normalized(path)
+        let data = "/System/Volumes/Data"
+        let p = original.lowercased().hasPrefix(data.lowercased() + "/") ? String(original.dropFirst(data.count)) : original
 
         if p == "/" { return "is the disk root and can't be deleted" }
-        if systemRoots.contains(p) { return "is a macOS system folder and can't be deleted" }
+        if systemRoots.contains(where: { $0.caseInsensitiveCompare(p) == .orderedSame }) {
+            return "is a macOS system folder and can't be deleted"
+        }
 
         let home = normalized(UserHome.path)
-        if p == home { return "is your home folder and can't be deleted" }
-        if p == home + "/Library" { return "is your Library and can't be deleted" }
+        if p.caseInsensitiveCompare(home) == .orderedSame { return "is your home folder and can't be deleted" }
+        if p.caseInsensitiveCompare(home + "/Library") == .orderedSame { return "is your Library and can't be deleted" }
 
-        switch parent(of: p) {
-        case "/Users":          return "is a user account folder and can't be deleted"
-        case "/Volumes":        return "is a mounted volume and can't be deleted"
-        case "/System/Volumes": return "is a macOS system volume and can't be deleted"
+        switch parent(of: p).lowercased() {
+        case "/users":          return "is a user account folder and can't be deleted"
+        case "/volumes":        return "is a mounted volume and can't be deleted"
+        case "/system/volumes": return "is a macOS system volume and can't be deleted"
         default: break
         }
 
-        for root in systemRoots where root.hasPrefix(p + "/") {
+        for root in systemRoots where root.lowercased().hasPrefix(p.lowercased() + "/") {
             return "contains macOS system files and can't be deleted"
         }
-        if home.hasPrefix(p + "/") { return "contains your home folder and can't be deleted" }
+        if home.lowercased().hasPrefix(p.lowercased() + "/") { return "contains your home folder and can't be deleted" }
 
         return nil
     }

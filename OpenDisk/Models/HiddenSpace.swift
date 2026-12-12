@@ -27,16 +27,12 @@ enum CleanableCacheCatalog {
             Location(name: "Composer Cache", path: home + "/.composer/cache"),
             Location(name: "Xcode DerivedData", path: home + "/Library/Developer/Xcode/DerivedData"),
             Location(name: "Xcode iOS DeviceSupport", path: home + "/Library/Developer/Xcode/iOS DeviceSupport"),
-            Location(name: "Xcode Archives", path: home + "/Library/Developer/Xcode/Archives"),
             Location(name: "Playwright Browsers", path: home + "/.cache/ms-playwright"),
             Location(name: "Puppeteer Browsers", path: home + "/.cache/puppeteer"),
             Location(name: "Chrome Cache", path: home + "/Library/Caches/Google/Chrome"),
             Location(name: "Safari Cache", path: home + "/Library/Caches/com.apple.Safari"),
-            Location(name: "Hugging Face Cache", path: home + "/.cache/huggingface"),
-            Location(name: "PyTorch Hub Cache", path: home + "/.cache/torch"),
-            Location(name: "User Logs", path: home + "/Library/Logs"),
-            Location(name: "Trash", path: home + "/.Trash"),
-            Location(name: "System Caches", path: "/Library/Caches"),
+            Location(name: "Hugging Face Cache", path: home + "/.cache/huggingface/hub"),
+            Location(name: "PyTorch Hub Cache", path: home + "/.cache/torch/hub/checkpoints"),
         ]
     }
 }

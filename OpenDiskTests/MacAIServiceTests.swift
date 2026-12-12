@@ -1,0 +1,339 @@
+import Foundation
+import Testing
+@testable import OpenDisk
+
+@Suite("Mac AI cleanup")
+struct MacAIServiceTests {
+    private let old = Date(timeIntervalSince1970: 1_600_000_000)
+
+    private func withFixture(_ body: (URL, MacAIService) async throws -> Void) async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("MacAITests-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let service = MacAIService(home: root.path, temporaryDirectories: [root.path], deepRoots: [root.path]) { url in
+            try FileManager.default.moveItem(at: url, to: root.appendingPathComponent("Trashed"))
+        }
+        try await body(root, service)
+    }
+
+    @Test("Deep Scan finds relocated rules once, including owned, review-only and Git entries")
+    func deepRules() async throws {
+        try await withFixture { root, service in
+            let standard = try write(root, ".codex/sessions/rollout-2026-11-12.jsonl")
+            let history = try write(root, ".aider.chat.history.md")
+            let relocated = try write(root, "other/home/.codex/history.jsonl")
+            let backup = try write(root, "other/home/.codex/db-backups/backup.sqlite")
+            let git = try write(root, "project/nested/.claude/projects/one/session.jsonl")
+            try write(root, "project/.GiT/HEAD")
+            try write(root, "other/home/.codex/auth.json")
+            try write(root, "other/home/NOTES.md")
+            try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("alias"),
+                                                       withDestinationURL: root.appendingPathComponent("other"))
+            let normal = await service.scan()
+            #expect(Set(normal.items.map(\.path)) == [standard.path, history.path])
+            let report = await service.scan(deep: true)
+            #expect(report.warnings.isEmpty)
+            #expect(report.items.count == 5)
+            #expect(Set(report.items.map(\.path)) == [standard.path, history.path, relocated.path, backup.path, git.path])
+            for path in [git.path, backup.path] {
+                let item = try #require(report.items.first { $0.path == path })
+                #expect(item.protection != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+            let selected = try #require(report.items.first { $0.path == relocated.path })
+            #expect(selected.blockedReason == nil)
+            try await service.remove(selected)
+            #expect(!FileManager.default.fileExists(atPath: relocated.path))
+            #expect(FileManager.default.fileExists(atPath: standard.path))
+        }
+    }
+
+    @Test("Deep removal rechecks all ancestors for newly created repositories")
+    func deepAncestorChange() async throws {
+        try await withFixture { root, service in
+            let file = try write(root, "other/home/.codex/sessions/2026/session.jsonl")
+            let report = await service.scan(deep: true)
+            let selected = try #require(report.items.first { $0.path == file.path })
+            #expect(selected.blockedReason == nil)
+            try write(root, "other/.git")
+            await #expect(throws: (any Error).self) { try await service.remove(selected) }
+            #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    @Test("Heuristic scratch and rollout matches remain protected and do not overlap")
+    func possibleArtifacts() async throws {
+        try await withFixture { root, service in
+            let scratch = try write(root, "renamed/session/scratch/rollout-2025-01-01.jsonl")
+            try write(root, "renamed/session/worktrees/repo/file")
+            let agent = try write(root, "agent-job/run/scratch/file")
+            let claude = try write(root, "claude-501/data")
+            let rollout = try write(root, "archives/rollout-2025-03-17.jsonl")
+            try write(root, "unrelated/scratch/data")
+            try write(root, "archives/general.jsonl")
+            let normal = await service.scan()
+            #expect(normal.items.isEmpty)
+            let report = await service.scan(deep: true)
+            #expect(Set(report.items.map(\.path)) == [
+                scratch.deletingLastPathComponent().path, agent.deletingLastPathComponent().path,
+                claude.deletingLastPathComponent().path, rollout.path
+            ])
+            for item in report.items {
+                #expect(item.protection != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+        }
+    }
+
+    @Test("Custom tool homes use dedicated rules only and unavailable deep roots are reported")
+    func customHomes() async throws {
+        try await withFixture { root, _ in
+            let file = try write(root, "custom/sessions/archive.jsonl")
+            let cache = try write(root, "alternate/cache/one")
+            try write(root, "custom/auth.json")
+            try write(root, "alternate/settings.json")
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [], deepRoots: [root.path, root.path + "/absent"],
+                environment: ["CODEX_HOME": root.path + "/custom/", "CLAUDE_CONFIG_DIR": root.path + "/alternate"]
+            ) { _ in Issue.record("Custom tool homes must not be auto-cleaned.") }
+            let normal = await service.scan()
+            #expect(Set(normal.items.map(\.path)) == [file.path, cache.path])
+            #expect(normal.items.allSatisfy { $0.protection != nil })
+            let report = await service.scan(deep: true)
+            #expect(report.items.count == 2)
+            #expect(report.warnings.count == 1)
+        }
+    }
+
+    @Test("A custom root inside an existing scratch item cannot produce overlapping results")
+    func overlappingHomes() async throws {
+        try await withFixture { root, _ in
+            let custom = root.appendingPathComponent(".codex/tmp/run")
+            try write(custom, "sessions/rollout-2025-01-01.jsonl")
+            let credential = try write(custom, "auth.json")
+            try age(custom.appendingPathComponent("sessions"))
+            try age(custom)
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                environment: ["CODEX_HOME": custom.path]
+            ) { _ in Issue.record("Scan must not move files.") }
+            let report = await service.scan(deep: true)
+            #expect(report.items.map(\.path) == [custom.path])
+            let item = try #require(report.items.first)
+            #expect(item.protection != nil)
+            await #expect(throws: (any Error).self) { try await service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: credential.path))
+        }
+    }
+
+    @Test("A temporary directory used as an agent home never exposes all its children")
+    func temporaryToolHome() async throws {
+        try await withFixture { root, _ in
+            let custom = root.appendingPathComponent("tmp/codex")
+            try write(custom, "auth.json")
+            let history = try write(custom, "sessions/old.jsonl")
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [root.path + "/tmp"], deepRoots: [root.path],
+                environment: ["CODEX_HOME": custom.path]
+            ) { _ in Issue.record("Must not move a credential.") }
+            let report = await service.scan(deep: true)
+            #expect(report.items.map(\.path) == [history.path])
+        }
+    }
+
+    @Test("Splitting a session must never expose credentials beside worktrees")
+    func reservedSession() async throws {
+        try await withFixture { root, _ in
+            let agent = root.appendingPathComponent("apptec-agent/run")
+            let credential = try write(agent, "auth.json")
+            try write(agent, "worktrees/file")
+            try write(agent, "scratch/data")
+            try age(agent.appendingPathComponent("worktrees"))
+            try age(agent.appendingPathComponent("scratch"))
+            try age(agent)
+            for environment in [[:], ["CODEX_HOME": agent.path]] {
+                let service = MacAIService(home: root.path, temporaryDirectories: [root.path],
+                                           deepRoots: [root.path], environment: environment) { _ in
+                    Issue.record("A configured home cannot be removed.")
+                }
+                let report = await service.scan(deep: true)
+                #expect(!report.items.contains { $0.path == credential.path })
+                if !environment.isEmpty {
+                    let item = try #require(report.items.first)
+                    #expect(item.protection != nil)
+                    await #expect(throws: (any Error).self) { try await service.remove(item) }
+                }
+            }
+        }
+    }
+
+    @Test("Temporary credentials stay protected without inherited environment variables")
+    func orphanedCredentials() async throws {
+        try await withFixture { root, service in
+            let credential = try write(root, "codex/auth.json")
+            let nested = try write(root, "claude/project/.credentials.json")
+            try age(nested.deletingLastPathComponent())
+            let report = await service.scan()
+            #expect(report.items.count == 2)
+            for item in report.items {
+                #expect(item.protection != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+            #expect(FileManager.default.fileExists(atPath: credential.path))
+            #expect(FileManager.default.fileExists(atPath: nested.path))
+        }
+    }
+
+    @Test("Recursive sessions never absorb a nested agent home")
+    func nestedHome() async throws {
+        try await withFixture { root, service in
+            let backup = try write(root, ".codex/sessions/codex/db-backups/recovery.jsonl")
+            try age(backup)
+            let before = await service.scan()
+            let selected = try #require(before.items.first { $0.path == backup.path })
+            let nested = MacAIService(
+                home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                environment: ["CODEX_HOME": root.path + "/.codex/sessions/codex"]
+            ) { _ in Issue.record("Attempted to remove a backup") }
+            let after = await nested.scan(deep: true)
+            #expect(!after.items.contains { $0.path == backup.path && $0.blockedReason == nil })
+            await #expect(throws: (any Error).self) { try await nested.remove(selected) }
+        }
+    }
+
+    private func age(_ url: URL) throws {
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+    }
+
+    @discardableResult
+    private func write(_ root: URL, _ path: String) throws -> URL {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: url)
+        try age(url)
+        return url
+    }
+
+    @Test("Lists only dedicated artifacts and moves exactly one reviewed item")
+    func selectiveRemoval() async throws {
+        try await withFixture { root, service in
+            let session = try write(root, ".codex/sessions/2025/01/a '\n.jsonl")
+            let other = try write(root, ".codex/archived_sessions/other.jsonl")
+            let cache = try write(root, "Library/Application Support/Cursor/Code Cache/data")
+            let history = try write(root, ".claude/projects/project/session.jsonl")
+            let memory = try write(root, ".claude/projects/project/memory/MEMORY.md")
+            let credentials = try write(root, ".codex/auth.json")
+            try write(root, ".cache/unrelated/file")
+
+            let report = await service.scan()
+            #expect(report.warnings.isEmpty)
+            #expect(Set(report.items.map(\.path)) == [
+                session.path, other.path, history.path, cache.deletingLastPathComponent().path
+            ])
+            let item = try #require(report.items.first { $0.path == session.path })
+            #expect(item.bytes == 4096)
+            #expect(item.modified == old)
+            #expect(item.blockedReason == nil)
+            try await service.remove(item)
+            #expect(!FileManager.default.fileExists(atPath: session.path))
+            for url in [other, history, memory, credentials, cache, root.appendingPathComponent("Trashed")] {
+                #expect(FileManager.default.fileExists(atPath: url.path))
+            }
+        }
+    }
+
+    @Test("Protects active trees and Git work while allowing separate scratch cleanup")
+    func protectedWork() async throws {
+        try await withFixture { root, service in
+            let file = try write(root, "apptec-agent/session/scratch/data")
+            let scratch = file.deletingLastPathComponent()
+            try FileManager.default.linkItem(at: file, to: scratch.appendingPathComponent("hardlink"))
+            try age(scratch)
+            let marker = try write(root, "apptec-agent/session/worktrees/repository/.git")
+            let notes = try write(root, "apptec-agent/session/notes")
+            let active = try write(root, "apptec-agent/other/nested/data")
+            try Data(count: 4096).write(to: active)
+            try age(active.deletingLastPathComponent())
+            try age(root.appendingPathComponent("apptec-agent/other"))
+            try write(root, ".codex/tmp/project/.git/config")
+
+            let report = await service.scan()
+            #expect(report.items.count == 4)
+            let item = try #require(report.items.first { $0.path == scratch.path })
+            #expect(item.bytes == 4096)
+            #expect(item.blockedReason == nil)
+            for protected in report.items where protected != item {
+                #expect(protected.blockedReason != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(protected) }
+            }
+            try await service.remove(item)
+            #expect(!FileManager.default.fileExists(atPath: scratch.path))
+            #expect(FileManager.default.fileExists(atPath: marker.path))
+            #expect(FileManager.default.fileExists(atPath: notes.path))
+            #expect(FileManager.default.fileExists(atPath: active.path))
+        }
+    }
+
+    @Test("Rejects same-size changes under a selected folder even if timestamps are restored")
+    func staleChild() async throws {
+        try await withFixture { root, service in
+            let child = try write(root, "apptec-agent/session/data")
+            let parent = child.deletingLastPathComponent()
+            try age(parent)
+            let report = await service.scan()
+            let item = try #require(report.items.first)
+            #expect(item.blockedReason == nil)
+            try Data(repeating: 1, count: 4096).write(to: child, options: .atomic)
+            try age(child)
+            try age(parent)
+            await #expect(throws: (any Error).self) { try await service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: child.path))
+        }
+    }
+
+    @Test("Skips Git roots and nested worktrees, including markers added after review")
+    func gitAncestors() async throws {
+        try await withFixture { root, service in
+            let selected = try write(root, ".codex/sessions/live/src/data.jsonl")
+            try write(root, ".codex/sessions/project/src/fixtures.jsonl")
+            try write(root, ".codex/sessions/project/.git/HEAD")
+            try write(root, ".codex/archived_sessions/worktree/data.jsonl")
+            try write(root, ".codex/archived_sessions/worktree/.GiT")
+            try write(root, ".codex/tmp/.git")
+            try write(root, ".codex/tmp/important")
+            try write(root, ".claude/projects/.git/config")
+            try write(root, ".claude/projects/history.jsonl")
+            let report = await service.scan()
+            #expect(report.items.map(\.path) == [selected.path])
+            let item = try #require(report.items.first)
+            try write(root, ".codex/sessions/live/.git")
+            await #expect(throws: (any Error).self) { try await service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: selected.path))
+        }
+    }
+
+    @Test("Skips symlink roots, leaf links and directories swapped after review")
+    func symlinks() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let session = try write(root, ".codex/sessions/actual.jsonl")
+            let parent = session.deletingLastPathComponent()
+            try fm.createSymbolicLink(at: parent.appendingPathComponent("link.jsonl"), withDestinationURL: session)
+            try fm.createSymbolicLink(at: root.appendingPathComponent(".claude"),
+                                      withDestinationURL: root.appendingPathComponent("outside"))
+            let outside = try write(root, "outside/projects/extra.jsonl")
+            let report = await service.scan()
+            #expect(report.items.map(\.path) == [session.path])
+            #expect(!report.warnings.isEmpty)
+            let item = try #require(report.items.first)
+            let relocated = root.appendingPathComponent("moved")
+            try fm.moveItem(at: parent, to: relocated)
+            try fm.createSymbolicLink(at: parent, withDestinationURL: relocated)
+            await #expect(throws: (any Error).self) { try await service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: session.path))
+            #expect(FileManager.default.fileExists(atPath: outside.path))
+        }
+    }
+}

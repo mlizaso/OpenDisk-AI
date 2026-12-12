@@ -24,7 +24,28 @@ final class Collector {
         var freedBytes: Int64
     }
 
-    private var undoStack: [[CollectedFile]] = []
+    private struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let seconds: Int
+        let nanoseconds: Int
+
+        init?(_ file: CollectedFile) {
+            let aliased = ["/tmp/", "/var/", "/etc/"].contains { file.path.hasPrefix($0) }
+            let path = aliased ? "/private" + file.path : file.path
+            var info = stat()
+            guard path.hasPrefix("/"), !ProtectedPaths.isProtected(path),
+                  fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+                  (info.st_mode & S_IFMT) == (file.isDirectory ? S_IFDIR : S_IFREG) else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            seconds = info.st_ctimespec.tv_sec
+            nanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    private var identities: [String: Identity] = [:]
+    private var undoStack: [(items: [CollectedFile], identities: [String: Identity])] = []
     private static let maxUndo = 50
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -47,10 +68,15 @@ final class Collector {
             return
         }
         if items.contains(where: { $0.isDirectory && file.path.hasPrefix($0.path + "/") }) { return }
+        guard let identity = Identity(file) else {
+            flagBlocked("“\(file.name)” changed or is a link. Rescan to check it.")
+            return
+        }
         if file.isDirectory {
             items.removeAll { $0.path.hasPrefix(file.path + "/") }
         }
         items.append(file)
+        identities[file.path] = identity
     }
 
     private func flagBlocked(_ message: String) {
@@ -107,15 +133,19 @@ final class Collector {
 
     private func recordingUndo(_ change: () -> Void) {
         let before = items
+        let previous = identities
         change()
         guard items != before else { return }
-        undoStack.append(before)
+        let retained = pathSet
+        identities = identities.filter { retained.contains($0.key) }
+        undoStack.append((before, previous))
         if undoStack.count > Self.maxUndo { undoStack.removeFirst() }
     }
 
     func undo() {
         guard let previous = undoStack.popLast() else { return }
-        items = previous
+        items = previous.items
+        identities = previous.identities
     }
 
     func contains(path: String) -> Bool { items.contains { $0.path == path } }
@@ -131,6 +161,7 @@ final class Collector {
 
     func deleteAll() async -> Result {
         let targets = items
+        let reviewed = identities
         let total = targets.count
         var freed: Int64 = 0
         var deleted = 0
@@ -141,6 +172,9 @@ final class Collector {
                 currentName: file.name, completed: index, total: total, freedBytes: freed
             )
             let failure = await Task.detached(priority: .userInitiated) { () -> String? in
+                guard let expected = reviewed[file.path], Identity(file) == expected else {
+                    return "The item changed after collection. Rescan and review it again."
+                }
                 do { try FileManager.default.removeItem(atPath: file.path); return nil }
                 catch { return error.localizedDescription }
             }.value
@@ -155,6 +189,7 @@ final class Collector {
         // New items may have been collected while deletion was suspended.
         let deletedPaths = Set(targets.map(\.path)).subtracting(failures.map(\.path))
         items.removeAll { deletedPaths.contains($0.path) }
+        for path in deletedPaths { identities.removeValue(forKey: path) }
         deletionProgress = nil
         undoStack.removeAll()
         return Result(freedBytes: freed, deletedCount: deleted, failures: failures)

@@ -304,6 +304,30 @@ struct CollectorTests {
         #expect(allExist)
     }
 
+    @Test("a replacement directory is never deleted in place of a collected file")
+    func changedAfterCollection() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = try makeFile("target", in: root)
+        let collector = Collector()
+        collector.add(target)
+        try FileManager.default.removeItem(at: target.url)
+        let replacement = try makeDir("target", in: root)
+        let child = try makeFile("keep", in: replacement.url)
+        let result = await collector.deleteAll()
+        #expect(result.deletedCount == 0)
+        #expect(result.failures.count == 1)
+        #expect(FileManager.default.fileExists(atPath: child.path))
+    }
+
+    @Test("bulk cache cleanup excludes archives, credentials and Trash")
+    func cacheRoots() {
+        let paths = Set(CleanableCacheCatalog.locations.map(\.path))
+        for suffix in ["/.Trash", "/Library/Developer/Xcode/Archives", "/.cache/huggingface"] {
+            #expect(!paths.contains(UserHome.path + suffix))
+        }
+    }
+
     @Test("files collected during deletion stay queued and are not deleted")
     func additionsDuringDeletionArePreserved() async throws {
         let root = try makeTempRoot()

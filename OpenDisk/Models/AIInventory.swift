@@ -5,18 +5,21 @@ enum AIKind: String, CaseIterable, Sendable {
 }
 
 struct AIRule: Hashable, Sendable {
-    enum Layout: String, Sendable { case children, files, directory }
+    enum Layout: String, Sendable { case children, files, directory, file }
 
     let tool: String
     let kind: AIKind
     let relativePath: String
     let layout: Layout
+    let reviewOnly: Bool
 
-    init(_ tool: String, _ kind: AIKind, _ relativePath: String, _ layout: Layout = .children) {
+    init(_ tool: String, _ kind: AIKind, _ relativePath: String, _ layout: Layout = .children,
+         reviewOnly: Bool = false) {
         self.tool = tool
         self.kind = kind
         self.relativePath = relativePath
         self.layout = layout
+        self.reviewOnly = reviewOnly
     }
 
     func acceptsFile(_ path: String) -> Bool {
@@ -27,6 +30,12 @@ struct AIRule: Hashable, Sendable {
     static let homeRules: [Self] = [
         AIRule("Codex", .sessions, ".codex/sessions", .files),
         AIRule("Codex", .sessions, ".codex/archived_sessions", .files),
+        AIRule("Codex", .sessions, ".codex/history.jsonl", .file),
+        AIRule("Codex", .sessions, ".codex/db-backups", .children, reviewOnly: true),
+        AIRule("Codex", .sessions, ".codex/attachments", .children, reviewOnly: true),
+        AIRule("Codex", .sessions, ".codex/sqlite", .directory, reviewOnly: true),
+        AIRule("Codex", .sessions, ".codex/state_5.sqlite", .file, reviewOnly: true),
+        AIRule("Codex", .logs, ".codex/logs_2.sqlite", .file, reviewOnly: true),
         AIRule("Codex", .scratch, ".codex/tmp"),
         AIRule("Codex", .scratch, ".codex/shell_snapshots"),
         AIRule("Codex", .caches, ".codex/cache"),
@@ -35,13 +44,28 @@ struct AIRule: Hashable, Sendable {
         AIRule("Codex", .generated, ".codex/test-evidence"),
         AIRule("Codex", .generated, ".codex/visualizations"),
         AIRule("Claude Code", .sessions, ".claude/projects", .files),
+        AIRule("Claude Code", .sessions, ".claude/history.jsonl", .file),
+        AIRule("Claude Code", .sessions, ".claude/file-history", .children, reviewOnly: true),
+        AIRule("Claude Code", .scratch, ".claude/paste-cache"),
         AIRule("Claude Code", .logs, ".claude/debug"),
         AIRule("Claude Code", .caches, ".claude/cache"),
         AIRule("Claude Code", .scratch, ".claude/shell-snapshots"),
-        AIRule("Gemini CLI", .scratch, ".gemini/tmp"),
+        AIRule("Gemini CLI", .sessions, ".gemini/tmp"),
+        AIRule("Aider", .caches, ".aider/caches"),
+        AIRule("Aider", .sessions, ".aider.chat.history.md", .file),
+        AIRule("Aider", .sessions, ".aider.input.history", .file),
+        AIRule("Continue", .sessions, ".continue/sessions"),
+        AIRule("Continue", .logs, ".continue/logs"),
+        AIRule("Cline", .sessions, ".cline/data/tasks"),
+        AIRule("Claude", .caches, ".config/Claude/Cache", .directory),
+        AIRule("Cursor", .caches, ".config/Cursor/Cache", .directory),
+        AIRule("Cursor", .logs, ".config/Cursor/logs"),
+        AIRule("Windsurf", .logs, ".config/Windsurf/logs"),
+        AIRule("Windsurf", .caches, ".config/Windsurf/Cache", .directory),
         AIRule("GitHub Copilot", .sessions, ".copilot/session-state"),
         AIRule("GitHub Copilot", .logs, ".copilot/logs"),
         AIRule("OpenCode", .logs, ".local/share/opencode/log"),
+        AIRule("OpenCode", .sessions, ".local/share/opencode/opencode.db", .file, reviewOnly: true),
         AIRule("OpenCode", .caches, ".cache/opencode"),
         AIRule("Cursor", .logs, ".cursor-server/data/logs"),
         AIRule("Hugging Face", .models, ".cache/huggingface/hub"),
@@ -54,12 +78,20 @@ struct AIRule: Hashable, Sendable {
 
     static let macRules: [Self] = [
         AIRule("ChatGPT", .caches, "Library/Caches/com.openai.chat", .directory),
+        AIRule("ChatGPT", .caches, "Library/Containers/com.openai.chat/Data/Library/Caches", .directory),
+        AIRule("ChatGPT", .logs, "Library/Logs/com.openai.chat"),
+        AIRule("ChatGPT", .sessions, "Library/Application Support/com.openai.chat", .directory, reviewOnly: true),
         AIRule("Codex", .caches, "Library/Caches/com.openai.codex", .directory),
         AIRule("Codex", .logs, "Library/Logs/com.openai.codex"),
         AIRule("Claude", .logs, "Library/Logs/Claude"),
+        AIRule("Claude", .caches, "Library/Caches/com.anthropic.claudefordesktop", .directory),
+        AIRule("Claude", .sessions, "Library/Application Support/Claude/claude-code-sessions", .children, reviewOnly: true),
+        AIRule("Cline", .sessions, "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"),
+        AIRule("Roo Code", .sessions, "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks"),
+        AIRule("Windsurf", .logs, "Library/Application Support/Windsurf/logs"),
         AIRule("Cursor", .logs, "Library/Application Support/Cursor/logs"),
         AIRule("Ollama", .caches, "Library/Caches/com.electron.ollama", .directory),
-    ] + ["Codex", "Claude", "Cursor", "Windsurf"].flatMap { tool in
+    ] + ["ChatGPT", "Codex", "Claude", "Cursor", "Windsurf"].flatMap { tool in
         ["Cache", "Code Cache", "GPUCache"].map {
             AIRule(tool, .caches, "Library/Application Support/\(tool)/\($0)", .directory)
         }

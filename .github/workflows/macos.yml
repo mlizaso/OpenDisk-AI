@@ -1,0 +1,30 @@
+name: macOS
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the disk engine and AI cleanup
+        run: |
+          xcodebuild -project OpenDisk.xcodeproj -scheme OpenDisk \
+            -destination 'platform=macOS' CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+            -only-testing:OpenDiskTests test
+      - name: Build the Mac app
+        run: |
+          xcodebuild -project OpenDisk.xcodeproj -scheme OpenDisk \
+            -configuration Release -derivedDataPath "$RUNNER_TEMP/Release" -destination 'platform=macOS' \
+            CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
+          app="$RUNNER_TEMP/Release/Build/Products/Release/OpenDisk AI.app"
+          codesign --verify --deep --strict "$app"
+          # The locally signed app must launch without the upstream updater.
+          otool -L "$app/Contents/MacOS/OpenDisk AI" > "$RUNNER_TEMP/libraries"
+          if grep -q Sparkle.framework "$RUNNER_TEMP/libraries"; then exit 1; fi

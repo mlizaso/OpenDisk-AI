@@ -58,6 +58,14 @@ struct ProtectedPathsTests {
         #expect(ProtectedPaths.reason(for: "~/Library") == "is your Library and can't be deleted")
     }
 
+    @Test("case and the writable system volume alias cannot bypass protection")
+    func aliases() {
+        #expect(ProtectedPaths.isProtected(home + "/library"))
+        #expect(ProtectedPaths.isProtected("/System/Volumes/Data" + home))
+        #expect(ProtectedPaths.isProtected("/System/Volumes/Data" + home + "/Library"))
+        #expect(ProtectedPaths.isProtected("/system/volumes/DATA" + home + "/library"))
+    }
+
     @Test("every ancestor of the home folder is protected")
     func homeAncestorsProtected() {
         var ancestor = (home as NSString).deletingLastPathComponent

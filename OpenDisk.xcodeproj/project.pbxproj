@@ -6,10 +6,6 @@
 	objectVersion = 77;
 	objects = {
 
-/* Begin PBXBuildFile section */
-		1A5E86EE3011253B0056F96E /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 1A5E86ED3011253B0056F96E /* Sparkle */; };
-/* End PBXBuildFile section */
-
 /* Begin PBXContainerItemProxy section */
 		1AE9EC032E67533D00E04C69 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -80,7 +76,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				1A5E86EE3011253B0056F96E /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -157,7 +152,6 @@
 			);
 			name = OpenDisk;
 			packageProductDependencies = (
-				1A5E86ED3011253B0056F96E /* Sparkle */,
 			);
 			productName = OpenDisk;
 			productReference = 1AE9EBF42E67533B00E04C69 /* OpenDisk AI.app */;
@@ -267,7 +261,6 @@
 			mainGroup = 1AE9EBEB2E67533B00E04C69;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				1A7D13B1300FF6A90016D506 /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 1AE9EBF52E67533B00E04C69 /* Products */;
@@ -498,14 +491,14 @@
 				INFOPLIST_FILE = "OpenDisk-Info.plist";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
-				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
-				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk AI reads file names and sizes in your music library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Desktop to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Documents folder to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk AI reads file names and sizes in Downloads to measure storage. It only removes items you select and confirm.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
-				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk AI reads file names and sizes in network drives to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk AI reads file names and sizes in your photo library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk AI reads file names and sizes in external drives to measure storage. It only removes items you select and confirm.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -542,14 +535,14 @@
 				INFOPLIST_FILE = "OpenDisk-Info.plist";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
-				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
-				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk AI reads file names and sizes in your music library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Desktop to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Documents folder to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk AI reads file names and sizes in Downloads to measure storage. It only removes items you select and confirm.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
-				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk AI reads file names and sizes in network drives to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk AI reads file names and sizes in your photo library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk AI reads file names and sizes in external drives to measure storage. It only removes items you select and confirm.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -652,23 +645,23 @@
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = OpenDisk;
+				INFOPLIST_KEY_CFBundleDisplayName = "OpenDisk AI (Sandbox)";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
-				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
-				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk AI reads file names and sizes in your music library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Desktop to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Documents folder to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk AI reads file names and sizes in Downloads to measure storage. It only removes items you select and confirm.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
-				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk AI reads file names and sizes in network drives to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk AI reads file names and sizes in your photo library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk AI reads file names and sizes in external drives to measure storage. It only removes items you select and confirm.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.2.5;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI.sandbox;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -694,24 +687,24 @@
 				ENABLE_CODE_COVERAGE = NO;
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = OpenDisk;
+				INFOPLIST_KEY_CFBundleDisplayName = "OpenDisk AI (Sandbox)";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
-				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your music library lets OpenDisk include it in your storage breakdown - for example, showing that your Music library takes up 15 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never plays, uploads, or modifies your music.";
-				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Desktop folder lets OpenDisk include it in your storage breakdown - for example, showing that your Desktop takes up 3 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Documents folder lets OpenDisk include it in your storage breakdown - for example, showing that your Documents folder takes up 10 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your Downloads folder lets OpenDisk include it in your storage breakdown - for example, showing that your Downloads folder takes up 8 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSAppleMusicUsageDescription = "OpenDisk AI reads file names and sizes in your music library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDesktopFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Desktop to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDocumentsFolderUsageDescription = "OpenDisk AI reads file names and sizes in your Documents folder to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "OpenDisk AI reads file names and sizes in Downloads to measure storage. It only removes items you select and confirm.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to network volumes lets OpenDisk scan drives you connect over the network - for example, showing that a NAS share holds 500 GB of backups. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk measures how much disk space each folder on your Mac uses. Access to your photo library lets OpenDisk include it in your storage breakdown - for example, showing that your Photos library takes up 20 GB so you can decide what to clean up. OpenDisk only reads file names and sizes; it never views, uploads, or modifies your photos.";
-				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk measures how much disk space each folder uses. Access to removable volumes lets OpenDisk scan external drives and USB disks you plug in - for example, showing that an external drive holds 200 GB of old projects. OpenDisk only reads file names and sizes; it never uploads or modifies your files.";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "OpenDisk AI reads file names and sizes in network drives to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "OpenDisk AI reads file names and sizes in your photo library to measure storage. It only removes items you select and confirm.";
+				INFOPLIST_KEY_NSRemovableVolumesUsageDescription = "OpenDisk AI reads file names and sizes in external drives to measure storage. It only removes items you select and confirm.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				LLVM_LTO = YES;
 				MARKETING_VERSION = 1.2.5;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI.sandbox;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				STRIP_INSTALLED_PRODUCT = YES;
@@ -772,24 +765,6 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCRemoteSwiftPackageReference section */
-		1A7D13B1300FF6A90016D506 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/sparkle-project/Sparkle";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 2.9.4;
-			};
-		};
-/* End XCRemoteSwiftPackageReference section */
-
-/* Begin XCSwiftPackageProductDependency section */
-		1A5E86ED3011253B0056F96E /* Sparkle */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 1A7D13B1300FF6A90016D506 /* XCRemoteSwiftPackageReference "Sparkle" */;
-			productName = Sparkle;
-		};
-/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 1AE9EBEC2E67533B00E04C69 /* Project object */;
 }

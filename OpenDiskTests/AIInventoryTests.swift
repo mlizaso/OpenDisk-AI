@@ -14,7 +14,7 @@ struct AIInventoryTests {
                 #expect(!paths.contains { path.hasPrefix($0 + "/") })
             }
         }
-        #expect(AIRule.homeRules.allSatisfy { $0.relativePath.contains("/") })
+        #expect(AIRule.homeRules.allSatisfy { $0.relativePath.contains("/") || $0.layout == .file })
     }
 
     @Test func sessionsExcludeProjectMemoryAndCredentials() throws {

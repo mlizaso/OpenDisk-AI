@@ -511,7 +511,7 @@ struct DiskAnalysisView: View {
             ContentUnavailableView {
                 Label("Full Disk Access Required", systemImage: "exclamationmark.shield")
             } description: {
-                Text("OpenDisk needs Full Disk Access to analyze your entire system. Turn it on in System Settings, then **quit and reopen OpenDisk**. macOS only applies the change to a freshly launched app.")
+                Text("OpenDisk AI needs Full Disk Access to analyze your entire system. Turn it on in System Settings, then **quit and reopen OpenDisk AI**. macOS only applies the change to a freshly launched app.")
             } actions: {
                 Button("Open System Settings") {
                     FullDiskAccess.openSystemSettings()

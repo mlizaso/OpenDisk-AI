@@ -5,9 +5,14 @@ import Sparkle
 
 @MainActor
 enum SoftwareUpdater {
-    static let controller = SPUStandardUpdaterController(
-        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
-    )
+    // A local build must never install a release from the parent project's feed.
+    static let controller: SPUStandardUpdaterController? = {
+        guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
+              Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") != nil else { return nil }
+        return SPUStandardUpdaterController(
+            startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
+        )
+    }()
 }
 
 @MainActor

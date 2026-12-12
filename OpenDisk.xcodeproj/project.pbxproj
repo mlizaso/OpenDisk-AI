@@ -28,7 +28,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		1AE9EBF42E67533B00E04C69 /* OpenDisk.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenDisk.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1AE9EBF42E67533B00E04C69 /* OpenDisk AI.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "OpenDisk AI.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		1AE9EC022E67533D00E04C69 /* OpenDiskTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenDiskTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1AE9EC0C2E67533D00E04C69 /* OpenDiskUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenDiskUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AAAA0000000000000000A008 /* OpenDisk MAS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "OpenDisk MAS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -129,7 +129,7 @@
 		1AE9EBF52E67533B00E04C69 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				1AE9EBF42E67533B00E04C69 /* OpenDisk.app */,
+				1AE9EBF42E67533B00E04C69 /* OpenDisk AI.app */,
 				1AE9EC022E67533D00E04C69 /* OpenDiskTests.xctest */,
 				1AE9EC0C2E67533D00E04C69 /* OpenDiskUITests.xctest */,
 				AAAA0000000000000000A008 /* OpenDisk MAS.app */,
@@ -160,7 +160,7 @@
 				1A5E86ED3011253B0056F96E /* Sparkle */,
 			);
 			productName = OpenDisk;
-			productReference = 1AE9EBF42E67533B00E04C69 /* OpenDisk.app */;
+			productReference = 1AE9EBF42E67533B00E04C69 /* OpenDisk AI.app */;
 			productType = "com.apple.product-type.application";
 		};
 		1AE9EC012E67533D00E04C69 /* OpenDiskTests */ = {
@@ -486,12 +486,12 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = OpenDisk;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = OpenDisk/Resources/OpenDisk.entitlements;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 17;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -511,8 +511,9 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.2.5;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI;
+				PRODUCT_MODULE_NAME = OpenDisk;
+				PRODUCT_NAME = "OpenDisk AI";
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 6.0;
@@ -527,13 +528,13 @@
 				CLANG_COVERAGE_MAPPING = NO;
 				CLANG_ENABLE_CODE_COVERAGE = NO;
 				CODE_SIGN_ENTITLEMENTS = OpenDisk/Resources/OpenDisk.entitlements;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 17;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_CODE_COVERAGE = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = NO;
@@ -555,8 +556,9 @@
 				);
 				LLVM_LTO = YES;
 				MARKETING_VERSION = 1.2.5;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI;
+				PRODUCT_MODULE_NAME = OpenDisk;
+				PRODUCT_NAME = "OpenDisk AI";
 				REGISTER_APP_GROUPS = YES;
 				STRIP_INSTALLED_PRODUCT = YES;
 				STRIP_STYLE = all;
@@ -573,14 +575,14 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskTests;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 6.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDisk.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDisk";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDisk AI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDisk AI";
 			};
 			name = Debug;
 		};
@@ -591,14 +593,14 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskTests;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 6.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDisk.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDisk";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenDisk AI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenDisk AI";
 			};
 			name = Release;
 		};
@@ -608,10 +610,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskUITests;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAIUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 6.0;
@@ -625,10 +627,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDiskUITests;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAIUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 6.0;
@@ -642,12 +644,12 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = OpenDisk;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "OpenDisk/Resources/OpenDisk-MAS.entitlements";
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 17;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = OpenDisk;
@@ -666,7 +668,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.2.5;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -682,13 +684,13 @@
 				CLANG_COVERAGE_MAPPING = NO;
 				CLANG_ENABLE_CODE_COVERAGE = NO;
 				CODE_SIGN_ENTITLEMENTS = "OpenDisk/Resources/OpenDisk-MAS.entitlements";
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 17;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = YES;
-				DEVELOPMENT_TEAM = 3NT3PH4U3S;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_CODE_COVERAGE = NO;
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -709,7 +711,7 @@
 				);
 				LLVM_LTO = YES;
 				MARKETING_VERSION = 1.2.5;
-				PRODUCT_BUNDLE_IDENTIFIER = ideals.OpenDisk;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.manex.OpenDiskAI;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				STRIP_INSTALLED_PRODUCT = YES;

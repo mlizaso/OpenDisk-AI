@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension UTType {
-    static let collectedFile = UTType(exportedAs: "ideals.OpenDisk.collected-file", conformingTo: .data)
+    static let collectedFile = UTType(exportedAs: "dev.manex.OpenDiskAI.collected-file", conformingTo: .data)
 }
 
 extension NSPasteboard.PasteboardType {

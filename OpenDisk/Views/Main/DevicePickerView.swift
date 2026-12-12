@@ -49,7 +49,9 @@ struct DevicePickerView: View {
             }
             #if canImport(Sparkle)
             Spacer()
-            CheckForUpdatesButton()
+            if let controller = SoftwareUpdater.controller {
+                CheckForUpdatesButton(updater: controller.updater)
+            }
             #endif
         }
     }
@@ -61,7 +63,7 @@ struct DevicePickerView: View {
                 ContentUnavailableView {
                     Label("Choose What to Scan", systemImage: "externaldrive.badge.plus")
                 } description: {
-                    Text("Grant OpenDisk access to your startup disk to analyze your whole Mac, or to any folder or volume. Your choice is remembered.")
+                    Text("Grant OpenDisk AI access to your startup disk to analyze your whole Mac, or to any folder or volume. Your choice is remembered.")
                 }
                 .padding(.vertical, 8)
             } else {
@@ -93,13 +95,17 @@ struct DevicePickerView: View {
 
     #if canImport(Sparkle)
     private struct CheckForUpdatesButton: View {
-        @StateObject private var viewModel = CheckForUpdatesViewModel(
-            updater: SoftwareUpdater.controller.updater
-        )
+        let updater: SPUUpdater
+        @StateObject private var viewModel: CheckForUpdatesViewModel
+
+        init(updater: SPUUpdater) {
+            self.updater = updater
+            _viewModel = StateObject(wrappedValue: CheckForUpdatesViewModel(updater: updater))
+        }
 
         var body: some View {
             Button("Check for Updates…", systemImage: "arrow.triangle.2.circlepath") {
-                SoftwareUpdater.controller.updater.checkForUpdates()
+                updater.checkForUpdates()
             }
             .disabled(!viewModel.canCheckForUpdates)
         }

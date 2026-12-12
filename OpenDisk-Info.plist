@@ -6,18 +6,14 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>ideals.OpenDisk.collected-file</string>
+			<string>dev.manex.OpenDiskAI.collected-file</string>
 			<key>UTTypeDescription</key>
-			<string>OpenDisk Collected File</string>
+			<string>OpenDisk AI Collected File</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
 			</array>
 		</dict>
 	</array>
-	<key>SUFeedURL</key>
-	<string>https://opendisk.app/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>269Oo3e4gnIe1gwQ8c9XZNoHZp1JAG4ofd3Kad6+V5A=</string>
 </dict>
 </plist>

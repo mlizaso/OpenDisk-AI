@@ -39,12 +39,12 @@ final class ScanAccess {
         panel.allowsMultipleSelection = false
         panel.prompt = "Scan"
         if let suggestedName {
-            panel.message = "Select “\(suggestedName)” to let OpenDisk scan it, then click Scan. "
-                + "OpenDisk remembers your choice, so next time it's one click."
+            panel.message = "Select “\(suggestedName)” to let OpenDisk AI scan it, then click Scan. "
+                + "OpenDisk AI remembers your choice, so next time it's one click."
         } else {
             panel.message = "Choose what to scan. To analyze your whole Mac, pick your startup disk "
                 + "(e.g. “Macintosh HD”) from the sidebar. You can also choose any folder or volume. "
-                + "OpenDisk remembers your choice."
+                + "OpenDisk AI remembers your choice."
         }
         panel.directoryURL = startURL ?? URL(fileURLWithPath: "/")
         guard panel.runModal() == .OK, let url = panel.url else { return nil }

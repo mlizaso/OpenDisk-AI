@@ -16,7 +16,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "1AE9EBF32E67533B00E04C69"
-               BuildableName = "OpenDisk.app"
+               BuildableName = "OpenDisk AI.app"
                BlueprintName = "OpenDisk"
                ReferencedContainer = "container:OpenDisk.xcodeproj">
             </BuildableReference>
@@ -67,7 +67,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "1AE9EBF32E67533B00E04C69"
-            BuildableName = "OpenDisk.app"
+            BuildableName = "OpenDisk AI.app"
             BlueprintName = "OpenDisk"
             ReferencedContainer = "container:OpenDisk.xcodeproj">
          </BuildableReference>
@@ -84,7 +84,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "1AE9EBF32E67533B00E04C69"
-            BuildableName = "OpenDisk.app"
+            BuildableName = "OpenDisk AI.app"
             BlueprintName = "OpenDisk"
             ReferencedContainer = "container:OpenDisk.xcodeproj">
          </BuildableReference>

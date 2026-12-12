@@ -3,7 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @State private var isFullDiskAccessGranted = false
     @State private var isCheckingAccess = false
-    @AppStorage("fda_show_prompt_at_startup") private var showPromptAtStartup = true
+    @AppStorage("fda_show_prompt_at_startup") private var showPromptAtStartup = false
 
     var body: some View {
         Form {
@@ -26,7 +26,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Text("Full Disk Access allows OpenDisk to analyze all files and folders on your system for accurate disk usage information.")
+                Text("Full Disk Access allows OpenDisk AI to analyze all files and folders on your system for accurate disk usage information.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -67,7 +67,7 @@ struct SettingsView: View {
 
             Section {
                 Text("""
-                Why does OpenDisk need Full Disk Access?
+                Why does OpenDisk AI need Full Disk Access?
 
                 • Analyze system files and protected folders
                 • Calculate accurate disk usage across all directories

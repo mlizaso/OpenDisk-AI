@@ -26,8 +26,8 @@ enum MoveToApplications {
         guard !UserDefaults.standard.bool(forKey: suppressionKey) else { return false }
 
         let alert = NSAlert()
-        alert.messageText = "Move OpenDisk to your Applications folder?"
-        alert.informativeText = "OpenDisk works best from the Applications folder, and automatic updates require it. It will move itself and reopen."
+        alert.messageText = "Move OpenDisk AI to your Applications folder?"
+        alert.informativeText = "OpenDisk AI works best from the Applications folder. It will move itself and reopen."
         alert.addButton(withTitle: "Move to Applications")
         alert.addButton(withTitle: "Not Now")
         alert.showsSuppressionButton = true
@@ -42,8 +42,8 @@ enum MoveToApplications {
         guard let destination = performMove(from: sourceURL) else {
             let failure = NSAlert()
             failure.alertStyle = .warning
-            failure.messageText = "Couldn't Move OpenDisk"
-            failure.informativeText = "Please quit OpenDisk and drag it into the Applications folder yourself."
+            failure.messageText = "Couldn't Move OpenDisk AI"
+            failure.informativeText = "Please quit OpenDisk AI and drag it into the Applications folder yourself."
             failure.runModal()
             return false
         }

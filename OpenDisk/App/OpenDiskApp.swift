@@ -5,17 +5,16 @@ import Sparkle
 
 @main
 struct OpenDiskApp: App {
-    @AppStorage("fda_show_prompt_at_startup") private var showPromptAtStartup = true
+    @AppStorage("fda_show_prompt_at_startup") private var showPromptAtStartup = false
     @State private var hasCheckedFullDiskAccess = false
 
     #if canImport(Sparkle)
-    private let updaterController: SPUStandardUpdaterController
-    private let checkForUpdatesViewModel: CheckForUpdatesViewModel
+    private let checkForUpdatesViewModel: CheckForUpdatesViewModel?
 
     init() {
-        let controller = SoftwareUpdater.controller
-        updaterController = controller
-        checkForUpdatesViewModel = CheckForUpdatesViewModel(updater: controller.updater)
+        checkForUpdatesViewModel = SoftwareUpdater.controller.map {
+            CheckForUpdatesViewModel(updater: $0.updater)
+        }
     }
     #endif
 
@@ -25,15 +24,15 @@ struct OpenDiskApp: App {
                 .onAppear(perform: checkFullDiskAccessAtStartup)
         }
         .windowToolbarStyle(.unified)
+        .defaultSize(width: 1110, height: 748)
         .windowResizability(.contentSize)
         .commands {
             ToolbarCommands()
             #if canImport(Sparkle)
             CommandGroup(after: .appInfo) {
-                CheckForUpdatesView(
-                    viewModel: checkForUpdatesViewModel,
-                    updater: updaterController.updater
-                )
+                if let checkForUpdatesViewModel, let controller = SoftwareUpdater.controller {
+                    CheckForUpdatesView(viewModel: checkForUpdatesViewModel, updater: controller.updater)
+                }
             }
             #endif
         }
@@ -56,7 +55,7 @@ struct OpenDiskApp: App {
             guard showPromptAtStartup else { return }
             FullDiskAccess.promptIfNotGranted(
                 title: "Full Disk Access Required",
-                message: "OpenDisk needs Full Disk Access to analyze all files and folders on your system. You can grant this permission in System Settings > Privacy & Security > Full Disk Access."
+                message: "OpenDisk AI needs Full Disk Access to analyze all files and folders on your system. You can grant this permission in System Settings > Privacy & Security > Full Disk Access."
             )
         }
     }

@@ -41,6 +41,8 @@ The chart shows allocated bytes found, including protected items. The outer ring
 
 The [location catalog](OpenDisk/Models/AIInventory.swift) defines the exact matches. See the storage notes for [Claude Code](https://code.claude.com/docs/en/how-claude-code-works), [Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference), [Gemini CLI](https://geminicli.com/docs/cli/auto-memory/) and [OpenCode](https://opencode.ai/docs/cli/providers/). Some databases contain account state, and some files are the only copy of a conversation or generated result. Sensitive mixed stores and uncertain matches stay read-only.
 
+For the recognized Codex and OpenCode databases, the inventory includes SQLite companion files (`-wal`, `-shm` and `-journal`). All parts of these databases are read-only.
+
 Discovery uses file and directory metadata. It does not read prompts to infer a file’s origin, contact an AI service, or delete cloud history. A custom location without a recognizable name or structure can be missed. Environment overrides such as `CODEX_HOME` and `CLAUDE_CONFIG_DIR` must be visible to the process. **Settings** includes a Full Disk Access check. macOS permissions, inaccessible users, symlinks and volume boundaries limit what can be measured.
 
 ### Docker and Linux

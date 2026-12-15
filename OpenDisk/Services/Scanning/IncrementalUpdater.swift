@@ -17,7 +17,9 @@ enum IncrementalUpdater {
             known: tree.withLock { $0.hardLinkKeys }, capturedAt: capturedAt
         )
 
-        for directoryPath in changes.changedDirectories {
+        let changed = Set(changes.changedDirectories + changes.subtreesToRescan)
+        let retry = tree.withLock { $0.takeUnreadablePaths(rootPath: rootPath) }.filter { !changed.contains($0) }
+        for directoryPath in changes.changedDirectories + retry {
             if isCancelled() { return false }
             let consistent = await updateDirectory(
                 at: directoryPath, rootPath: rootPath,
@@ -40,17 +42,17 @@ enum IncrementalUpdater {
         }
 
         guard !isCancelled() else { return false }
-        refreshLargeFileSizes(in: tree)
+        refreshLargeFileSizes(in: tree, rootPath: rootPath)
         tree.withLock { $0.normalizeHardLinks() }
         return true
     }
 
     private static let driftCheckMinimumBytes: Int64 = 64 << 20
 
-    private static func refreshLargeFileSizes(in tree: borrowing Mutex<FileTree>) {
+    private static func refreshLargeFileSizes(in tree: borrowing Mutex<FileTree>, rootPath: String) {
         let candidates = tree.withLock { current in
             current.reachableFiles(allocatedAtLeast: driftCheckMinimumBytes).map {
-                (id: $0, path: current.path(of: $0))
+                (id: $0, path: current.path(of: $0, rootPath: rootPath))
             }
         }
         var updates: [(id: FileTree.NodeID, size: Int64)] = []
@@ -91,9 +93,12 @@ enum IncrementalUpdater {
     ) async -> Bool {
         guard let node = resolveTarget(at: path, rootPath: rootPath, in: tree) else { return true }
 
-        guard case .contents(let contents, let device) = reader.read(
-            directoryAt: path, allowedDevices: allowedDevices
-        ) else {
+        let outcome = reader.read(directoryAt: path, allowedDevices: allowedDevices)
+        if outcome.needsRetry {
+            metrics.addUnreadable()
+            tree.withLock { $0.markUnreadable(node) }
+        }
+        guard case .contents(let contents, let device) = outcome else {
             tree.withLock { $0.removeAllChildren(of: node) }
             return true
         }
@@ -194,6 +199,7 @@ enum IncrementalUpdater {
             guard hardLinks.allows(key, at: scanned.path(of: id)) else { return false }
         }
         tree.withLock { current in
+            if scanned.isUnreadable(FileTree.rootID) { current.markUnreadable(node) }
             for child in scanned.children(of: FileTree.rootID) {
                 current.adoptSubtree(from: scanned, otherNode: child, under: node)
             }

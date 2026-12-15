@@ -40,7 +40,9 @@ struct AIStorageChart: View {
     @Binding var filter: AIKind?
     @State private var hover: AIKind?
 
-    private struct Slice: Identifiable {
+    private static let diameter: CGFloat = 212
+
+    struct Slice: Identifiable {
         let id: AIKind
         let items: [AIItem]
         let bytes: Int64
@@ -48,21 +50,32 @@ struct AIStorageChart: View {
         let end: Double
     }
 
-    private func slices(total: Int64) -> [Slice] {
+    static func slices(for items: [AIItem], total: Int64) -> [Slice] {
+        let groups = Dictionary(grouping: items, by: \.kind).map {
+            (kind: $0.key, items: $0.value, bytes: $0.value.totalBytes)
+        }
+        let ordered = groups.sorted { lhs, rhs in
+            if lhs.bytes == rhs.bytes { return lhs.kind.rawValue < rhs.kind.rawValue }
+            return lhs.bytes > rhs.bytes
+        }
         var angle = 0.0
-        return Dictionary(grouping: items, by: \.kind)
-            .map { (kind: $0.key, items: $0.value, bytes: $0.value.totalBytes) }
-            .sorted { $0.bytes > $1.bytes }
-            .map { group in
-                let start = angle
-                angle += Double(group.bytes) / Double(max(1, total))
-                return Slice(id: group.kind, items: group.items, bytes: group.bytes, start: start, end: angle)
-            }
+        return ordered.map { group in
+            let start = angle
+            angle += Double(group.bytes) / Double(max(1, total))
+            return Slice(id: group.kind, items: group.items, bytes: group.bytes, start: start, end: angle)
+        }
+    }
+
+    static func kind(at point: CGPoint, in slices: [Slice]) -> AIKind? {
+        let x = point.x - diameter / 2, y = point.y - diameter / 2
+        guard hypot(x, y) >= 66 else { return nil }
+        let angle = (atan2(y, x) / (2 * .pi) + 1.25).truncatingRemainder(dividingBy: 1)
+        return slices.first { $0.end > angle }?.id
     }
 
     var body: some View {
         let total = items.totalBytes
-        let groups = slices(total: total)
+        let groups = Self.slices(for: items, total: total)
         let focus = groups.first { $0.id == (hover ?? filter) }
         HStack(spacing: 36) {
             ZStack {
@@ -79,7 +92,7 @@ struct AIStorageChart: View {
                 .frame(width: 116)
                 .allowsHitTesting(false)
             }
-            .frame(width: 212, height: 212)
+            .frame(width: Self.diameter, height: Self.diameter)
             .padding(.horizontal, 12)
 
             VStack(spacing: 2) {
@@ -168,11 +181,13 @@ struct AIStorageChart: View {
         .contentShape(Circle())
         .onContinuousHover { phase in
             guard case let .active(point) = phase else { hover = nil; return }
-            let x = point.x - 106, y = point.y - 106
-            let angle = (atan2(y, x) / (2 * .pi) + 1.25).truncatingRemainder(dividingBy: 1)
-            hover = hypot(x, y) < 66 ? nil : slices.first { $0.end > angle }?.id
+            hover = Self.kind(at: point, in: slices)
         }
-        .onTapGesture { filter = hover == filter ? nil : hover }
+        .onTapGesture { point in
+            let tapped = Self.kind(at: point, in: slices)
+            hover = tapped
+            filter = tapped == filter ? nil : tapped
+        }
         .accessibilityHidden(true)
     }
 }

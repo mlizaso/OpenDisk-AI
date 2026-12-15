@@ -95,7 +95,8 @@ struct DockerAIService: Sendable {
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
-        process.standardError = pipe
+        // Only stdout carries protocol data. Exit codes provide sanitized failures.
+        process.standardError = FileHandle.nullDevice
         let fd = pipe.fileHandleForReading.fileDescriptor
         guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw Failure.unavailable }
         do { try process.run() } catch { throw Failure.unavailable }
@@ -193,6 +194,7 @@ struct DockerAIService: Sendable {
                 var hash = SHA256()
                 hash.update(data: Data("\(host)\0\(target.id)\0\(path)\0\(index)\0".utf8))
                 var bytes: Int64 = 0, latest: Int64 = 0
+                var sharedFiles = Set<String>()
                 var protection: String? = rule.reviewOnly ? "Review only. May contain work or recovery data." : nil
                 if uncertain { protection = "Review only. Custom path could contain unrelated work." }
                 for line in lines {
@@ -210,19 +212,26 @@ struct DockerAIService: Sendable {
                           blocks >= 0, blocks <= (Int64.max - bytes) / 512,
                           let modified = Int64(fields[6]) else { throw Failure.invalid }
                     let type = mode & 0xf000
-                    if (type == 0x8000 && links != 1) || ![0x8000, 0x4000, 0xa000].contains(type) {
+                    let shared = type == 0x8000 && links != 1
+                    if shared || ![0x8000, 0x4000, 0xa000].contains(type) {
                         protection = "Contains a shared or special file"
                     }
-                    bytes += blocks * 512
+                    // Count each device/inode once while inspecting every link.
+                    if !shared || sharedFiles.insert("\(fields[0]):\(fields[1])").inserted {
+                        bytes += blocks * 512
+                    }
                     latest = max(latest, modified)
                     hash.update(data: Data("\(line)\n".utf8))
                 }
                 hash.update(data: Data("complete".utf8))
+                if rule.relativePath == "apptec-agent" && path.hasSuffix("/worktrees") {
+                    protection = "Reserved for Git worktrees"
+                }
+                // Never issue a removal fingerprint for a protected item.
+                let fingerprint = protection == nil ? hash.finalize().map { String(format: "%02x", $0) }.joined() : ""
                 let item = AIItem(target: target, tool: rule.tool, kind: rule.kind, path: path,
                                   bytes: bytes, modified: Date(timeIntervalSince1970: TimeInterval(latest)),
-                                  fingerprint: hash.finalize().map { String(format: "%02x", $0) }.joined(),
-                                  protection: rule.relativePath == "apptec-agent" && path.hasSuffix("/worktrees")
-                                      ? "Reserved for Git worktrees" : protection)
+                                  fingerprint: fingerprint, protection: protection)
                 if seen.insert(item.id).inserted { report.items.append(item) }
             }
         }
@@ -346,10 +355,13 @@ struct DockerAIService: Sendable {
         done
         return 1
     }
+    skipped() {
+        [ -n "$wanted" ] || printf 'skip\0'
+    }
     inspect_item() {
-        if [ -L "$1" ]; then printf 'skip\0'; return; fi
+        if [ -L "$1" ]; then skipped; return; fi
         [ -e "$1" ] || return
-        if contains_home "$1"; then printf 'skip\0'; return; fi
+        if contains_home "$1"; then skipped; return; fi
         printf '%s\0' "$index" 1 "$1"
         metadata "$1" 2>/dev/null || echo incomplete
         printf '\0'
@@ -394,15 +406,15 @@ struct DockerAIService: Sendable {
                 # rules. Only a matching, eligible fingerprint can remove it.
                 if contains_home "$wanted"; then continue; fi
             fi
-            if ! eligible_root; then printf 'skip\0'; continue; fi
+            if ! eligible_root; then skipped; continue; fi
             [ -e "$base" ] || [ -L "$base" ] || continue
             boundary=$base
             if [ "$layout" = file ]; then
-                [ -f "$base" ] && [ ! -L "$base" ] || { printf 'skip\0'; continue; }
+                [ -f "$base" ] && [ ! -L "$base" ] || { skipped; continue; }
                 boundary=${base%/*}
             fi
             if ! physical "$boundary" || ! unmounted "$base"; then
-                printf 'skip\0'
+                skipped
                 continue
             fi
             if [ -n "$wanted" ]; then
@@ -432,10 +444,18 @@ struct DockerAIService: Sendable {
                         -exec /bin/sh -c '
                             index=$1
                             shift
-                            printf "%s\0" "$index" "$#" "$@"
-                            stat -c "$fmt" "$@" || echo incomplete
-                            printf "\0"
-                        ' sh "$index" {} + 2>/dev/null || printf 'skip\0' ;;
+                            if rows=$(stat -c "$fmt" "$@"); then
+                                printf "%s\0" "$index" "$#" "$@"
+                                printf "%s\n\0" "$rows"
+                            else
+                                # Partial output cannot be paired safely with the paths.
+                                for path do
+                                    printf "%s\0" "$index" 1 "$path"
+                                    stat -c "$fmt" "$path" || echo incomplete
+                                    printf "\0"
+                                done
+                            fi
+                        ' sh "$index" {} + 2>/dev/null || skipped ;;
             esac
         done
     }
@@ -474,15 +494,24 @@ struct DockerAIService: Sendable {
     configured .claude "${CLAUDE_CONFIG_DIR:-}" "$@"
     configured .cache "${XDG_CACHE_HOME:-}" "$@"
     if [ -z "$wanted" ]; then
-        for workspace in /tmp/claude-[0-9]*; do
-            case "${workspace##*-}" in *[!0-9]*) continue ;; esac
-            visit uid "$workspace" "$@"
-        done
-        # A renamed worker can retain the same scratch/worktrees layout.
         for group in /tmp/*; do
-            case "$group" in /tmp/apptec-agent|/tmp/claude|/tmp/codex|/tmp/claude-[0-9]*) continue ;; esac
+            case "$group" in
+                /tmp/apptec-agent|/tmp/claude|/tmp/codex) continue ;;
+                /tmp/claude-[0-9]*)
+                    case "${group#/tmp/claude-}" in
+                        *[!0-9]*) ;;
+                        *) visit uid "$group" "$@"; continue ;;
+                    esac ;;
+            esac
+            # Renamed workers may be direct children of /tmp or grouped by tool.
             physical "$group" && unmounted "$group" || continue
+            direct=
+            if [ -d "$group/worktrees" ] && [ -d "$group/scratch" ]; then
+                direct=$group/scratch
+                visit scratch "$direct" "$@"
+            fi
             for run in "$group"/*; do
+                [ "$run" = "$direct" ] && continue
                 physical "$run" && [ -d "$run/worktrees" ] && [ -d "$run/scratch" ] || continue
                 visit scratch "$run/scratch" "$@"
             done

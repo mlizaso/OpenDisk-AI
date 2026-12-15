@@ -98,6 +98,10 @@ final class AIWorkspace {
     var visibleItems: [AIItem] {
         targets.filter(scope.includes).flatMap { reports[$0]?.items ?? [] }
     }
+    var visibleWarning: String? {
+        if scope == .all { return notices.first }
+        return targets.filter(scope.includes).compactMap { reports[$0]?.warnings.first }.first
+    }
     var chosen: [AIItem] {
         selection.values.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
     }

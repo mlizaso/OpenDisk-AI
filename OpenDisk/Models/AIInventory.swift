@@ -34,8 +34,6 @@ struct AIRule: Hashable, Sendable {
         AIRule("Codex", .sessions, ".codex/db-backups", .children, reviewOnly: true),
         AIRule("Codex", .sessions, ".codex/attachments", .children, reviewOnly: true),
         AIRule("Codex", .sessions, ".codex/sqlite", .directory, reviewOnly: true),
-        AIRule("Codex", .sessions, ".codex/state_5.sqlite", .file, reviewOnly: true),
-        AIRule("Codex", .logs, ".codex/logs_2.sqlite", .file, reviewOnly: true),
         AIRule("Codex", .scratch, ".codex/tmp"),
         AIRule("Codex", .scratch, ".codex/shell_snapshots"),
         AIRule("Codex", .caches, ".codex/cache"),
@@ -65,7 +63,6 @@ struct AIRule: Hashable, Sendable {
         AIRule("GitHub Copilot", .sessions, ".copilot/session-state"),
         AIRule("GitHub Copilot", .logs, ".copilot/logs"),
         AIRule("OpenCode", .logs, ".local/share/opencode/log"),
-        AIRule("OpenCode", .sessions, ".local/share/opencode/opencode.db", .file, reviewOnly: true),
         AIRule("OpenCode", .caches, ".cache/opencode"),
         AIRule("Cursor", .logs, ".cursor-server/data/logs"),
         AIRule("Hugging Face", .models, ".cache/huggingface/hub"),
@@ -74,7 +71,17 @@ struct AIRule: Hashable, Sendable {
         AIRule("Ollama", .logs, ".ollama/logs"),
         AIRule("Whisper", .models, ".cache/whisper"),
         AIRule("PyTorch", .models, ".cache/torch/hub/checkpoints"),
-    ]
+    ] + database("Codex", .sessions, ".codex/state_5.sqlite")
+      + database("Codex", .logs, ".codex/logs_2.sqlite")
+      + database("OpenCode", .sessions, ".local/share/opencode/opencode.db")
+
+    // A database's recent writes can still be in its journal. Match only
+    // the named stores and keep every part out of cleanup.
+    private static func database(_ tool: String, _ kind: AIKind, _ path: String) -> [Self] {
+        ["", "-wal", "-shm", "-journal"].map {
+            AIRule(tool, kind, path + $0, .file, reviewOnly: true)
+        }
+    }
 
     static let macRules: [Self] = [
         AIRule("ChatGPT", .caches, "Library/Caches/com.openai.chat", .directory),

@@ -82,6 +82,35 @@ struct HardLinkIncrementalTests {
         }
     }
 
+    @Test("Cached unreadable folders are retried even without another file event")
+    func retryUnreadableDirectory() async throws {
+        try await withTemporaryTree { root in
+            let folder = root.appendingPathComponent("sessions")
+            try makeDirectory(folder)
+            let file = folder.appendingPathComponent("one.jsonl")
+            try writeFile(file, bytes: 4096)
+            let initial = await scan(root)
+            try fileManager.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
+            defer { try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+            let full = await scan(root)
+            let aliased = await TraversalScanner.scan(
+                path: root.path, rootName: "/display", metrics: ScanMetrics(), isCancelled: { false }
+            )
+            let (applied, refreshed) = try await applyChanges(changedDirectories: [folder], to: initial, root: root)
+            #expect(applied)
+            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            for partial in [full, refreshed, aliased] {
+                #expect(partial.nodeID(forPath: file.path, rootPath: root.path) == nil)
+                let cached = try #require(FileTree(serializedData: partial.serializedData()))
+                let (retried, result) = try await applyChanges(to: cached, root: root)
+                #expect(retried)
+                #expect(result.nodeID(forPath: file.path, rootPath: root.path) != nil)
+                #expect(result.path(of: FileTree.rootID) == partial.path(of: FileTree.rootID))
+                #expect(total(result) == total(initial))
+            }
+        }
+    }
+
     @Test("a new directory holding a link to a known file matches a full scan")
     func newDirectoryWithKnownLink() async throws {
         try await withTemporaryTree { root in
@@ -99,6 +128,28 @@ struct HardLinkIncrementalTests {
             #expect(applied)
             let rescanned = await scan(root)
             #expect(total(updated) == total(rescanned))
+        }
+    }
+
+    @Test("Growth through one hard link updates the total when only its directory is refreshed")
+    func changedHardLink() async throws {
+        try await withTemporaryTree { root in
+            let folder = root.appendingPathComponent("other")
+            try makeDirectory(folder)
+            let original = root.appendingPathComponent("original.bin")
+            let link = folder.appendingPathComponent("link.bin")
+            try writeFile(original, bytes: 4096)
+            try fileManager.linkItem(at: original, to: link)
+            let initial = await scan(root)
+            try writeFile(link, bytes: 32768)
+            let (applied, updated) = try await applyChanges(changedDirectories: [folder], to: initial, root: root)
+            let full = await scan(root)
+            #expect(applied)
+            #expect(total(full) > total(initial))
+            #expect(total(updated) == total(full))
+            try fileManager.removeItem(at: link)
+            let (_, remaining) = try await applyChanges(changedDirectories: [folder], to: updated, root: root)
+            #expect(total(remaining) == total(full))
         }
     }
 
@@ -255,7 +306,7 @@ struct HardLinkIncrementalTests {
     @Test("trees saved in the previous format are rejected")
     func previousFormatIsRejected() {
         var data = FileTree(rootName: "/").serializedData()
-        withUnsafeBytes(of: UInt32(0x444D_5432)) { data.replaceSubrange(0..<4, with: $0) }
+        withUnsafeBytes(of: UInt32(0x444D_5433)) { data.replaceSubrange(0..<4, with: $0) }
         #expect(FileTree(serializedData: data) == nil)
     }
 }

@@ -13,6 +13,41 @@ struct AIWorkspaceTests {
         try #require(!workspace.busy)
     }
 
+    @Test("An unavailable Docker inventory makes an empty aggregate scan incomplete")
+    func emptyScanWarning() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let mac = MacAIService(home: root.path, temporaryDirectories: []) { _ in Issue.record("Unexpected cleanup") }
+        let workspace = AIWorkspace(mac: mac, docker: DockerAIService(executable: root.appendingPathComponent("absent")))
+        workspace.start()
+        try await wait(workspace)
+        let error = try #require(workspace.dockerError)
+        #expect(workspace.visibleItems.isEmpty)
+        #expect(workspace.visibleWarning == "Docker • " + error)
+        workspace.scope = .target(.mac)
+        #expect(workspace.visibleWarning == nil)
+    }
+
+    @Test("The category at a fixed tap location follows current sizes and breaks ties by kind")
+    func chartHitTesting() {
+        func item(_ kind: AIKind, _ bytes: Int64) -> AIItem {
+            AIItem(target: .mac, tool: "Codex", kind: kind, path: "/" + kind.rawValue,
+                   bytes: bytes, modified: .distantPast, fingerprint: "fixture", protection: nil)
+        }
+        func hit(_ items: [AIItem]) -> AIKind? {
+            let slices = AIStorageChart.slices(for: items, total: items.totalBytes)
+            return AIStorageChart.kind(at: CGPoint(x: 187, y: 106), in: slices)
+        }
+        let logs = item(.logs, 4096)
+        let caches = item(.caches, 4096)
+        #expect(hit([logs]) == .logs)
+        #expect(hit([logs, item(.sessions, 8192)]) == .sessions)
+        #expect(hit([logs, caches]) == .caches)
+        #expect(hit([caches, logs]) == .caches)
+    }
+
     @Test("Only a current, confirmed selection can remove items. Errors survive refresh.")
     func selectiveCleanup() async throws {
         let fm = FileManager.default

@@ -9,6 +9,7 @@ struct DirectoryFileEntry {
 }
 
 struct DirectoryContents {
+    var incomplete = false
     var files: [DirectoryFileEntry] = []
     var subdirectoryNames: [String] = []
     var mountPointNames: [String] = []
@@ -18,6 +19,14 @@ enum DirectoryReadResult {
     case contents(DirectoryContents, device: dev_t)
     case crossesDeviceBoundary
     case unreadable
+
+    var needsRetry: Bool {
+        switch self {
+        case .contents(let contents, _): contents.incomplete
+        case .crossesDeviceBoundary: false
+        case .unreadable: true
+        }
+    }
 }
 
 final class BulkDirectoryReader {
@@ -61,7 +70,12 @@ final class BulkDirectoryReader {
 
         while true {
             let count = getattrlistbulk(fd, &request, buffer, Self.bufferSize, 0)
-            if count <= 0 { break }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                contents.incomplete = true
+                break
+            }
 
             var offset = 0
             for _ in 0..<count {

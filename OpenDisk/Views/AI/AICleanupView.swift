@@ -168,9 +168,7 @@ struct AICleanupView: View {
                                    systemImage: "shippingbox",
                                    description: Text(workspace.dockerError ?? "Start a container, then rescan."))
         } else {
-            let warning = workspace.targets.filter(workspace.scope.includes).compactMap {
-                workspace.reports[$0]?.warnings.first
-            }.first
+            let warning = workspace.visibleWarning
             ContentUnavailableView(warning == nil ? "No AI files found" : "Scan incomplete",
                                    systemImage: warning == nil ? "sparkles" : "exclamationmark.triangle",
                                    description: Text(warning ?? "No files matched the supported AI locations."))

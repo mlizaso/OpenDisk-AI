@@ -73,7 +73,9 @@ enum TraversalScanner {
     ) async -> FileTree {
         guard let rootDevice = VolumeAttributes.deviceID(ofPath: path) else {
             metrics.addUnreadable()
-            return FileTree(rootName: rootName)
+            var tree = FileTree(rootName: rootName)
+            tree.markUnreadable(FileTree.rootID)
+            return tree
         }
         let devices = (allowedDevices ?? []).union([rootDevice])
         let state = WorkState(maxWorkers: workerCount ?? subtreeWorkerCount)
@@ -132,10 +134,11 @@ enum TraversalScanner {
             let outcome = reader.read(
                 directoryAt: item.path, allowedDevices: allowedDevices
             )
-            guard case .contents(let contents, let device) = outcome else {
-                if case .unreadable = outcome { metrics.addUnreadable() }
-                continue
+            if outcome.needsRetry {
+                metrics.addUnreadable()
+                tree.withLock { $0.markUnreadable(item.directoryID) }
             }
+            guard case .contents(let contents, let device) = outcome else { continue }
 
             var directoryBytes: Int64 = 0
             var countedSizes: [Int64] = []

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import OpenDisk
@@ -6,6 +7,35 @@ import Testing
 struct DockerAIServiceTests {
     private static let id = String(repeating: "a", count: 64)
     private let target = AITarget(id: Self.id, name: "sample", image: "linux")
+
+    @Test("All Linux catalog roots reach the container inventory exactly once")
+    func catalogCoverage() async throws {
+        let fixture = try Fixture()
+        var expected: [String: AIRule] = [:]
+        for (base, rules) in [("root", AIRule.homeRules), ("tmp", AIRule.temporaryRules)] {
+            for rule in rules {
+                let suffix = switch rule.layout {
+                case .file: ""
+                case .files: "/year/session.jsonl"
+                case .children, .directory: "/data"
+                }
+                let file = try fixture.write(base + "/" + rule.relativePath + suffix)
+                let path = rule.layout == .directory ? file.deletingLastPathComponent().path : file.path
+                expected[path] = rule
+            }
+        }
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(report.items.count == expected.count)
+        #expect(Set(report.items.map(\.path)) == Set(expected.keys))
+        for item in report.items {
+            let rule = try #require(expected[item.path])
+            #expect(item.tool == rule.tool && item.kind == rule.kind)
+            #expect(item.bytes > 0)
+            #expect((item.blockedReason != nil) == rule.reviewOnly)
+        }
+    }
 
     @Test("Discovery pins local sockets and returns full running IDs")
     func discovery() async throws {
@@ -17,6 +47,74 @@ struct DockerAIServiceTests {
         let invalid = AITarget(id: "--privileged", name: "test", image: nil)
         let report = await fixture.service.scan(invalid)
         #expect(!report.warnings.isEmpty)
+    }
+
+    @Test("CLI diagnostics stay separate from discovery, scan and removal responses")
+    func diagnostics() async throws {
+        let fixture = try Fixture()
+        try fixture.write("diagnostics")
+        let history = try fixture.write("root/.codex/history.jsonl")
+        try fixture.age()
+        let targets = try await fixture.service.containers()
+        #expect(targets == [target])
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        let item = try #require(report.items.first { $0.path == history.path })
+        try await fixture.service.remove(item)
+        #expect(!FileManager.default.fileExists(atPath: history.path))
+    }
+
+    @Test("A failed session stat keeps readable siblings paired with their metadata")
+    func partialSessionBatch() async throws {
+        let fixture = try Fixture()
+        let first = try fixture.write("root/.codex/sessions/first.jsonl")
+        let missing = try fixture.write("root/.codex/sessions/missing.jsonl")
+        let second = try fixture.write("root/.codex/sessions/second.jsonl", "second session")
+        try fixture.script("bin/stat", #"""
+        shift 2
+        status=0
+        for path do
+            case "$path" in
+                */missing.jsonl) status=1 ;;
+                *) /usr/bin/stat -f '%d %i %Xp %l %b %z %m %c' "$path" || exit 1 ;;
+            esac
+        done
+        exit "$status"
+        """#)
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(!report.warnings.isEmpty)
+        #expect(Set(report.items.map(\.path)) == [first.path, second.path])
+        let item = try #require(report.items.first { $0.path == second.path })
+        try await fixture.service.remove(item)
+        #expect(!FileManager.default.fileExists(atPath: second.path))
+        #expect(FileManager.default.fileExists(atPath: first.path))
+        #expect(FileManager.default.fileExists(atPath: missing.path))
+    }
+
+    @Test("Hard links count once within an item and keep it protected")
+    func sharedModel() async throws {
+        let fixture = try Fixture()
+        let blob = try fixture.write("root/.ollama/models/blob")
+        let other = try fixture.write("root/.ollama/models/other")
+        let models = blob.deletingLastPathComponent()
+        try FileManager.default.linkItem(at: blob, to: models.appendingPathComponent("alias"))
+        try fixture.age()
+        var expected: Int64 = 0
+        for entry in [models, blob, other] {
+            var info = stat()
+            try #require(lstat(entry.path, &info) == 0)
+            expected += info.st_blocks * 512
+        }
+        let report = await fixture.service.scan(target)
+        let item = try #require(report.items.first { $0.path == models.path })
+        #expect(item.bytes == expected)
+        #expect(item.protection != nil)
+        let unmarked = AIItem(target: target, tool: item.tool, kind: item.kind, path: item.path,
+                              bytes: item.bytes, modified: item.modified, fingerprint: item.fingerprint,
+                              protection: nil)
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(unmarked) }
+        #expect(FileManager.default.fileExists(atPath: blob.path))
     }
 
     @Test("Only reviewed JSONL files and dedicated item paths are eligible")
@@ -107,6 +205,9 @@ struct DockerAIServiceTests {
         let backup = try fixture.write("codex state/db-backups/backup")
         let recovery = try fixture.write("claude state/file-history/recovery")
         let database = try fixture.write("home/alex/.local/share/opencode/opencode.db")
+        let journal = try fixture.write("home/alex/.local/share/opencode/opencode.db-journal")
+        let wal = try fixture.write("codex state/logs_2.sqlite-wal")
+        try fixture.write("codex state/unrelated.sqlite-wal")
         let workspace = try fixture.write("tmp/claude-501/project/log")
         try fixture.write("tmp/claude-501-not-a-uid/work")
         try fixture.write("claude state/projects/team/README.md")
@@ -117,7 +218,8 @@ struct DockerAIServiceTests {
         let protected = report.items.filter { $0.blockedReason != nil }
         #expect(Set(selectable.map(\.path)) == [history.path, session.path, model.path, aider.path])
         #expect(Set(protected.map(\.path)) == [
-            backup.path, recovery.path, database.path, workspace.deletingLastPathComponent().deletingLastPathComponent().path,
+            backup.path, recovery.path, database.path, journal.path, wal.path,
+            workspace.deletingLastPathComponent().deletingLastPathComponent().path,
         ])
         for item in protected {
             await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
@@ -144,9 +246,20 @@ struct DockerAIServiceTests {
         let unrelated = try fixture.write("workspace/tmp/old-import")
         let scratch = try fixture.write("tmp/build-agent/run/scratch/log")
         try fixture.write("tmp/build-agent/run/worktrees/project")
+        let direct = try fixture.write("tmp/build-agent/scratch/log")
+        let renamed = try fixture.write("tmp/claude-501-build/scratch/log")
+        try fixture.write("tmp/claude-501-build/worktrees/project")
+        try fixture.write("tmp/claude-501-build-2/unrelated")
+        try fixture.write("tmp/build-agent/worktrees/project")
+        try fixture.write("tmp/build-agent/scratch/worktrees/project")
+        try fixture.write("tmp/build-agent/scratch/scratch/nested")
+        try fixture.write("tmp/other/scratch/unrelated")
         try fixture.age()
         let report = await fixture.service.scan(target)
-        #expect(Set(report.items.map(\.path)) == [unrelated.path, scratch.deletingLastPathComponent().path])
+        #expect(Set(report.items.map(\.path)) == [
+            unrelated.path, scratch.deletingLastPathComponent().path, direct.deletingLastPathComponent().path,
+            renamed.deletingLastPathComponent().path,
+        ])
         for item in report.items {
             #expect(item.protection != nil)
             let unmarked = AIItem(target: target, tool: item.tool, kind: item.kind, path: item.path,
@@ -156,6 +269,7 @@ struct DockerAIServiceTests {
         }
         #expect(FileManager.default.fileExists(atPath: unrelated.path))
         #expect(FileManager.default.fileExists(atPath: scratch.path))
+        #expect(FileManager.default.fileExists(atPath: direct.path))
     }
 
     @Test("Recursive sessions never absorb a nested agent home")
@@ -320,6 +434,7 @@ struct DockerAIServiceTests {
             """#)
             try script("docker", #"""
             export fixture=$(cd -P "${0%/*}" && pwd -P)
+            if [ -f "$fixture/diagnostics" ]; then echo "sample diagnostic" >&2; fi
             if [ "$1" = context ]; then cat "$fixture/endpoint"; exit; fi
             [ "$1" = --host ] && [ "$2" = unix:///fixture.sock ] || exit 1
             if [ "$3" = ps ]; then

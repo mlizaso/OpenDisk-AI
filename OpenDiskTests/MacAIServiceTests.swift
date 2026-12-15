@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import OpenDisk
 
@@ -16,6 +17,54 @@ struct MacAIServiceTests {
             try FileManager.default.moveItem(at: url, to: root.appendingPathComponent("Trashed"))
         }
         try await body(root, service)
+    }
+
+    @Test("Every catalog root reaches the Mac inventory exactly once in both modes")
+    func catalogCoverage() async throws {
+        try await withFixture { root, service in
+            var expected: [String: AIRule] = [:]
+            for rule in AIRule.homeRules + AIRule.macRules + AIRule.temporaryRules {
+                let suffix = switch rule.layout {
+                case .file: ""
+                case .files: "/year/session.jsonl"
+                case .children, .directory: "/data"
+                }
+                let file = try write(root, rule.relativePath + suffix)
+                let path = rule.layout == .directory ? file.deletingLastPathComponent().path : file.path
+                expected[path] = rule
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.warnings.isEmpty)
+                #expect(report.items.count == expected.count)
+                #expect(Set(report.items.map(\.path)) == Set(expected.keys))
+                for item in report.items {
+                    let rule = try #require(expected[item.path])
+                    #expect(item.tool == rule.tool && item.kind == rule.kind)
+                    #expect(item.bytes == 4096)
+                    #expect((item.protection != nil) == rule.reviewOnly)
+                }
+            }
+        }
+    }
+
+    @Test("A known database includes its allocated SQLite sidecars as read-only data")
+    func databaseCoverage() async throws {
+        try await withFixture { root, service in
+            let folder = root.appendingPathComponent(".codex")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let path = folder.appendingPathComponent("state_5.sqlite").path
+            var db: OpaquePointer?
+            try #require(sqlite3_open(path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            let sql = "PRAGMA journal_mode=WAL; CREATE TABLE example (data BLOB); INSERT INTO example VALUES (zeroblob(65536));"
+            try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+            try write(root, ".codex/unrelated.sqlite-wal")
+            let report = await service.scan(deep: true)
+            #expect(Set(report.items.map(\.path)) == [path, path + "-wal", path + "-shm"])
+            #expect(report.items.totalBytes >= 65536)
+            #expect(report.items.allSatisfy { $0.protection != nil })
+        }
     }
 
     @Test("Deep Scan finds relocated rules once, including owned, review-only and Git entries")
@@ -190,6 +239,8 @@ struct MacAIServiceTests {
     func nestedHome() async throws {
         try await withFixture { root, service in
             let backup = try write(root, ".codex/sessions/codex/db-backups/recovery.jsonl")
+            let history = try write(root, ".codex/sessions/codex/history.jsonl")
+            try write(root, ".codex/sessions/codex/auth.json")
             try age(backup)
             let before = await service.scan()
             let selected = try #require(before.items.first { $0.path == backup.path })
@@ -197,9 +248,148 @@ struct MacAIServiceTests {
                 home: root.path, temporaryDirectories: [], deepRoots: [root.path],
                 environment: ["CODEX_HOME": root.path + "/.codex/sessions/codex"]
             ) { _ in Issue.record("Attempted to remove a backup") }
-            let after = await nested.scan(deep: true)
-            #expect(!after.items.contains { $0.path == backup.path && $0.blockedReason == nil })
+            for deep in [false, true] {
+                let after = await nested.scan(deep: deep)
+                #expect(after.items.count == 2)
+                #expect(Set(after.items.map(\.path)) == [backup.path, history.path])
+                #expect(after.items.allSatisfy { $0.protection != nil })
+            }
             await #expect(throws: (any Error).self) { try await nested.remove(selected) }
+        }
+    }
+
+    @Test("Shared overrides retain distinct rules and cannot be reinterpreted during deep scan")
+    func sharedOverride() async throws {
+        try await withFixture { root, _ in
+            let custom = root.appendingPathComponent("relocated/.claude/projects")
+            let history = try write(custom, "history.jsonl")
+            let log = try write(custom, "debug/log")
+            try write(custom, "other.jsonl")
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                environment: ["CODEX_HOME": custom.path, "CLAUDE_CONFIG_DIR": custom.path]
+            ) { _ in Issue.record("Configured homes are read-only.") }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.items.count == 2)
+                #expect(Set(report.items.map(\.path)) == [history.path, log.path])
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+        }
+    }
+
+    @Test("Overridden temporary roots keep sibling discovery without counting a home twice")
+    func temporaryOverride() async throws {
+        try await withFixture { root, _ in
+            let temporary = root.appendingPathComponent("T")
+            let history = try write(temporary, "codex/history.jsonl")
+            let debug = try write(temporary, "claude-501/debug/log")
+            let other = try write(temporary, "claude-502/data")
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [temporary.path], deepRoots: [root.path],
+                environment: ["CODEX_HOME": temporary.path + "/codex",
+                              "CLAUDE_CONFIG_DIR": temporary.path + "/claude-501"]
+            ) { _ in Issue.record("Must not move files.") }
+            let report = await service.scan(deep: true)
+            #expect(Set(report.items.map(\.path)) == [history.path, debug.path, other.deletingLastPathComponent().path])
+            #expect(report.items.totalBytes == 3 * 4096)
+            #expect(report.items.allSatisfy { $0.protection != nil })
+        }
+    }
+
+    @Test("Credential and configuration markers protect non-scratch artifacts too")
+    func protectedArtifacts() async throws {
+        try await withFixture { root, service in
+            let cache = try write(root, ".codex/cache/auth.json")
+            let output = try write(root, ".codex/generated_images/export/.credentials.json")
+            let ordinary = try write(root, ".codex/cache/ordinary")
+            try age(output.deletingLastPathComponent())
+            let report = await service.scan()
+            let protected = report.items.filter { $0.protection != nil }
+            #expect(Set(protected.map(\.path)) == [cache.path, output.deletingLastPathComponent().path])
+            #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [ordinary.path])
+            for item in protected {
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+        }
+    }
+
+    @Test("Deep matches surrounding a configured home do not duplicate protected data")
+    func deepAggregateOverlap() async throws {
+        try await withFixture { root, _ in
+            let custom = root.appendingPathComponent("other/.codex/cache/shared/state")
+            let history = try write(custom, "history.jsonl")
+            let shared = custom.deletingLastPathComponent()
+            try write(shared, "another.bin")
+            let cache = try write(root, "other/.codex/cache/ordinary")
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                environment: ["CODEX_HOME": custom.path]
+            ) { _ in Issue.record("Must not move files.") }
+            let report = await service.scan(deep: true)
+            #expect(Set(report.items.map(\.path)) == [history.path, shared.path, cache.path])
+            #expect(report.items.totalBytes == 3 * 4096)
+            let parent = try #require(report.items.first { $0.path == shared.path })
+            #expect(parent.bytes == 4096 && parent.protection != nil)
+        }
+    }
+
+    @Test("An outer transcript rule can be registered after an inner home")
+    func nestedOverrides() async throws {
+        try await withFixture { root, _ in
+            let team = root.appendingPathComponent("team")
+            let codex = team.appendingPathComponent("projects/codex")
+            let history = try write(codex, "history.jsonl")
+            let other = try write(team, "projects/other/conversation.jsonl")
+            try write(codex, "unrelated.jsonl")
+            let service = MacAIService(
+                home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                environment: ["CODEX_HOME": codex.path, "CLAUDE_CONFIG_DIR": team.path]
+            ) { _ in Issue.record("Configured data is read-only.") }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(Set(report.items.map(\.path)) == [history.path, other.path])
+                #expect(report.items.count == 2)
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+        }
+    }
+
+    @Test("Inaccessible session branches do not hide readable siblings")
+    func incompleteSessions() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let first = try write(root, ".codex/sessions/2024/old.jsonl").deletingLastPathComponent()
+            let second = try write(root, ".codex/sessions/2025/old.jsonl").deletingLastPathComponent()
+            let readable = try write(root, ".codex/sessions/2026/current.jsonl")
+            defer {
+                for url in [first, second] {
+                    try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+                }
+            }
+            for url in [first, second] {
+                try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            }
+            let report = await service.scan()
+            #expect(report.items.map(\.path) == [readable.path])
+            #expect(report.warnings.count == 2)
+            try await service.remove(try #require(report.items.first))
+        }
+    }
+
+    @Test("Incomplete aggregates report partial sizes and stay protected")
+    func incompleteAggregate() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let locked = try write(root, ".codex/tmp/job/locked/data").deletingLastPathComponent()
+            try write(root, ".codex/tmp/job/other")
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+            let report = await service.scan()
+            let item = try #require(report.items.first)
+            #expect(item.bytes == 4096)
+            #expect(item.protection != nil)
+            #expect(!report.warnings.isEmpty)
         }
     }
 

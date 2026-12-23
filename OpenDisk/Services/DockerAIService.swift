@@ -4,9 +4,13 @@ import Foundation
 struct DockerAIService: Sendable {
     private let executable: URL
     private let timeout: Duration
-    private static let claudeWorkspace = AIRule("Claude Code", .scratch, "claude-<uid>", .directory, reviewOnly: true)
+    private static let numberedWorkspaces = AIRule.temporaryRules.map {
+        AIRule($0.tool, .scratch, $0.relativePath, .directory, reviewOnly: true)
+    }
     private static let agentScratch = AIRule("AI Agent", .scratch, "scratch", .directory, reviewOnly: true)
-    private static let rules = AIRule.homeRules + AIRule.temporaryRules + [claudeWorkspace, agentScratch]
+    private static let rules = AIRule.homeRules + AIRule.temporaryRules + numberedWorkspaces + [agentScratch]
+    private static let storeMarkers = (AIRule.protectedStoreNames + AIRule.protectedDirectoryPaths)
+        .joined(separator: ":")
 
     init(executable: URL? = nil, timeout: Duration = .seconds(60)) {
         let paths = [
@@ -40,7 +44,7 @@ struct DockerAIService: Sendable {
     }
 
     func remove(_ item: AIItem) async throws {
-        guard item.blockedReason == nil, Self.validPath(item.path),
+        guard item.blockedReason == nil, Self.validPath(item.path), !Self.insideProtectedDirectory(item.path),
               item.fingerprint.utf8.count == 64 else { throw Failure.changed }
         do {
             let (_, result) = try await execute(item.target, item: item)
@@ -52,6 +56,11 @@ struct DockerAIService: Sendable {
 
     private static func validID(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    // A recursive transcript scan reports individual files without their ancestors' metadata.
+    private static func insideProtectedDirectory(_ path: String) -> Bool {
+        AIRule.protectedDirectoryPaths.contains { path.contains("/\($0)/") }
     }
 
     private static func validPath(_ value: String) -> Bool {
@@ -74,11 +83,11 @@ struct DockerAIService: Sendable {
         guard Self.validID(target.id) else { throw Failure.invalid }
         let host = try await localHost()
         var args = ["--host", host, "exec", target.id, "/bin/sh", "-c", Self.script, "opendisk",
-                    host, target.id, item?.path ?? "", item?.fingerprint ?? ""]
+                    host, target.id, item?.path ?? "", item?.fingerprint ?? "", Self.storeMarkers]
         for (index, rule) in Self.rules.enumerated() {
             if item != nil && rule.reviewOnly { continue }
             let scope: String
-            if rule == Self.claudeWorkspace { scope = "uid" }
+            if Self.numberedWorkspaces.contains(rule) { scope = "uid" }
             else if rule == Self.agentScratch { scope = "scratch" }
             else { scope = index < AIRule.homeRules.count ? "home" : "tmp" }
             args += [String(index), scope, rule.relativePath, rule.layout.rawValue]
@@ -168,6 +177,10 @@ struct DockerAIService: Sendable {
                 warn("Skipped mounted, linked, version-controlled or inaccessible locations.")
                 continue
             }
+            if tag == "limit" {
+                warn("The temporary workspace search reached its depth or folder limit.")
+                continue
+            }
             let uncertain = tag.hasPrefix("?")
             guard let index = Int(uncertain ? String(tag.dropFirst()) : tag), rules.indices.contains(index),
                   let count = Int(try next()), count > 0, count <= 131072 else { throw Failure.invalid }
@@ -178,10 +191,15 @@ struct DockerAIService: Sendable {
                 paths.append(String(data: bytes, encoding: .utf8))
             }
             let metadata = try next()
-            let records = metadata.split(separator: "\n")
-            if records.last == "incomplete" {
+            var records = metadata.split(separator: "\n")
+            let incomplete = records.last == "incomplete"
+            if incomplete {
                 warn("Some items could not be inspected. Check container permissions.")
-                continue
+                // A partial file batch cannot be paired with its paths. A single
+                // aggregate still has a useful lower bound on its allocated size.
+                guard rule.layout == .children || rule.layout == .directory else { continue }
+                records.removeLast()
+                if records.isEmpty { continue }
             }
             guard metadata.hasSuffix("\n"), !records.isEmpty,
                   rule.layout == .files ? records.count == count : count == 1 else { throw Failure.invalid }
@@ -194,10 +212,18 @@ struct DockerAIService: Sendable {
                 var hash = SHA256()
                 hash.update(data: Data("\(host)\0\(target.id)\0\(path)\0\(index)\0".utf8))
                 var bytes: Int64 = 0, latest: Int64 = 0
+                var measured = false
                 var sharedFiles = Set<String>()
                 var protection: String? = rule.reviewOnly ? "Review only. May contain work or recovery data." : nil
                 if uncertain { protection = "Review only. Custom path could contain unrelated work." }
+                if protection == nil && insideProtectedDirectory(path) {
+                    protection = "Contains read-only app or recovery data"
+                }
                 for line in lines {
+                    if line == "store" {
+                        if protection == nil { protection = "Contains read-only app or recovery data" }
+                        continue
+                    }
                     if line == "sensitive" {
                         protection = "Contains possible credentials or configuration"
                         continue
@@ -211,6 +237,7 @@ struct DockerAIService: Sendable {
                           let links = Int(fields[3]), let blocks = Int64(fields[4]),
                           blocks >= 0, blocks <= (Int64.max - bytes) / 512,
                           let modified = Int64(fields[6]) else { throw Failure.invalid }
+                    measured = true
                     let type = mode & 0xf000
                     let shared = type == 0x8000 && links != 1
                     if shared || ![0x8000, 0x4000, 0xa000].contains(type) {
@@ -226,6 +253,10 @@ struct DockerAIService: Sendable {
                 hash.update(data: Data("complete".utf8))
                 if rule.relativePath == "apptec-agent" && path.hasSuffix("/worktrees") {
                     protection = "Reserved for Git worktrees"
+                }
+                if incomplete {
+                    guard measured else { continue }
+                    protection = "Some contents could not be checked"
                 }
                 // Never issue a removal fingerprint for a protected item.
                 let fingerprint = protection == nil ? hash.finalize().map { String(format: "%02x", $0) }.joined() : ""
@@ -243,8 +274,8 @@ struct DockerAIService: Sendable {
     set -u
     export LC_ALL=C PATH=/bin:/usr/bin:/sbin:/usr/sbin
     unset CDPATH
-    host=$1 id=$2 wanted=$3 expected=$4
-    shift 4
+    host=$1 id=$2 wanted=$3 expected=$4 store_markers=$5
+    shift 5
     fmt='%d %i %f %h %b %s %Y %Z'
     export fmt
     for tool in stat find sha256sum; do command -v "$tool" >/dev/null || exit 44; done
@@ -281,9 +312,22 @@ struct DockerAIService: Sendable {
         done
     }
     metadata() {
+        # Build find predicates from the same catalog on scan and removal.
+        candidate=$1 markers=$store_markers:
+        set --
+        while [ -n "$markers" ]; do
+            marker=${markers%%:*}
+            markers=${markers#*:}
+            case "$marker" in
+                */*) set -- "$@" -o -type d -path "*/$marker" ;;
+                *) set -- "$@" -o -type f -iname "$marker" ;;
+            esac
+        done
+        shift # Drop the leading -o.
         # Emit protection markers in addition to the metadata. Even a protected
         # file needs its own size and timestamp in the inventory.
-        find "$1" -xdev \( ! -name .git -o -exec /bin/sh -c 'echo git' \; \) \
+        find "$candidate" -xdev \( ! -name .git -o -exec /bin/sh -c 'echo git' \; \) \
+            \( ! \( "$@" \) -o -exec /bin/sh -c 'echo store' \; \) \
             \( ! \( -iname auth.json -o -iname .credentials.json -o -iname credentials.json \
                   -o -iname .claude.json -o -iname config.toml -o -iname settings.json \
                   -o -iname .env -o -iname .ssh -o -iname .gnupg -o -iname .aws \) \
@@ -306,8 +350,12 @@ struct DockerAIService: Sendable {
         manifest=
         if [ -d "$file" ]; then
             command -v base64 >/dev/null && command -v xargs >/dev/null || exit 44
-            manifest=$(find "$file" -xdev -depth -print0 | base64) || exit 44
-            [ -n "$manifest" ] || exit 42
+            # POSIX sh reports only base64's exit status. Signal find failures
+            # outside the encoded stream with a character absent from base64.
+            manifest=$({
+                { find "$file" -xdev -depth -print0 || printf '!' >&3; } | base64
+            } 3>&1) || exit 44
+            case "$manifest" in ''|*'!'*) exit 42 ;; esac
         fi
         # Metadata includes identity, mode, size, ctime and mtime for every
         # descendant. The marker is omitted on a failed traversal.
@@ -378,7 +426,8 @@ struct DockerAIService: Sendable {
                     [ "$scope" = home ] && [ "${relative%%/*}" = "$area" ] || continue
                     base=$home/${relative#*/}
                     if [ "$uncertain" = yes ]; then index=?$index; fi ;;
-                uid|scratch) [ "$scope" = "$area" ] || continue; base=$home ;;
+                uid) [ "$scope" = uid ] && [ "${home%-*}" = "/tmp/$relative" ] || continue; base=$home ;;
+                scratch) [ "$scope" = scratch ] || continue; base=$home ;;
                 *) [ "$scope" = "$area" ] || continue ;;
             esac
             # If this is a tool home, do not offer its children as generic scratch.
@@ -420,6 +469,10 @@ struct DockerAIService: Sendable {
             if [ -n "$wanted" ]; then
                 remove_item
             fi
+            if [ "$area" = scratch ]; then
+                search_workers "$base" 1
+                continue
+            fi
             case "$layout" in
                 directory|file) inspect_item "$base" ;;
                 children)
@@ -459,6 +512,35 @@ struct DockerAIService: Sendable {
             esac
         done
     }
+    # The top-level group has passed the physical path, Git and mount checks.
+    # Descend only into real directories, skipping worktrees and measured scratch.
+    search_workers() {
+        remaining=$((remaining - 1))
+        if [ ! -L "$1/worktrees" ] && [ -d "$1/worktrees" ] &&
+           [ ! -L "$1/scratch" ] && [ -d "$1/scratch" ]; then
+            if physical "$1/scratch" && unmounted "$1/scratch"; then
+                inspect_item "$1/scratch"
+            else
+                skipped
+            fi
+        fi
+        for child in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ ! -L "$child" ] && [ -d "$child" ] || continue
+            case "${child##*/}" in
+                worktrees|.git|node_modules|.venv) continue ;;
+                scratch) [ ! -d "$1/worktrees" ] || continue ;;
+            esac
+            case "$child." in
+                "$user_home_path"|"$codex_home"|"$claude_home"|"$cache_home") continue ;;
+            esac
+            if [ "$2" -ge 6 ] || [ "$remaining" -le 0 ]; then limited=yes; return; fi
+            if [ ! -r "$child" ] || [ ! -x "$child" ] || [ -e "$child/.git" ] || [ -L "$child/.git" ]; then
+                skipped
+                continue
+            fi
+            search_workers "$child" "$(($2 + 1))"
+        done
+    }
     # Alternate homes replace only the first component of matching tool rules.
     # Never reinterpret a whole home or system directory as a tool's state.
     configured() {
@@ -494,28 +576,23 @@ struct DockerAIService: Sendable {
     configured .claude "${CLAUDE_CONFIG_DIR:-}" "$@"
     configured .cache "${XDG_CACHE_HOME:-}" "$@"
     if [ -z "$wanted" ]; then
-        for group in /tmp/*; do
+        remaining=4096 limited=
+        for group in /tmp/* /tmp/.[!.]* /tmp/..?*; do
+            [ ! -L "$group" ] && [ -d "$group" ] || continue
             case "$group" in
-                /tmp/apptec-agent|/tmp/claude|/tmp/codex) continue ;;
-                /tmp/claude-[0-9]*)
-                    case "${group#/tmp/claude-}" in
-                        *[!0-9]*) ;;
+                /tmp/apptec-agent|/tmp/claude|/tmp/codex|/tmp/worktrees|/tmp/node_modules|/tmp/.venv) continue ;;
+            esac
+            case "${group%-*}" in
+                /tmp/apptec-agent|/tmp/claude|/tmp/codex)
+                    case "${group##*-}" in
+                        ''|*[!0-9]*) ;;
                         *) visit uid "$group" "$@"; continue ;;
                     esac ;;
             esac
-            # Renamed workers may be direct children of /tmp or grouped by tool.
-            physical "$group" && unmounted "$group" || continue
-            direct=
-            if [ -d "$group/worktrees" ] && [ -d "$group/scratch" ]; then
-                direct=$group/scratch
-                visit scratch "$direct" "$@"
-            fi
-            for run in "$group"/*; do
-                [ "$run" = "$direct" ] && continue
-                physical "$run" && [ -d "$run/worktrees" ] && [ -d "$run/scratch" ] || continue
-                visit scratch "$run/scratch" "$@"
-            done
+            if [ "$remaining" -le 0 ]; then limited=yes; continue; fi
+            visit scratch "$group" "$@"
         done
+        [ -z "$limited" ] || printf 'limit\0'
     fi
     [ -z "$wanted" ] || exit 42
     printf 'end\0'

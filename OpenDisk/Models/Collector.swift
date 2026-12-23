@@ -12,6 +12,8 @@ final class Collector {
     private var dragNoticeTask: Task<Void, Never>?
 
     private(set) var deletionProgress: DeletionProgress?
+    // The automatic rescan can remove the Collector bar before its result is seen.
+    var failedDeletion: Result?
 
     private(set) var draggingOut: [CollectedFile]?
     @ObservationIgnored var keepZones: [String: CGRect] = [:]
@@ -153,7 +155,8 @@ final class Collector {
     var pathSet: Set<String> { Set(items.lazy.map(\.path)) }
 
     struct Failure: Sendable { let path: String; let error: String }
-    struct Result: Sendable {
+    struct Result: Identifiable, Sendable {
+        let id = UUID()
         let freedBytes: Int64
         let deletedCount: Int
         let failures: [Failure]
@@ -192,6 +195,8 @@ final class Collector {
         for path in deletedPaths { identities.removeValue(forKey: path) }
         deletionProgress = nil
         undoStack.removeAll()
-        return Result(freedBytes: freed, deletedCount: deleted, failures: failures)
+        let result = Result(freedBytes: freed, deletedCount: deleted, failures: failures)
+        failedDeletion = failures.isEmpty ? nil : result
+        return result
     }
 }

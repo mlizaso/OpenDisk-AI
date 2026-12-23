@@ -36,18 +36,22 @@ The chart shows allocated bytes found, including protected items. The outer ring
 | ChatGPT and Codex | Desktop caches and logs, Codex session JSONL files, temporary files, generated images, shell snapshots and backups |
 | Claude and Claude Code | Desktop caches, project transcripts, history, debug logs, snapshots and temporary workspaces |
 | Other assistants | Gemini CLI, GitHub Copilot CLI, Cursor, Windsurf, Aider, Continue, OpenCode, Cline and Roo Code |
-| Agent workspaces | Per-session temporary folders, scratch data and recognizable workspace structures |
+| Agent workspaces | Per-session temporary folders, scratch data, Codex and Claude worktrees, and recognizable workspace structures |
 | Local model tools | Ollama, LM Studio, Hugging Face, Whisper and PyTorch downloads |
 
 The [location catalog](OpenDisk/Models/AIInventory.swift) defines the exact matches. See the storage notes for [Claude Code](https://code.claude.com/docs/en/how-claude-code-works), [Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference), [Gemini CLI](https://geminicli.com/docs/cli/auto-memory/) and [OpenCode](https://opencode.ai/docs/cli/providers/). Some databases contain account state, and some files are the only copy of a conversation or generated result. Sensitive mixed stores and uncertain matches stay read-only.
 
-For the recognized Codex and OpenCode databases, the inventory includes SQLite companion files (`-wal`, `-shm` and `-journal`). All parts of these databases are read-only.
+The inventory includes recognized Codex and OpenCode databases and their SQLite companion files (`-wal`, `-shm` and `-journal`). These files stay read-only even inside a larger cleanup item. Both platforms also report dedicated Codex and Claude worktrees and the Code Cache and GPUCache folders under `.config` for Claude, Cursor and Windsurf as read-only.
 
-Discovery uses file and directory metadata. It does not read prompts to infer a file’s origin, contact an AI service, or delete cloud history. A custom location without a recognizable name or structure can be missed. Environment overrides such as `CODEX_HOME` and `CLAUDE_CONFIG_DIR` must be visible to the process. **Settings** includes a Full Disk Access check. macOS permissions, inaccessible users, symlinks and volume boundaries limit what can be measured.
+On Mac, **Deep scan** also looks for standalone copies of those database files and renamed tool homes. It recognizes a Codex home by a known database or companion alongside `sessions` or `archived_sessions`. For Claude Code it looks for `history.jsonl`, `projects` and `file-history` together. Only matching catalog entries are shown, and these extra matches stay read-only.
+
+Discovery uses file and directory metadata. It does not read prompts to infer a file’s origin, contact an AI service, or delete cloud history. A custom location without a recognizable name or structure can be missed. Environment overrides such as `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `XDG_CACHE_HOME` must be visible to the process. **Settings** includes a Full Disk Access check. macOS permissions, inaccessible users, symlinks and volume boundaries limit what can be measured.
 
 ### Docker and Linux
 
-Docker is optional. The Mac app uses the Docker CLI with the current local Unix-socket context to list running containers. It uses their full IDs and runs a metadata scan inside each container with its configured user. It checks `/root`, `/home/*`, the process home, temporary locations and supported tool overrides. Renamed workspaces under `/tmp` with sibling scratch and worktree directories are reported for inspection. Deep scan expands the Mac search only. The app never starts stopped containers or prunes images, volumes or build caches.
+Docker is optional. The Mac app uses the Docker CLI with the current local Unix-socket context to list running containers. It uses their full IDs and runs a metadata scan inside each container with its configured user. It checks `/root`, `/home/*`, the process home, temporary locations and supported tool overrides. Deep scan expands the Mac search only. The app never starts stopped containers or prunes images, volumes or build caches.
+
+Under `/tmp`, the inventory includes numbered Codex, Claude and AppTec Agent workspaces. It also looks for paired `scratch` and `worktrees` folders inside renamed or hidden groups and reports the scratch folder once. This search checks up to six levels and 4,096 directories per container. **Scan notes** reports when a limit is reached. Partially measured folders show only the bytes observed and stay read-only.
 
 Images need a compatible Linux `/bin/sh`, `/proc/self/mountinfo` and common tools such as `find`, `stat` and `sha256sum`. Directory removal also uses `base64` and `xargs`. Unavailable containers stay listed with a warning. Rules crossing mounted storage are skipped. Use this feature only with containers you trust.
 

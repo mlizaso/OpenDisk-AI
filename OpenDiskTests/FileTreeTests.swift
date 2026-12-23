@@ -39,6 +39,25 @@ struct FileTreeSerializationTests {
         var blob = tree.serializedData()
         blob.removeLast(8)
         #expect(FileTree(serializedData: blob) == nil)
+        var extra = tree.serializedData()
+        extra.append(0)
+        #expect(FileTree(serializedData: extra) == nil)
+    }
+
+    @Test("cache decoding rejects inconsistent tree relationships and invalid child names")
+    func invalidTreesRejected() {
+        var tree = FileTree(rootName: "/")
+        let file = tree.addNode(name: "a", parent: FileTree.rootID, size: 1, isDirectory: false)
+        var repeated = tree
+        repeated.link(file, under: FileTree.rootID)
+        #expect(FileTree(serializedData: repeated.serializedData()) == nil)
+
+        var nested = tree
+        nested.addNode(name: "b", parent: file, size: 2, isDirectory: false)
+        #expect(FileTree(serializedData: nested.serializedData()) == nil)
+
+        tree.addNode(name: "nested/file", parent: FileTree.rootID, size: 2, isDirectory: false)
+        #expect(FileTree(serializedData: tree.serializedData()) == nil)
     }
 }
 

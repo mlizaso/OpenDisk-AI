@@ -25,6 +25,19 @@ struct AIInventoryTests {
         #expect(!rule.acceptsFile("project/auth.json"))
     }
 
+    @Test("Dedicated worktrees and extra desktop caches are inventory only")
+    func readOnlyWorkspacesAndCaches() throws {
+        let folders = [".codex/worktrees", ".claude/worktrees"]
+        let caches = ["Claude", "Cursor", "Windsurf"].flatMap { tool in
+            ["Code Cache", "GPUCache"].map { ".config/\(tool)/\($0)" }
+        }
+        for path in folders + caches {
+            let rule = try #require(AIRule.homeRules.first { $0.relativePath == path })
+            #expect(rule.reviewOnly)
+            #expect(rule.kind == (folders.contains(path) ? .scratch : .caches))
+        }
+    }
+
     @Test func identityPreservesContainerAndFilenameBytes() {
         let other = AITarget(id: "abc", name: "test", image: "image")
         let original = makeItem(path: "/tmp/caf\u{e9}")

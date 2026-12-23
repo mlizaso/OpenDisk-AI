@@ -272,6 +272,91 @@ struct DockerAIServiceTests {
         #expect(FileManager.default.fileExists(atPath: direct.path))
     }
 
+    @Test("Numeric temporary workspaces include each tool once and remain read-only")
+    func numberedWorkspaces() async throws {
+        let fixture = try Fixture()
+        let tools = ["apptec-agent-502": "AppTec Agent", "codex-501": "Codex", "claude-500": "Claude Code"]
+        for folder in tools.keys {
+            try fixture.write("tmp/\(folder)/scratch/output")
+            try fixture.write("tmp/\(folder)/worktrees/project")
+            try fixture.write("tmp/\(folder)-copy/unrelated")
+        }
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.items.count == tools.count)
+        for (folder, tool) in tools {
+            let item = try #require(report.items.first { $0.path == fixture.root.path + "/tmp/" + folder })
+            #expect(item.tool == tool && item.kind == .scratch)
+            #expect(item.blockedReason != nil && item.fingerprint.isEmpty)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: item.path + "/scratch/output"))
+        }
+    }
+
+    @Test("Renamed workers in hidden and nested groups count scratch once and respect boundaries")
+    func nestedWorkspaces() async throws {
+        let fixture = try Fixture()
+        let hidden = try fixture.write("tmp/.jobs/group/.date/run/scratch/output")
+        try fixture.write("tmp/.jobs/group/.date/run/worktrees/project")
+        let visible = try fixture.write("tmp/jobs/tool/run/scratch/output")
+        try fixture.write("tmp/jobs/tool/run/worktrees/project")
+        try fixture.write("tmp/jobs/tool/run/scratch/nested/scratch/output")
+        try fixture.write("tmp/jobs/tool/run/scratch/nested/worktrees/project")
+        try fixture.write("tmp/jobs/tool/run/worktrees/repo/scratch/output")
+        try fixture.write("tmp/jobs/tool/run/worktrees/repo/worktrees/project")
+        try fixture.write("tmp/other/only/scratch/unrelated")
+        try fixture.write("tmp/mounted/group/run/worktrees/project")
+        let mounted = try fixture.write("tmp/mounted/group/run/scratch/output")
+        try fixture.mount(mounted.deletingLastPathComponent())
+        try fixture.link("tmp/alias", to: fixture.root.appendingPathComponent("tmp/.jobs"))
+        try fixture.write("tmp/linked/scratch/output")
+        try fixture.link("tmp/linked/worktrees", to: fixture.root.appendingPathComponent("tmp/jobs"))
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        let paths = [hidden, visible].map { $0.deletingLastPathComponent().path }
+        #expect(report.items.map(\.path).sorted() == paths.sorted())
+        for item in report.items {
+            #expect(item.blockedReason != nil && item.fingerprint.isEmpty)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        }
+        for file in [hidden, visible, mounted] { #expect(FileManager.default.fileExists(atPath: file.path)) }
+    }
+
+    @Test("The temporary search reports its depth limit without losing measured workspaces")
+    func workspaceDepthLimit() async throws {
+        let fixture = try Fixture()
+        let group = "tmp/one/two/three/four/five/six"
+        let measured = try fixture.write(group + "/scratch/output")
+        try fixture.write(group + "/worktrees/project")
+        try fixture.write(group + "/seven/scratch/output")
+        try fixture.write(group + "/seven/worktrees/project")
+        let report = await fixture.service.scan(target)
+        #expect(report.items.map(\.path) == [measured.deletingLastPathComponent().path])
+        #expect(report.warnings.contains { $0.contains("limit") })
+    }
+
+    @Test("Partial folder metadata counts only measured entries and cannot authorize removal")
+    func partialAggregate() async throws {
+        let fixture = try Fixture()
+        let readable = try fixture.write("tmp/apptec-agent/partial/readable")
+        let skipped = try fixture.write("tmp/apptec-agent/partial/other")
+        let folder = readable.deletingLastPathComponent()
+        try fixture.age()
+        var bytes: Int64 = 0
+        for entry in [folder, readable] {
+            var info = stat()
+            try #require(lstat(entry.path, &info) == 0)
+            bytes += info.st_blocks * 512
+        }
+        let report = await fixture.service.scan(target)
+        #expect(!report.warnings.isEmpty)
+        let item = try #require(report.items.first { $0.path == folder.path })
+        #expect(item.bytes == bytes)
+        #expect(item.blockedReason != nil && item.fingerprint.isEmpty)
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        for file in [readable, skipped] { #expect(FileManager.default.fileExists(atPath: file.path)) }
+    }
+
     @Test("Recursive sessions never absorb a nested agent home")
     func nestedHome() async throws {
         let fixture = try Fixture()
@@ -331,6 +416,45 @@ struct DockerAIServiceTests {
         #expect(FileManager.default.fileExists(atPath: nested.path))
     }
 
+    @Test("Nested stores and recovery directories protect their enclosing scratch folders")
+    func nestedStores() async throws {
+        let fixture = try Fixture()
+        let stores = try [
+            fixture.write("tmp/apptec-agent/state/.codex/state_5.sqlite"),
+            fixture.write("tmp/apptec-agent/journal/.local/share/opencode/opencode.db-wal"),
+            fixture.write("tmp/apptec-agent/recovery/.claude/file-history/recovery"),
+        ]
+        let ordinary = try fixture.write("tmp/apptec-agent/ordinary/db-backups/copy")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        let safe = try #require(report.items.first { $0.path.hasSuffix("/ordinary") })
+        let protected = report.items.filter { $0.id != safe.id }
+        #expect(protected.count == stores.count)
+        for item in protected {
+            #expect(item.blockedReason != nil && item.fingerprint.isEmpty)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        }
+        try await fixture.service.remove(safe)
+        #expect(!FileManager.default.fileExists(atPath: ordinary.path))
+        for store in stores { #expect(FileManager.default.fileExists(atPath: store.path)) }
+    }
+
+    @Test("Recursive sessions preserve nested recovery data and leave unrelated transcripts eligible")
+    func nestedSessionBackup() async throws {
+        let fixture = try Fixture()
+        let backup = try fixture.write("root/.codex/sessions/year/.codex/db-backups/copy.jsonl")
+        let ordinary = try fixture.write("root/.codex/sessions/year/db-backups/copy.jsonl")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        let protected = try #require(report.items.first { $0.path == backup.path })
+        #expect(protected.blockedReason != nil && protected.fingerprint.isEmpty)
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(protected) }
+        let item = try #require(report.items.first { $0.path == ordinary.path })
+        try await fixture.service.remove(item)
+        #expect(!FileManager.default.fileExists(atPath: ordinary.path))
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+    }
+
     @Test("An ordinary home, linked config, mounted cache or directory posing as history is skipped")
     func unsafeHomes() async throws {
         let fixture = try Fixture()
@@ -362,6 +486,20 @@ struct DockerAIServiceTests {
         let refreshed = await fixture.service.scan(target)
         #expect(refreshed.items.isEmpty && !refreshed.warnings.isEmpty)
         #expect(FileManager.default.fileExists(atPath: transcript.path))
+    }
+
+    @Test("A partial directory listing aborts removal before deleting any entries")
+    func incompleteManifest() async throws {
+        let fixture = try Fixture()
+        let first = try fixture.write("tmp/apptec-agent/run/first")
+        let second = try fixture.write("tmp/apptec-agent/run/second")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        let item = try #require(report.items.first)
+        try fixture.write("incomplete")
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        #expect(FileManager.default.fileExists(atPath: first.path))
+        #expect(FileManager.default.fileExists(atPath: second.path))
     }
 
     @Test("Worktrees stay protected and files added after verification survive")
@@ -430,6 +568,14 @@ struct DockerAIServiceTests {
                 ./*) case "$PWD" in "$fixture"/*) ;; *) exit 7 ;; esac ;;
                 *) exit 7 ;;
             esac
+            if [ -f "$fixture/incomplete" ] && [ "$3" = -depth ]; then
+                printf '%s\0' "$1/first"
+                exit 1
+            fi
+            if [ "$1" = "$fixture/tmp/apptec-agent/partial" ]; then
+                stat -c "$fmt" "$1" "$1/readable"
+                exit 1
+            fi
             exec /usr/bin/find "$@"
             """#)
             try script("docker", #"""

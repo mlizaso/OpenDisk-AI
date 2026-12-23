@@ -43,7 +43,7 @@ enum IncrementalUpdater {
 
         guard !isCancelled() else { return false }
         refreshLargeFileSizes(in: tree, rootPath: rootPath)
-        tree.withLock { $0.normalizeHardLinks() }
+        tree.withLock { $0.finishIncrementalUpdate() }
         return true
     }
 

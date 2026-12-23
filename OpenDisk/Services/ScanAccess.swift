@@ -75,7 +75,6 @@ final class ScanAccess {
         return grant
     }
 
-    @discardableResult
     func beginAccess(toPath path: String) -> Bool {
         guard Self.isSandboxed else { return true }
         guard let root = grantRoot(containing: path) else { return false }
@@ -83,14 +82,21 @@ final class ScanAccess {
         guard let data = bookmarks[root] else { return false }
 
         var stale = false
-        guard let url = try? URL(
-            resolvingBookmarkData: data, options: .withSecurityScope,
-            relativeTo: nil, bookmarkDataIsStale: &stale
-        ), url.startAccessingSecurityScopedResource() else { return false }
+        guard let url = Self.resolveBookmark(data, forRoot: root, stale: &stale),
+              url.startAccessingSecurityScopedResource() else { return false }
 
         accessing[root] = url
         if stale { store(url) }
         return true
+    }
+
+    // A bookmark can follow a moved folder, but the scanner uses the path selected in the picker.
+    static func resolveBookmark(_ data: Data, forRoot root: String, stale: inout Bool) -> URL? {
+        guard let url = try? URL(
+            resolvingBookmarkData: data, options: .withSecurityScope,
+            relativeTo: nil, bookmarkDataIsStale: &stale
+        ), (url.path as NSString).standardizingPath == (root as NSString).standardizingPath else { return nil }
+        return url
     }
 
     func endAccess(toPath path: String) {

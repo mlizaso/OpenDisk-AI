@@ -217,6 +217,7 @@ struct CollectorTests {
 
         #expect(result.deletedCount == 2)
         #expect(result.failures.isEmpty)
+        #expect(collector.failedDeletion == nil)
         #expect(result.freedBytes == 12)
         #expect(!FileManager.default.fileExists(atPath: a.path))
         #expect(!FileManager.default.fileExists(atPath: dir.path))
@@ -240,6 +241,7 @@ struct CollectorTests {
 
         #expect(result.deletedCount == 1)
         #expect(result.failures.count == 1)
+        #expect(collector.failedDeletion?.id == result.id)
         #expect(result.failures.first?.path == doomed.path)
         #expect(result.freedBytes == 4)
         #expect(collector.count == 1)
@@ -317,6 +319,8 @@ struct CollectorTests {
         let result = await collector.deleteAll()
         #expect(result.deletedCount == 0)
         #expect(result.failures.count == 1)
+        #expect(collector.failedDeletion?.failures.first?.path == target.path)
+        #expect(collector.failedDeletion?.failures.first?.error.isEmpty == false)
         #expect(FileManager.default.fileExists(atPath: child.path))
     }
 

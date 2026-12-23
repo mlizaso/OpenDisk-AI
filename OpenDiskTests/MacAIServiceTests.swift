@@ -67,6 +67,47 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Nested read-only stores protect scratch and transcript items on scan and recheck")
+    func nestedReadOnlyStores() async throws {
+        try await withFixture { root, _ in
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path]) { _ in
+                Issue.record("A read-only store must not reach Trash.")
+            }
+            let scratch = root.appendingPathComponent(".codex/tmp")
+            let stores = [
+                "database/.codex/state_5.sqlite", "companion/opencode.db-wal",
+                "backup/.codex/db-backups/recovery", "desktop/Library/Application Support/com.openai.chat/data"
+            ]
+            var protected = Set<String>()
+            for store in stores {
+                var folder = try write(scratch, store).deletingLastPathComponent()
+                while folder.path != scratch.path {
+                    try age(folder)
+                    if folder.deletingLastPathComponent().path == scratch.path { protected.insert(folder.path) }
+                    folder = folder.deletingLastPathComponent()
+                }
+            }
+            let backup = try write(root, ".codex/sessions/project/.codex/db-backups/recovery.jsonl")
+            protected.insert(backup.path)
+            let ordinary = try write(scratch, "state_5.sqlite-wal.old")
+            let session = try write(root, ".codex/sessions/project/db-backups/session.jsonl")
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.items.count == protected.count + 2)
+                #expect(Set(report.items.filter { $0.protection != nil }.map(\.path)) == protected)
+                #expect(Set(report.items.filter { $0.blockedReason == nil }.map(\.path)) == [ordinary.path, session.path])
+                for item in report.items where protected.contains(item.path) {
+                    // Recheck independently of the protection flag supplied by the caller.
+                    let reviewed = AIItem(target: item.target, tool: item.tool, kind: item.kind, path: item.path,
+                                          bytes: item.bytes, modified: item.modified, fingerprint: item.fingerprint,
+                                          protection: nil)
+                    #expect(reviewed.blockedReason == nil)
+                    await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
+                }
+            }
+        }
+    }
+
     @Test("Deep Scan finds relocated rules once, including owned, review-only and Git entries")
     func deepRules() async throws {
         try await withFixture { root, service in
@@ -133,6 +174,86 @@ struct MacAIServiceTests {
                 #expect(item.protection != nil)
                 await #expect(throws: (any Error).self) { try await service.remove(item) }
             }
+        }
+    }
+
+    @Test("A relocated cache root adds only known read-only caches in both scan modes")
+    func relocatedCaches() async throws {
+        try await withFixture { root, _ in
+            let standard = try write(root, ".cache/whisper/default")
+            let custom = root.appendingPathComponent("shared caches")
+            let relocated = try ["opencode/data", "whisper/model", "huggingface/hub/model", "torch/hub/checkpoints/one"]
+                .map { try write(custom, $0).path }
+            try write(custom, "torch/hub/unrelated")
+            try write(custom, "other/cache")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["XDG_CACHE_HOME": custom.path]) { _ in
+                Issue.record("A relocated cache must not reach Trash.")
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.warnings.isEmpty)
+                #expect(report.items.count == 5)
+                #expect(report.items.totalBytes == 5 * 4096)
+                #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [standard.path])
+                #expect(Set(report.items.filter { $0.protection != nil }.map(\.path)) == Set(relocated))
+                for item in report.items where item.path != standard.path {
+                    await #expect(throws: (any Error).self) { try await service.remove(item) }
+                }
+            }
+        }
+    }
+
+    @Test("Deep scan recognizes renamed homes and detached databases without overlapping matches")
+    func renamedHomes() async throws {
+        try await withFixture { root, service in
+            let codex = try [
+                "offline/state_5.sqlite", "offline/sessions/year/session.jsonl",
+                "offline/archived_sessions/rollout-2025-02-15.jsonl", "offline/generated_images/image.png"
+            ].map { try write(root, $0).path }
+            let cache = try write(root, "offline/cache/entry/opencode.db-wal").deletingLastPathComponent()
+            try age(cache)
+            let claude = try [
+                "copy/history.jsonl", "copy/projects/project/session.jsonl", "copy/file-history/backup", "copy/debug/log"
+            ].map { try write(root, $0).path }
+            let database = try write(root, "archives/opencode.db")
+            let companion = try write(root, "elsewhere/logs_2.sqlite-journal")
+            for path in ["offline/auth.json", "offline/sessions/notes.md", "copy/projects/memory.md",
+                         "other/history.jsonl", "other/projects/data.jsonl", "other/sessions/data.jsonl",
+                         "other/cache/file", "other/opencode.db.old", "other/unrelated.sqlite-wal"] {
+                try write(root, path)
+            }
+            let normal = await service.scan()
+            #expect(normal.items.isEmpty)
+            let report = await service.scan(deep: true)
+            let expected = codex + claude + [cache.path, database.path, companion.path]
+            #expect(report.warnings.isEmpty)
+            #expect(report.items.count == expected.count)
+            #expect(report.items.totalBytes == Int64(expected.count * 4096))
+            #expect(Set(report.items.map(\.path)) == Set(expected))
+            for item in report.items {
+                let tool = item.path == database.path ? "OpenCode" : (claude.contains(item.path) ? "Claude Code" : "Codex")
+                #expect(item.tool == tool)
+                #expect(item.protection != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Trashed").path))
+        }
+    }
+
+    @Test("A newly recognized copied home blocks a previously reviewed nested session")
+    func renamedHomeRecheck() async throws {
+        try await withFixture { root, service in
+            let file = try write(root, "archive/sessions/backup/.codex/sessions/month/session.jsonl")
+            let before = await service.scan(deep: true)
+            let reviewed = try #require(before.items.first { $0.path == file.path })
+            #expect(reviewed.blockedReason == nil)
+            try write(root, "archive/state_5.sqlite-shm")
+            let after = await service.scan(deep: true)
+            #expect(after.items.count == 2)
+            #expect(after.items.allSatisfy { $0.protection != nil })
+            await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
+            #expect(FileManager.default.fileExists(atPath: file.path))
         }
     }
 

@@ -14,7 +14,7 @@ struct DiskAnalysisView: View {
     @State private var isCollectorTargeted = false
     @State private var currentPath: String
     @State private var breadcrumbs: [String] = []
-    @State private var hasInitiallyScanned = false
+    @State private var hasAccess: Bool?
     @State private var searchText = ""
     @State private var searchPresented = false
     @State private var isShowingUnmountConfirmation = false
@@ -39,6 +39,26 @@ struct DiskAnalysisView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if hasAccess == true {
+                analysis
+            } else if hasAccess == false {
+                ContentUnavailableView(
+                    "Folder Access Required", systemImage: "lock.slash",
+                    description: Text("Go back and choose the folder again. It may have moved or its access may have expired.")
+                )
+            } else {
+                ProgressView()
+            }
+        }
+        .onAppear { hasAccess = scanAccess.beginAccess(toPath: rootPath) }
+        .onDisappear {
+            if hasAccess == true { scanAccess.endAccess(toPath: rootPath) }
+            hasAccess = nil
+        }
+    }
+
+    private var analysis: some View {
         VStack(spacing: 0) {
             BreadcrumbBar(
                 currentPath: currentPath,
@@ -126,9 +146,6 @@ struct DiskAnalysisView: View {
                     handleQuickLookKey(event)
                 }
             }
-            guard !hasInitiallyScanned else { return }
-            hasInitiallyScanned = true
-            scanAccess.beginAccess(toPath: rootPath)
             Task { await analyzer.scanDirectory(rootPath) }
         }
         .task(id: rootPath) { await refreshVolumeCapacity() }
@@ -142,7 +159,6 @@ struct DiskAnalysisView: View {
             }
             quickLookURL = nil
             analyzer.cancelCurrentScan()
-            scanAccess.endAccess(toPath: rootPath)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if analyzer.needsFullDiskAccess {
@@ -177,6 +193,25 @@ struct DiskAnalysisView: View {
             currentPath = newPath
         }
         .environment(collector)
+        .sheet(item: $collector.failedDeletion) { result in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Collector results").font(.title2.bold())
+                Text("\(result.deletedCount) deleted · \(result.failures.count) need attention")
+                List(result.failures, id: \.path) { failure in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: failure.path.debugDescription).font(.body.monospaced())
+                        Text(verbatim: failure.error).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                }
+                Button("Done") { collector.failedDeletion = nil }
+                    .keyboardShortcut(.defaultAction)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .padding(20)
+            .frame(width: 540, height: 340)
+        }
         .background {
             Button("Undo Collect") { collector.undo() }
                 .keyboardShortcut("z", modifiers: .command)

@@ -38,7 +38,7 @@ struct MacAIService: Sendable {
         var configured = Set<String>()
         var custom = Set<String>()
         // Register outer stores first so the nested-home policy is independent of tool order.
-        let overrides = [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")].compactMap {
+        let overrides = [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude"), ("XDG_CACHE_HOME", ".cache")].compactMap {
             key, prefix -> (String, String)? in
             guard let raw = environment[key], raw.hasPrefix("/") else { return nil }
             return (URL(filePath: raw).standardizedFileURL.path, prefix)
@@ -223,6 +223,10 @@ struct MacAIService: Sendable {
         let rules = AIRule.homeRules + AIRule.macRules
         let byName = Dictionary(grouping: rules) { ($0.relativePath as NSString).lastPathComponent }
         let files = Set(rules.filter { $0.layout == .file }.map { ($0.relativePath as NSString).lastPathComponent })
+        let codexStores = Set(AIRule.homeRules.filter {
+            $0.reviewOnly && $0.layout == .file && $0.relativePath.hasPrefix(".codex/")
+        }.map { ($0.relativePath as NSString).lastPathComponent })
+        let markers = codexStores.union(["sessions", "archived_sessions", "history.jsonl", "projects", "file-history"])
         let known = standardRoots.union(locations.flatMap { base, rules in
             rules.map { Self.physicalPath(base + "/" + $0.relativePath).lowercased() }
         })
@@ -246,8 +250,10 @@ struct MacAIService: Sendable {
                 visited += 1
                 if visited.isMultiple(of: 2_000) { progress?(visited) }
                 do {
+                    // Keep home markers visible during a selected-branch recheck. A copied home
+                    // can now surround a previously eligible path.
                     let entries = try folder.children(only: selected, skipRepositories: selected != nil,
-                                                      searchingFor: files) { error in
+                                                      searchingFor: files, including: markers) { error in
                         if selected != nil { throw error }
                         skipped += 1
                     }
@@ -255,8 +261,14 @@ struct MacAIService: Sendable {
                     let git = entries.contains { $0.name.lowercased() == ".git" }
                     let risk = inherited ?? (git ? "Inside a Git repository or worktree" : nil)
                     let temporary = temporaryRoots.contains(Self.physicalPath(folder.path))
+                    let codex = entries.contains { $0.isFile && codexStores.contains($0.name) } &&
+                        entries.contains { $0.isDirectory && ($0.name == "sessions" || $0.name == "archived_sessions") }
+                    let claude = entries.contains { $0.isFile && $0.name == "history.jsonl" } &&
+                        entries.contains { $0.isDirectory && $0.name == "projects" } &&
+                        entries.contains { $0.isDirectory && $0.name == "file-history" }
                     for entry in entries {
                         try Task.checkCancellation()
+                        if let selected, selected != entry.path && !selected.hasPrefix(entry.path + "/") { continue }
                         let physical = Self.physicalPath(entry.path).lowercased()
                         guard devices.contains(entry.info.st_dev), entry.isDirectory || entry.isFile,
                               !excluded.contains(entry.path), !known.contains(physical), !customRoots.contains(physical),
@@ -267,7 +279,8 @@ struct MacAIService: Sendable {
                             continue
                         }
 
-                        if let rule = byName[entry.name]?.first(where: {
+                        let candidates = byName[entry.name] ?? []
+                        if let rule = candidates.first(where: {
                             entry.path.hasSuffix("/" + $0.relativePath) && ($0.layout == .file) == entry.isFile
                         }) {
                             guard entry.isOwned else { continue }
@@ -276,7 +289,12 @@ struct MacAIService: Sendable {
                             let reason = risk ?? (owned ? nil : "Outside a user-owned location")
                             try collect(entry, rule: rule, only: selected, parents: parents,
                                         protection: reason, into: &report)
-                        } else if let rule = entry.possibleArtifact(in: folder, siblings: entries, temporary: temporary) {
+                        } else if let rule = candidates.first(where: {
+                            guard ($0.layout == .file) == entry.isFile else { return false }
+                            return ($0.reviewOnly && entry.isFile) ||
+                                (codex && $0.relativePath == ".codex/" + entry.name) ||
+                                (claude && $0.relativePath == ".claude/" + entry.name)
+                        }) ?? entry.possibleArtifact(in: folder, siblings: entries, temporary: temporary) {
                             if selected == nil && entry.isOwned {
                                 try collect(entry, rule: rule, only: nil,
                                             protection: "Possible AI artifact. Review its location manually.", into: &report)
@@ -311,6 +329,15 @@ struct MacAIService: Sendable {
             "auth.json", ".credentials.json", "credentials.json", ".claude.json",
             "config.toml", "settings.json", ".env", ".ssh", ".gnupg", ".aws",
         ]
+        private static let protectedStoreNames = Set(AIRule.protectedStoreNames.map { $0.lowercased() })
+        private static let protectedDirectories = (AIRule.protectedDirectoryPaths + AIRule.macRules
+            .filter { $0.reviewOnly && $0.layout != .file }
+            .map(\.relativePath)).map { "/" + $0.lowercased() + "/" }
+
+        private var insideProtectedDirectory: Bool {
+            let location = path.lowercased() + (isDirectory ? "/" : "")
+            return Self.protectedDirectories.contains { location.contains($0) }
+        }
 
         func possibleArtifact(in parent: Entry, siblings: [Entry], temporary: Bool) -> AIRule? {
             if isFile, name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") {
@@ -357,7 +384,7 @@ struct MacAIService: Sendable {
         }
 
         func children(only selected: String? = nil, skipRepositories: Bool = false,
-                      searchingFor files: Set<String>? = nil,
+                      searchingFor files: Set<String>? = nil, including markers: Set<String> = [],
                       onMissing: (Error) throws -> Void = { throw $0 }) throws -> [Entry] {
             let fd = open(physicalPath(path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
             guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -391,7 +418,7 @@ struct MacAIService: Sendable {
                    !files.contains(name), !name.hasPrefix("rollout-"),
                    !(name.hasPrefix(".") && name.lowercased() == ".git") { continue }
                 let child = path == "/" ? "/" + name : path + "/" + name
-                if let selected, selected != child && !selected.hasPrefix(child + "/") { continue }
+                if let selected, selected != child && !selected.hasPrefix(child + "/"), !markers.contains(name) { continue }
                 var metadata = stat()
                 guard fstatat(fd, name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 else {
                     let error = POSIXError(.init(rawValue: errno) ?? .EIO)
@@ -424,12 +451,18 @@ struct MacAIService: Sendable {
                     protection = "Contains a mount or another user's files"
                     continue
                 }
-                if entry.name.lowercased() == ".git" ||
-                    (rule.relativePath == "apptec-agent" && entry.name.lowercased() == "worktrees") {
+                let name = entry.name.lowercased()
+                if name == ".git" || (rule.relativePath == "apptec-agent" && name == "worktrees") {
                     protection = "Contains a Git repository or worktree"
                 }
-                if Self.sensitiveNames.contains(entry.name.lowercased()) {
+                if Self.sensitiveNames.contains(name) {
                     protection = "Contains possible credentials or configuration"
+                }
+                // Aggregates visit each directory. A transcript item starts at the file itself.
+                if protection == nil,
+                   (entry.isFile && Self.protectedStoreNames.contains(name)) ||
+                   ((entry.isDirectory || isFile) && entry.insideProtectedDirectory) {
+                    protection = "Contains read-only app or recovery data"
                 }
 
                 // Include inode and nanosecond change time to detect same-size edits and replacements.

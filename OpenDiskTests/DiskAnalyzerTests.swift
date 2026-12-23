@@ -49,6 +49,20 @@ private final class GatedScanner: DiskScanning, Sendable {
 @Suite("DiskAnalyzer")
 @MainActor
 struct DiskAnalyzerTests {
+    @Test("A saved folder bookmark must resolve to the selected scan root")
+    func savedFolderGrant() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        let bookmark = try folder.bookmarkData(options: .withSecurityScope)
+        var stale = false
+        let resolved = try #require(ScanAccess.resolveBookmark(bookmark, forRoot: folder.path, stale: &stale))
+        #expect(resolved.resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path)
+        #expect(ScanAccess.resolveBookmark(bookmark, forRoot: folder.path + "-old", stale: &stale) == nil)
+        #expect(ScanAccess.resolveBookmark(Data(), forRoot: folder.path, stale: &stale) == nil)
+    }
+
     private static func makeResult(rootPath: String) -> ScanResult {
         var tree = FileTree(rootName: rootPath)
         let docs = tree.addNode(name: "Documents", parent: FileTree.rootID, size: 0, isDirectory: true)

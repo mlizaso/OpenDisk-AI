@@ -34,6 +34,7 @@ struct AIRule: Hashable, Sendable {
         AIRule("Codex", .sessions, ".codex/db-backups", .children, reviewOnly: true),
         AIRule("Codex", .sessions, ".codex/attachments", .children, reviewOnly: true),
         AIRule("Codex", .sessions, ".codex/sqlite", .directory, reviewOnly: true),
+        AIRule("Codex", .scratch, ".codex/worktrees", .children, reviewOnly: true),
         AIRule("Codex", .scratch, ".codex/tmp"),
         AIRule("Codex", .scratch, ".codex/shell_snapshots"),
         AIRule("Codex", .caches, ".codex/cache"),
@@ -44,6 +45,7 @@ struct AIRule: Hashable, Sendable {
         AIRule("Claude Code", .sessions, ".claude/projects", .files),
         AIRule("Claude Code", .sessions, ".claude/history.jsonl", .file),
         AIRule("Claude Code", .sessions, ".claude/file-history", .children, reviewOnly: true),
+        AIRule("Claude Code", .scratch, ".claude/worktrees", .children, reviewOnly: true),
         AIRule("Claude Code", .scratch, ".claude/paste-cache"),
         AIRule("Claude Code", .logs, ".claude/debug"),
         AIRule("Claude Code", .caches, ".claude/cache"),
@@ -74,6 +76,19 @@ struct AIRule: Hashable, Sendable {
     ] + database("Codex", .sessions, ".codex/state_5.sqlite")
       + database("Codex", .logs, ".codex/logs_2.sqlite")
       + database("OpenCode", .sessions, ".local/share/opencode/opencode.db")
+      + ["Claude", "Cursor", "Windsurf"].flatMap { tool in
+          ["Code Cache", "GPUCache"].map {
+              AIRule(tool, .caches, ".config/\(tool)/\($0)", .directory, reviewOnly: true)
+          }
+      }
+
+    // A removable workspace can contain a copy of a read-only store.
+    static let protectedStoreNames = homeRules
+        .filter { $0.reviewOnly && $0.layout == .file }
+        .map { ($0.relativePath as NSString).lastPathComponent }
+    static let protectedDirectoryPaths = homeRules
+        .filter { $0.reviewOnly && $0.layout != .file }
+        .map(\.relativePath)
 
     // A database's recent writes can still be in its journal. Match only
     // the named stores and keep every part out of cleanup.

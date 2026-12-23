@@ -82,6 +82,36 @@ struct HardLinkIncrementalTests {
         }
     }
 
+    @Test("repeated directory refreshes cache only live nodes and preserve hard links")
+    func repeatedRefreshesKeepOnlyLiveNodes() async throws {
+        try await withTemporaryTree { root in
+            let folder = root.appendingPathComponent("nested", isDirectory: true)
+            try makeDirectory(folder)
+            let original = root.appendingPathComponent("original.bin")
+            let link = folder.appendingPathComponent("link.bin")
+            let removed = root.appendingPathComponent("removed.bin")
+            try writeFile(original, bytes: 4096)
+            try fileManager.linkItem(at: original, to: link)
+            try writeFile(removed, bytes: 8192)
+            var cached = await scan(root)
+            try fileManager.removeItem(at: removed)
+            let full = await scan(root)
+
+            for _ in 0..<3 {
+                let (applied, updated) = try await applyChanges(changedDirectories: [root], to: cached, root: root)
+                #expect(applied)
+                #expect(updated.nodeCount == full.nodeCount)
+                cached = try #require(FileTree(serializedData: updated.serializedData()))
+                #expect(cached.nodeCount == full.nodeCount)
+                #expect(total(cached) == total(full))
+                let first = try #require(cached.nodeID(forPath: original.path, rootPath: root.path))
+                let second = try #require(cached.nodeID(forPath: link.path, rootPath: root.path))
+                let key = try #require(cached.hardLinkKey(of: first))
+                #expect(cached.hardLinkKey(of: second) == key)
+            }
+        }
+    }
+
     @Test("Cached unreadable folders are retried even without another file event")
     func retryUnreadableDirectory() async throws {
         try await withTemporaryTree { root in
@@ -89,6 +119,8 @@ struct HardLinkIncrementalTests {
             try makeDirectory(folder)
             let file = folder.appendingPathComponent("one.jsonl")
             try writeFile(file, bytes: 4096)
+            // Rereading this sibling moves the unreadable folder during compaction.
+            try writeFile(root.appendingPathComponent("sibling.bin"), bytes: 4096)
             let initial = await scan(root)
             try fileManager.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
             defer { try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
@@ -96,8 +128,10 @@ struct HardLinkIncrementalTests {
             let aliased = await TraversalScanner.scan(
                 path: root.path, rootName: "/display", metrics: ScanMetrics(), isCancelled: { false }
             )
-            let (applied, refreshed) = try await applyChanges(changedDirectories: [folder], to: initial, root: root)
+            let (applied, refreshed) = try await applyChanges(changedDirectories: [root, folder], to: initial, root: root)
             #expect(applied)
+            let folderID = try #require(refreshed.nodeID(forPath: folder.path, rootPath: root.path))
+            #expect(refreshed.isUnreadable(folderID))
             try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
             for partial in [full, refreshed, aliased] {
                 #expect(partial.nodeID(forPath: file.path, rootPath: root.path) == nil)

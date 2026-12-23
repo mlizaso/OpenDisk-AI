@@ -36,7 +36,8 @@ extension AIKind {
 }
 
 struct AIStorageChart: View {
-    let items: [AIItem]
+    let groups: [Slice]
+    let total: Int64
     @Binding var filter: AIKind?
     @State private var hover: AIKind?
 
@@ -44,13 +45,14 @@ struct AIStorageChart: View {
 
     struct Slice: Identifiable {
         let id: AIKind
-        let items: [AIItem]
+        let count: Int
+        let bands: [Double]
         let bytes: Int64
         let start: Double
         let end: Double
     }
 
-    static func slices(for items: [AIItem], total: Int64) -> [Slice] {
+    nonisolated static func slices(for items: [AIItem], total: Int64) -> [Slice] {
         let groups = Dictionary(grouping: items, by: \.kind).map {
             (kind: $0.key, items: $0.value, bytes: $0.value.totalBytes)
         }
@@ -62,7 +64,15 @@ struct AIStorageChart: View {
         return ordered.map { group in
             let start = angle
             angle += Double(group.bytes) / Double(max(1, total))
-            return Slice(id: group.kind, items: group.items, bytes: group.bytes, start: start, end: angle)
+            // Precompute only the visible bands. Pointer movement should never sort the inventory.
+            var bands = [Double]()
+            var end = start
+            for bytes in group.items.map(\.bytes).sorted(by: >) where group.bytes > 0 {
+                end += (angle - start) * Double(bytes) / Double(group.bytes)
+                if end - (bands.last ?? start) >= 0.008 { bands.append(end) }
+            }
+            return Slice(id: group.kind, count: group.items.count, bands: bands,
+                         bytes: group.bytes, start: start, end: angle)
         }
     }
 
@@ -74,8 +84,6 @@ struct AIStorageChart: View {
     }
 
     var body: some View {
-        let total = items.totalBytes
-        let groups = Self.slices(for: items, total: total)
         let focus = groups.first { $0.id == (hover ?? filter) }
         HStack(spacing: 36) {
             ZStack {
@@ -115,7 +123,7 @@ struct AIStorageChart: View {
                             Circle().fill(slice.id.color).frame(width: 10, height: 10)
                             Text(slice.id.title).fontWeight(.medium)
                             Spacer(minLength: 2)
-                            Text(slice.items.count.formatted())
+                            Text(slice.count.formatted())
                                 .foregroundStyle(.secondary)
                                 .frame(width: 66, alignment: .trailing)
                             Text(ByteFormatter.formatFileSize(slice.bytes))
@@ -165,15 +173,9 @@ struct AIStorageChart: View {
                 let tint = slice.id.color.opacity(active == nil || active == slice.id ? 1 : 0.32)
                 segment(slice.start, slice.end, radius: 81, width: 29, color: tint)
                 var start = slice.start
-                var end = start
-                var band = 0
-                for item in slice.items.sorted(by: { $0.bytes > $1.bytes }) {
-                    end += (slice.end - slice.start) * Double(item.bytes) / Double(slice.bytes)
-                    if end - start >= 0.008 {
-                        segment(start, end, radius: 102, width: 8, color: tint.opacity(band.isMultiple(of: 2) ? 0.74 : 0.43))
-                        start = end
-                        band += 1
-                    }
+                for (band, end) in slice.bands.enumerated() {
+                    segment(start, end, radius: 102, width: 8, color: tint.opacity(band.isMultiple(of: 2) ? 0.74 : 0.43))
+                    start = end
                 }
                 segment(start, slice.end, radius: 102, width: 8, color: tint.opacity(0.6))
             }

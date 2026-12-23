@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ScanResultsView: View {
     let items: [FolderItem]
+    let revealPath: String?
     let displayVersion: Int
     var selectedPaths: Set<String> = []
     var selectionFiles: [CollectedFile] = []
@@ -9,26 +10,30 @@ struct ScanResultsView: View {
     let onFolderTap: (FolderItem) -> Void
 
     var body: some View {
-        let maxSize = items.map(\.size).max() ?? 0
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(items) { item in
-                    FolderRowView(
-                        item: item,
-                        isSelected: selectedPaths.contains(item.path),
-                        selectionFiles: selectionFiles,
-                        sizeFraction: maxSize > 0 ? Double(item.size) / Double(maxSize) : nil,
-                        onQuickLook: onQuickLook
-                    ) {
-                        onFolderTap(item)
+        let maxSize = items.lazy.map(\.size).max() ?? 0
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { item in
+                        FolderRowView(
+                            item: item,
+                            isSelected: selectedPaths.contains(item.path),
+                            selectionFiles: selectionFiles,
+                            sizeFraction: maxSize > 0 ? Double(item.size) / Double(maxSize) : nil,
+                            onQuickLook: onQuickLook
+                        ) {
+                            onFolderTap(item)
+                        }
                     }
                 }
+                .padding(.vertical, 4)
             }
-            .padding(.vertical, 4)
-        }
-        .animation(.snappy(duration: 0.18), value: displayVersion)
-        .task(id: displayVersion) {
-            await FileIcon.prewarm(items.map(\.path))
+            .task(id: revealPath) {
+                if let revealPath { proxy.scrollTo(revealPath, anchor: .center) }
+            }
+            .task(id: displayVersion) {
+                await FileIcon.prewarm(items.prefix(100).map(\.path))
+            }
         }
     }
 }

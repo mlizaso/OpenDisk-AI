@@ -13,7 +13,7 @@ enum AIScope: Hashable {
     }
 }
 
-struct AIGroup: Identifiable {
+struct AIGroup: Identifiable, Sendable {
     struct ID: Hashable {
         let target: AITarget
         let tool: String
@@ -28,7 +28,7 @@ struct AIGroup: Identifiable {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = items.filter { item in
             (kind == nil || item.kind == kind) &&
-            (search.isEmpty || [item.tool, item.target.name, item.path, item.kind.title].contains {
+            (search.isEmpty || [item.tool, item.target.name, item.path, item.kind.title, item.projectName ?? ""].contains {
                 $0.localizedCaseInsensitiveContains(search)
             })
         }
@@ -74,15 +74,26 @@ final class AIWorkspace {
     private let mac: MacAIService
     private let docker: DockerAIService
 
-    init(mac: MacAIService = MacAIService(), docker: DockerAIService = DockerAIService()) {
+    let preferences: AIPreferences
+
+    init(mac: MacAIService = MacAIService(), docker: DockerAIService = DockerAIService(),
+         defaults: UserDefaults? = nil) {
         self.mac = mac
         self.docker = docker
+        preferences = AIPreferences(defaults: defaults)
     }
 
     private(set) var targets: [AITarget] = [.mac]
     private(set) var reports: [AITarget: AIReport] = [:]
     private(set) var dockerError: String?
     private(set) var discovering = false
+    private(set) var discovered = false
+    private(set) var retrying: AITarget?
+    private(set) var checkedAt: [AITarget: Date] = [:]
+    private(set) var scanRoots: [String] = []
+    private(set) var revision = 0
+    private(set) var growthNotice: String?
+    @ObservationIgnored private var indexed: [String: AIItem] = [:]
     private(set) var lastScan: Date?
     private(set) var cancelled = false
     private(set) var selection: [String: AIItem] = [:]
@@ -93,8 +104,21 @@ final class AIWorkspace {
     private(set) var foldersChecked = 0
     private var task: Task<Void, Never>?
     var scope = AIScope.all
+    var projectFilter: String?
+    var panel: AIPanel?
+    var search = ""
+    var category: AIKind?
+
+    var dockerStatus: String {
+        if discovering { return "Finding containers…" }
+        if dockerError != nil { return "Docker unavailable" }
+        if !discovered { return "Docker not checked" }
+        let count = targets.count - 1
+        return count == 0 ? "No running containers" : (count == 1 ? "1 container" : "\(count) containers")
+    }
 
     var busy: Bool { scanning || removalCount > 0 }
+    var allItems: [AIItem] { targets.flatMap { reports[$0]?.items ?? [] } }
     var visibleItems: [AIItem] {
         targets.filter(scope.includes).flatMap { reports[$0]?.items ?? [] }
     }
@@ -114,15 +138,34 @@ final class AIWorkspace {
         return result
     }
 
+    func protection(_ item: AIItem) -> String? {
+        preferences.keep.protects(item) ? "Always keep" : item.blockedReason
+    }
+
+    func updateKeep(_ edit: (inout AIKeepRules) -> Void) {
+        guard !busy else { return }
+        var rules = preferences.keep
+        edit(&rules)
+        preferences.setKeep(rules)
+        selection = selection.filter { !rules.protects($0.value) }
+    }
+
     func select(_ items: [AIItem], enabled: Bool) {
         guard !busy else { return }
-        let scanned = Set(reports.values.flatMap(\.items))
-        for item in items where item.blockedReason == nil && scanned.contains(item) {
+        for item in items where indexed[item.id] == item && (!enabled || protection(item) == nil) {
             selection[item.id] = enabled ? item : nil
         }
     }
 
     func clear() { selection.removeAll() }
+
+    func cleanSubset(_ reviewed: [AIItem], from original: [AIItem]) {
+        guard !busy, !reviewed.isEmpty, original == chosen else { return }
+        let included = Set(reviewed.map(\.id))
+        guard original.filter({ included.contains($0.id) }) == reviewed else { return }
+        selection = selection.filter { included.contains($0.key) }
+        clean(reviewed)
+    }
 
     func start(deep: Bool = false) {
         guard !busy else { return }
@@ -136,16 +179,73 @@ final class AIWorkspace {
         if scanning { task?.cancel() }
     }
 
+    func retry(_ target: AITarget) {
+        guard !busy, target != .mac, targets.contains(target) else { return }
+        retrying = target
+        scanning = true
+        task = Task {
+            let result = await docker.scan(target)
+            if !Task.isCancelled {
+                let previouslyChosen = selection.values.filter { $0.target == target }
+                for item in reports[target]?.items ?? [] { indexed[item.id] = nil }
+                record(result)
+                for item in previouslyChosen where indexed[item.id] != item || protection(item) != nil {
+                    selection[item.id] = nil
+                }
+                finishHistory([target])
+            }
+            scanning = false
+            retrying = nil
+            task = nil
+        }
+    }
+
+    private func record(_ report: AIReport) {
+        reports[report.target] = report
+        checkedAt[report.target] = .now
+        for item in report.items { indexed[item.id] = item }
+        revision += 1
+    }
+
+    func historyKey(_ target: AITarget) -> String {
+        AIHistory.key(for: target, deep: deepScan, roots: scanRoots)
+    }
+
+    private func finishHistory(_ completed: [AITarget]) {
+        guard preferences.trackHistory else { return }
+        var history = preferences.history
+        var growth: Int64 = 0
+        for target in completed {
+            guard let report = reports[target], let time = checkedAt[target],
+                  let delta = history.record(report, key: historyKey(target), time: time) else { continue }
+            if delta > 0 { growth += min(Int64.max - growth, delta) }
+        }
+        preferences.history = history
+        growthNotice = nil
+        if preferences.notify && growth / 1_000_000 >= preferences.thresholdMB {
+            let message = "Growing locations added \(ByteFormatter.formatFileSize(growth)) since their previous scans."
+            growthNotice = message
+            Task { await AIGrowthAlerts.post(message) }
+        }
+    }
+
     private func scan() async {
         defer {
             scanning = false
             discovering = false
             cancelled = Task.isCancelled
-            if !cancelled { lastScan = .now }
+            if !cancelled {
+                lastScan = .now
+                finishHistory(targets)
+            }
             if case .target(let target) = scope, !targets.contains(target) { scope = .all }
             task = nil
         }
         reports = [:]
+        checkedAt = [:]
+        indexed.removeAll(keepingCapacity: true)
+        revision += 1
+        discovered = false
         foldersChecked = 0
         targets = [.mac]
         dockerError = nil
@@ -154,9 +254,11 @@ final class AIWorkspace {
         let mac = self.mac
         let docker = self.docker
         let deep = deepScan
+        let roots = preferences.roots
+        scanRoots = roots
         await withTaskGroup(of: ScanResult.self) { group in
             group.addTask {
-                .report(await mac.scan(deep: deep) { count in
+                .report(await mac.scan(deep: deep, additionalRoots: roots) { count in
                     Task { @MainActor in
                         if self.scanning && self.deepScan && self.reports[.mac] == nil {
                             self.foldersChecked = count
@@ -178,10 +280,11 @@ final class AIWorkspace {
                     discovering = false
                 case .list(let containers):
                     discovering = false
+                    discovered = true
                     targets += containers.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                     queued = containers
                 case .report(let report):
-                    reports[report.target] = report
+                    record(report)
                     if report.target != .mac { activeContainers -= 1 }
                 }
                 // Bound the number of Docker CLI processes even for a large Compose project.
@@ -198,7 +301,8 @@ final class AIWorkspace {
     }
 
     func clean(_ reviewed: [AIItem]) {
-        guard !busy, !reviewed.isEmpty, reviewed == chosen else { return }
+        guard !busy, !reviewed.isEmpty, reviewed == chosen,
+              reviewed.allSatisfy({ indexed[$0.id] == $0 && protection($0) == nil }) else { return }
         removalCount = reviewed.count
         receipts = []
         clear()

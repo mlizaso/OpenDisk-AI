@@ -86,16 +86,22 @@ struct ScanStatusBar: View {
                 availableBytes: capacity.available
             )
             .frame(width: 96)
-            Text("\(available) available of \(total)")
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(available) available of \(total)")
+                if capacity.purgeable > 0 {
+                    Text("Includes \(ByteFormatter.formatFileSize(capacity.purgeable)) purgeable by macOS")
+                        .font(.caption2)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .contentTransition(.numericText())
+            .lineLimit(1)
         }
         .help(capacityHelp(capacity, used: used, available: available, total: total))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Disk space")
-        .accessibilityValue("\(used) used, \(available) available of \(total)")
+        .accessibilityValue(capacityHelp(capacity, used: used, available: available, total: total))
     }
 
     private func capacityHelp(

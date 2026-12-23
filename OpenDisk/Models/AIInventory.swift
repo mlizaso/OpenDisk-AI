@@ -1,6 +1,6 @@
 import Foundation
 
-enum AIKind: String, CaseIterable, Sendable {
+enum AIKind: String, CaseIterable, Sendable, Codable {
     case scratch, sessions, caches, logs, generated, models
 }
 
@@ -86,7 +86,7 @@ struct AIRule: Hashable, Sendable {
     static let protectedStoreNames = homeRules
         .filter { $0.reviewOnly && $0.layout == .file }
         .map { ($0.relativePath as NSString).lastPathComponent }
-    static let protectedDirectoryPaths = homeRules
+    static let protectedDirectoryPaths = (homeRules + projectRules)
         .filter { $0.reviewOnly && $0.layout != .file }
         .map(\.relativePath)
 
@@ -119,6 +119,20 @@ struct AIRule: Hashable, Sendable {
         }
     }
 
+    static let projectMarkers: Set<String> = [
+        "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules"
+    ]
+    static let projectRules = [
+        AIRule("Cursor", .scratch, ".cursor/worktrees", reviewOnly: true),
+        AIRule("Cursor", .sessions, ".cursor/projects", reviewOnly: true)
+    ]
+    // Project context only. A build directory on its own says nothing about AI use.
+    static let projectCaches: [(rule: AIRule, manifest: String)] = [
+        (AIRule("Swift build", .caches, ".build", .directory, reviewOnly: true), "Package.swift"),
+        (AIRule("Turborepo", .caches, ".turbo", .directory, reviewOnly: true), "turbo.json"),
+        (AIRule("pytest", .caches, ".pytest_cache", .directory, reviewOnly: true), "pyproject.toml")
+    ]
+
     static let temporaryRules: [Self] = [
         AIRule("AppTec Agent", .scratch, "apptec-agent"),
         AIRule("Codex", .scratch, "codex"),
@@ -143,9 +157,27 @@ struct AIItem: Identifiable, Hashable, Sendable {
     let modified: Date
     let fingerprint: String
     let protection: String?
+    var project: String?
+    var discovery: String?
 
-    // Preserve byte-distinct Linux filenames even when their Unicode is canonically equivalent.
-    var id: String { target.id + ":" + Data(path.utf8).base64EncodedString() }
+    // Encode the path once per scan. Linux filenames can have distinct bytes
+    // even when their Unicode representations compare equal in Swift.
+    let id: String
+
+    init(target: AITarget, tool: String, kind: AIKind, path: String, bytes: Int64, modified: Date,
+         fingerprint: String, protection: String?, project: String? = nil, discovery: String? = nil) {
+        self.target = target
+        self.tool = tool
+        self.kind = kind
+        self.path = path
+        self.bytes = bytes
+        self.modified = modified
+        self.fingerprint = fingerprint
+        self.protection = protection
+        self.project = project
+        self.discovery = discovery
+        self.id = target.id + ":" + Data(path.utf8).base64EncodedString()
+    }
 
     var blockedReason: String? {
         if let protection { return protection }
@@ -158,4 +190,12 @@ struct AIReport: Hashable, Sendable {
     let target: AITarget
     var items: [AIItem] = []
     var warnings: [String] = []
+    var coverage: [AICoverage] = []
+}
+
+struct AICoverage: Hashable, Sendable {
+    enum State: String, Sendable { case checked, excluded, denied, limited, unavailable }
+    let path: String
+    let state: State
+    let detail: String
 }

@@ -1,20 +1,25 @@
 import SwiftUI
 
 struct AIItemList: View {
-    let workspace: AIWorkspace
-    let items: [AIItem]
-    @Binding var filter: AIKind?
+    @Bindable var workspace: AIWorkspace
+    let results: AIResults?
     @State private var expanded = Set<AIGroup.ID>()
-    @State private var search = ""
+    @State private var planning = false
+    @FocusState private var searching: Bool
 
     var body: some View {
-        let groups = AIGroup.make(from: items, query: search, kind: filter)
+        let groups = results?.groups ?? []
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Scan results").font(.system(size: 17, weight: .semibold))
-                if let filter {
+                Text("Results").font(.system(size: 17, weight: .semibold))
+                if let project = workspace.projectFilter {
+                    Button { workspace.projectFilter = nil } label: {
+                        Label(project, systemImage: "xmark.circle").lineLimit(1).truncationMode(.middle)
+                    }.buttonStyle(.link)
+                }
+                if let filter = workspace.category {
                     Button {
-                        self.filter = nil
+                        workspace.category = nil
                     } label: {
                         HStack(spacing: 6) {
                             Text(filter.title)
@@ -27,24 +32,48 @@ struct AIItemList: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
+                Button {
+                    planning.toggle()
+                } label: {
+                    Label(workspace.preferences.plan == AIPlan() ? "Filters" :
+                            workspace.preferences.plan.profile.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                        .lineLimit(1)
+                }
+                .popover(isPresented: $planning) {
+                    let saved = workspace.preferences.plan.tool.map { [$0] } ?? []
+                    AIPlanner(preferences: workspace.preferences, tools: Set(workspace.allItems.map(\.tool) + saved).sorted())
+                }
                 HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search items", text: $search)
+                    Button("Search items", systemImage: "magnifyingglass") { searching = true }
+                        .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+                        .keyboardShortcut("f")
+                    TextField("Search items", text: $workspace.search)
+                        .focused($searching)
                         .textFieldStyle(.plain)
-                    if !search.isEmpty {
-                        Button { search = "" } label: {
+                    if !workspace.search.isEmpty {
+                        Button { workspace.search = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         }.buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 10)
-                .frame(width: 200, height: 29)
+                .frame(width: 175, height: 29)
                 .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.07)))
             }
             .padding(.bottom, 14)
-            if groups.isEmpty {
-                ContentUnavailableView.search(text: search.isEmpty ? filter?.title ?? "" : search)
+            if results == nil {
+                ProgressView().frame(maxHeight: .infinity)
+            } else if groups.isEmpty {
+                VStack {
+                    Text("No items match these filters.")
+                    Button("Clear filters") {
+                        workspace.preferences.plan = AIPlan()
+                        workspace.search = ""
+                        workspace.category = nil
+                        workspace.projectFilter = nil
+                    }
+                }.frame(maxHeight: .infinity)
             } else {
                 HStack(spacing: 12) {
                     Text("Source").padding(.leading, 54)
@@ -74,25 +103,38 @@ struct AIItemList: View {
                 .id(workspace.scope)
             }
         }
-        .onChange(of: workspace.scope) { search = ""; expanded.removeAll() }
+        .onChange(of: workspace.scope) { expanded.removeAll() }
     }
 
     private func groupRow(_ group: AIGroup) -> some View {
         let key = group.id
-        let available = group.items.filter { $0.blockedReason == nil }
-        let selected = available.filter { workspace.selection[$0.id] != nil }.count
+        let available = results?.eligible[key] ?? []
+        let selected = workspace.selection.isEmpty ? 0 : available.lazy.filter { workspace.selection[$0.id] != nil }.count
         let open = expanded.contains(key)
         return HStack(spacing: 10) {
             if available.isEmpty {
                 Image(systemName: "lock.fill")
                     .foregroundStyle(.secondary).frame(width: 16)
                     .help("All items in this group are protected. Expand to see why.")
+            } else if selected > 0 && selected < available.count {
+                Button {
+                    workspace.select(available, enabled: true)
+                } label: {
+                    Image(systemName: "minus.square.fill").foregroundStyle(.indigo).font(.system(size: 15))
+                }
+                .accessibilityLabel("Partially selected. Select remaining items")
+                .buttonStyle(.plain).frame(width: 16).disabled(workspace.busy)
+                .help("Select remaining items. Control-click to clear this group.")
+                .contextMenu {
+                    Button("Clear visible group") { workspace.select(available, enabled: false) }
+                }
             } else {
                 Toggle("Select eligible \(key.tool) \(key.kind.title)", isOn: Binding(
                     get: { selected == available.count },
                     set: { workspace.select(available, enabled: $0) }
                 ))
                 .toggleStyle(.checkbox).labelsHidden()
+                .accessibilityIdentifier("select-group-\(key.kind.rawValue)")
                 .frame(width: 16)
                 .disabled(workspace.busy)
                 .help("Select \(available.count) eligible items • \(ByteFormatter.formatFileSize(available.totalBytes))")
@@ -143,7 +185,7 @@ struct AIItemList: View {
 
     private func itemRow(_ item: AIItem) -> some View {
         HStack(spacing: 10) {
-            if let reason = item.blockedReason {
+            if let reason = workspace.protection(item) {
                 Image(systemName: "lock.fill").foregroundStyle(.secondary)
                     .frame(width: 16).help(reason)
             } else {
@@ -158,13 +200,14 @@ struct AIItemList: View {
                     .fontWeight(.medium)
                 Text(verbatim: item.path)
                     .font(.caption).foregroundStyle(.secondary)
-                if let reason = item.blockedReason {
+                if let reason = workspace.protection(item) {
                     Text(reason).font(.caption).foregroundStyle(.orange)
                 }
             }
             .lineLimit(1).truncationMode(.middle)
-            .help(item.path)
+            .help(item.path + "\n" + item.matchExplanation)
             Spacer(minLength: 0)
+            Image(systemName: "info.circle").foregroundStyle(.secondary).help(item.matchExplanation)
             if item.target == .mac {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
@@ -182,6 +225,14 @@ struct AIItemList: View {
         .padding(.leading, 36).padding(.trailing, 8).padding(.vertical, 8)
         .background(.primary.opacity(0.018))
         .contextMenu {
+            Button("Always keep this path") {
+                workspace.updateKeep { _ = $0.locations.insert(.init(item)) }
+            }.disabled(workspace.busy || workspace.preferences.keep.protects(item))
+            if let project = item.projectName {
+                Button("Always keep project “\(project)”") {
+                    workspace.updateKeep { _ = $0.projects.insert(project) }
+                }.disabled(workspace.busy || workspace.preferences.keep.projects.contains(project))
+            }
             Button("Copy path") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(item.path, forType: .string)

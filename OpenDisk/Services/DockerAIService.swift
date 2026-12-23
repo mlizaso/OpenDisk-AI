@@ -4,15 +4,21 @@ import Foundation
 struct DockerAIService: Sendable {
     private let executable: URL
     private let timeout: Duration
+    private let inventoryLimit: Int
     private static let numberedWorkspaces = AIRule.temporaryRules.map {
         AIRule($0.tool, .scratch, $0.relativePath, .directory, reviewOnly: true)
     }
     private static let agentScratch = AIRule("AI Agent", .scratch, "scratch", .directory, reviewOnly: true)
-    private static let rules = AIRule.homeRules + AIRule.temporaryRules + numberedWorkspaces + [agentScratch]
-    private static let storeMarkers = (AIRule.protectedStoreNames + AIRule.protectedDirectoryPaths)
+    private static let homeRules = AIRule.homeRules + AIRule.projectRules
+    private static let rules = homeRules + AIRule.temporaryRules + numberedWorkspaces + [agentScratch]
+        + AIRule.projectCaches.map(\.rule)
+    private static let protectedDirectories = AIRule.protectedDirectoryPaths + [".cursor/rules"]
+    private static let storeMarkers = (AIRule.protectedStoreNames + protectedDirectories + AIRule.projectMarkers.sorted())
         .joined(separator: ":")
+    private static let projectMarkers = Set(homeRules.map { String($0.relativePath.prefix { $0 != "/" }) })
+        .union(AIRule.projectMarkers).union(["scratch"]).sorted().joined(separator: ":")
 
-    init(executable: URL? = nil, timeout: Duration = .seconds(60)) {
+    init(executable: URL? = nil, timeout: Duration = .seconds(60), inventoryLimit: Int = 32 * 1024 * 1024) {
         let paths = [
             "/usr/local/bin/docker", "/opt/homebrew/bin/docker",
             "/Applications/Docker.app/Contents/Resources/bin/docker",
@@ -21,6 +27,7 @@ struct DockerAIService: Sendable {
         self.executable = executable ?? URL(fileURLWithPath:
             paths.first(where: FileManager.default.isExecutableFile) ?? paths[0])
         self.timeout = timeout
+        self.inventoryLimit = inventoryLimit
     }
 
     func containers() async throws -> [AITarget] {
@@ -35,19 +42,31 @@ struct DockerAIService: Sendable {
     }
 
     func scan(_ target: AITarget) async -> AIReport {
+        var inventory = Inventory(report: AIReport(target: target))
         do {
-            let (host, output) = try await execute(target)
-            return try Self.decode(output, target: target, host: host)
+            guard Self.validID(target.id) else { throw Failure.invalid }
+            let host = try await localHost()
+            let inspection = try await inspect(target, host: host)
+            inventory.report.coverage = inspection.mounts
+            let arguments = Self.arguments(target, host: host, inspection: inspection)
+            try await run(arguments, limit: inventoryLimit) { chunk in
+                try inventory.consume(chunk, host: host)
+            }
+            guard inventory.ended else { throw Failure.invalid }
         } catch {
-            return AIReport(target: target, warnings: [error.localizedDescription])
+            inventory.interrupt(error)
         }
+        return inventory.report
     }
 
     func remove(_ item: AIItem) async throws {
         guard item.blockedReason == nil, Self.validPath(item.path), !Self.insideProtectedDirectory(item.path),
               item.fingerprint.utf8.count == 64 else { throw Failure.changed }
+        guard Self.validID(item.target.id) else { throw Failure.invalid }
+        let host = try await localHost()
+        let inspection = try await inspect(item.target, host: host)
         do {
-            let (_, result) = try await execute(item.target, item: item)
+            let result = try await run(Self.arguments(item.target, host: host, inspection: inspection, item: item))
             guard result == Data("removed\n".utf8) else { throw Failure.unknown }
         } catch Failure.timeout {
             throw Failure.unknown
@@ -60,7 +79,7 @@ struct DockerAIService: Sendable {
 
     // A recursive transcript scan reports individual files without their ancestors' metadata.
     private static func insideProtectedDirectory(_ path: String) -> Bool {
-        AIRule.protectedDirectoryPaths.contains { path.contains("/\($0)/") }
+        protectedDirectories.contains { path.contains("/\($0)/") }
     }
 
     private static func validPath(_ value: String) -> Bool {
@@ -79,25 +98,71 @@ struct DockerAIService: Sendable {
         return host
     }
 
-    private func execute(_ target: AITarget, item: AIItem? = nil) async throws -> (String, Data) {
-        guard Self.validID(target.id) else { throw Failure.invalid }
-        let host = try await localHost()
+    private struct Inspection {
+        let workingDirectory: String
+        var mounts: [AICoverage] = []
+
+        // Pass one argument. Escape the delimiter and literal backslashes in
+        // the same octal form used by Linux mountinfo.
+        var excludedPaths: String {
+            mounts.map {
+                $0.path.replacingOccurrences(of: "\\", with: "\\134")
+                    .replacingOccurrences(of: ":", with: "\\072") + ":"
+            }.joined()
+        }
+    }
+
+    // Request only container paths and volume identifiers. A bind's source
+    // can reveal host paths and is never needed for inventory or cleanup.
+    private func inspect(_ target: AITarget, host: String) async throws -> Inspection {
+        let format = #"{{json .Config.WorkingDir}}{{println}}{{range .Mounts}}"# +
+            #"[{{json .Type}},{{json .Destination}},{{if and (eq .Type "volume") .Name}}{{json .Name}}{{else}}""{{end}}]{{println}}{{end}}"#
+        let data = try await run(["--host", host, "inspect", "--type", "container", "--format", format, target.id])
+        let decoder = JSONDecoder()
+        var rows = data.split(separator: 10).makeIterator()
+        guard let first = rows.next(), let directory = try? decoder.decode(String.self, from: first)
+        else { throw Failure.invalid }
+        var inspection = Inspection(workingDirectory: Self.validPath(directory) ? directory : "")
+        while let row = rows.next() {
+            guard let fields = try? decoder.decode([String].self, from: row), fields.count == 3,
+                  fields[1].hasPrefix("/"), !fields[1].utf8.contains(0) else { throw Failure.invalid }
+            let detail = switch fields[0] {
+            case "bind": "Bind mount. Host files excluded."
+            case "volume": fields[2].isEmpty ? "Docker volume excluded." : "Docker volume \(fields[2]) excluded."
+            default: "Mounted storage excluded."
+            }
+            inspection.mounts.append(AICoverage(path: fields[1], state: .excluded, detail: detail))
+        }
+        return inspection
+    }
+
+    private static func arguments(_ target: AITarget, host: String, inspection: Inspection,
+                                  item: AIItem? = nil) -> [String] {
         var args = ["--host", host, "exec", target.id, "/bin/sh", "-c", Self.script, "opendisk",
-                    host, target.id, item?.path ?? "", item?.fingerprint ?? "", Self.storeMarkers]
+                    host, target.id, item?.path ?? "", item?.fingerprint ?? "", Self.storeMarkers,
+                    inspection.excludedPaths, inspection.workingDirectory, Self.projectMarkers,
+                    AIRule.projectMarkers.sorted().joined(separator: ":")]
         for (index, rule) in Self.rules.enumerated() {
             if item != nil && rule.reviewOnly { continue }
             let scope: String
             if Self.numberedWorkspaces.contains(rule) { scope = "uid" }
             else if rule == Self.agentScratch { scope = "scratch" }
-            else { scope = index < AIRule.homeRules.count ? "home" : "tmp" }
+            else if let cache = AIRule.projectCaches.first(where: { $0.rule == rule }) { scope = "build:" + cache.manifest }
+            else { scope = index < homeRules.count ? "home" : "tmp" }
             args += [String(index), scope, rule.relativePath, rule.layout.rawValue]
         }
-        return (host, try await run(args))
+        return args
+    }
+
+    private func run(_ arguments: [String]) async throws -> Data {
+        var output = Data()
+        try await run(arguments, limit: 32 * 1024 * 1024) { output.append($0) }
+        return output
     }
 
     // The CLI may stall on a stopped daemon. Drain the pipe without a blocking read,
     // bound memory, and stop the child on timeout, task cancellation or output overflow.
-    private func run(_ arguments: [String]) async throws -> Data {
+    private func run(_ arguments: [String], limit: Int, consume: (Data) throws -> Void) async throws {
         try Task.checkCancellation()
         let process = Process(), pipe = Pipe()
         process.executableURL = executable
@@ -114,14 +179,15 @@ struct DockerAIService: Sendable {
             try? pipe.fileHandleForReading.close()
         }
         let deadline = ContinuousClock.now + timeout
-        var output = Data(), buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var remaining = max(0, limit), buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw Failure.timeout }
             let count = read(fd, &buffer, buffer.count)
             if count > 0 {
-                guard output.count + count <= 32 * 1024 * 1024 else { throw Failure.tooLarge }
-                output.append(contentsOf: buffer.prefix(count))
+                try consume(Data(buffer.prefix(min(count, remaining))))
+                guard count <= remaining else { throw Failure.tooLarge }
+                remaining -= count
                 continue
             }
             guard count == 0 || errno == EAGAIN || errno == EINTR else { throw Failure.invalid }
@@ -129,11 +195,13 @@ struct DockerAIService: Sendable {
             try await Task.sleep(for: .milliseconds(15))
         }
         switch process.terminationStatus {
-        case 0: return output
+        case 0: return
         case 42: throw Failure.changed
         case 43: throw Failure.removal
         case 44, 126, 127: throw Failure.unsupported
-        default: throw arguments.contains("exec") ? Failure.container : Failure.unavailable
+        default:
+            if arguments.count > 2 && ["exec", "inspect"].contains(arguments[2]) { throw Failure.container }
+            throw Failure.unavailable
         }
     }
 
@@ -152,58 +220,113 @@ struct DockerAIService: Sendable {
         var errorDescription: String? { rawValue }
     }
 
-    // All paths use NUL framing. File lists are batched so a history of thousands
-    // of sessions needs only a few stat processes, and no transcript is opened.
-    private static func decode(_ output: Data, target: AITarget, host: String) throws -> AIReport {
-        var fields = output.split(separator: 0, omittingEmptySubsequences: false).makeIterator()
-        var report = AIReport(target: target)
-        var seen: Set<String> = []
-        func next() throws -> String {
-            guard let bytes = fields.next(), let text = String(data: bytes, encoding: .utf8)
-            else { throw Failure.invalid }
-            return text
+    // Read one NUL-framed batch at a time. Never pair a truncated metadata
+    // field with its paths or lose earlier batches when the CLI stops.
+    private struct Inventory {
+        var report: AIReport
+        var seen: [String: Int] = [:]
+        var ended = false
+        var field = Data()
+        var tag: String?
+        var count = 0
+        var paths: [String?] = []
+
+        mutating func interrupt(_ error: Error) {
+            let detail = error is CancellationError ? "Container scan stopped." : error.localizedDescription
+            report.warnings.insert(detail, at: 0)
+            let limited = error as? Failure == .timeout || error as? Failure == .tooLarge
+            report.coverage.append(AICoverage(path: report.target.name, state: limited ? .limited : .unavailable,
+                                              detail: detail))
+            report.items = report.items.map { item in
+                AIItem(target: item.target, tool: item.tool, kind: item.kind, path: item.path,
+                       bytes: item.bytes, modified: item.modified, fingerprint: "",
+                       protection: item.protection ?? "Incomplete container scan. Rescan before removing items.",
+                       project: item.project, discovery: item.discovery)
+            }
         }
-        func warn(_ message: String) {
+
+        mutating func warn(_ message: String) {
             if !report.warnings.contains(message) { report.warnings.append(message) }
         }
-        while true {
-            try Task.checkCancellation()
-            let tag = try next()
-            if tag == "end" {
-                guard try next().isEmpty, fields.next() == nil else { throw Failure.invalid }
-                return report
+
+        mutating func note(_ path: String, _ state: AICoverage.State, _ detail: String) {
+            if state != .checked { warn(detail) }
+            if report.coverage.count < 512 {
+                report.coverage.append(AICoverage(path: path, state: state, detail: detail))
+            } else {
+                warn("Some container coverage details were omitted.")
             }
-            if tag == "skip" {
-                warn("Skipped mounted, linked, version-controlled or inaccessible locations.")
-                continue
+        }
+
+        mutating func consume(_ chunk: Data, host: String) throws {
+            var bytes = chunk[...]
+            while !bytes.isEmpty {
+                guard !ended else { throw Failure.invalid }
+                guard let end = bytes.firstIndex(of: 0) else {
+                    field.append(bytes)
+                    return
+                }
+                field.append(bytes[..<end])
+                try consumeField(host: host)
+                field.removeAll(keepingCapacity: true)
+                bytes = bytes[(end + 1)...]
             }
-            if tag == "limit" {
-                warn("The temporary workspace search reached its depth or folder limit.")
-                continue
+        }
+
+        mutating func consumeField(host: String) throws {
+            guard let tag else {
+                guard let value = String(data: field, encoding: .utf8) else { throw Failure.invalid }
+                if value == "end" { ended = true } else { self.tag = value }
+                return
             }
+            if count == 0 {
+                guard let text = String(data: field, encoding: .utf8) else { throw Failure.invalid }
+                switch tag {
+                case "checked": note(text, .checked, "Checked known AI storage locations.")
+                case "skip": note(text, .excluded, "Skipped mounted, linked or version-controlled locations.")
+                case "denied": note(text, .denied, "Some locations were inaccessible. Check container permissions.")
+                case "limit": note(text, .limited, "The workspace search reached its depth or folder limit.")
+                default:
+                    guard let size = Int(text), (1...131072).contains(size) else { throw Failure.invalid }
+                    count = size
+                    return
+                }
+                self.tag = nil
+                return
+            }
+            if paths.count < count {
+                paths.append(String(data: field, encoding: .utf8))
+                return
+            }
+            guard let metadata = String(data: field, encoding: .utf8) else { throw Failure.invalid }
+            try addBatch(tag, metadata: metadata, host: host)
+            self.tag = nil
+            count = 0
+            paths.removeAll(keepingCapacity: true)
+        }
+
+        mutating func addBatch(_ tag: String, metadata: String, host: String) throws {
+            let target = report.target
             let uncertain = tag.hasPrefix("?")
-            guard let index = Int(uncertain ? String(tag.dropFirst()) : tag), rules.indices.contains(index),
-                  let count = Int(try next()), count > 0, count <= 131072 else { throw Failure.invalid }
+            let project = tag.hasPrefix("!")
+            guard let index = Int(uncertain || project ? String(tag.dropFirst()) : tag),
+                  rules.indices.contains(index) else { throw Failure.invalid }
             let rule = rules[index]
-            var paths: [String?] = []
-            for _ in 0..<count {
-                guard let bytes = fields.next() else { throw Failure.invalid }
-                paths.append(String(data: bytes, encoding: .utf8))
-            }
-            let metadata = try next()
             var records = metadata.split(separator: "\n")
             let incomplete = records.last == "incomplete"
             if incomplete {
-                warn("Some items could not be inspected. Check container permissions.")
+                note(paths[0] ?? target.name, .denied, "Some items could not be inspected. Check container permissions.")
                 // A partial file batch cannot be paired with its paths. A single
                 // aggregate still has a useful lower bound on its allocated size.
-                guard rule.layout == .children || rule.layout == .directory else { continue }
+                guard rule.layout == .children || rule.layout == .directory else { return }
                 records.removeLast()
-                if records.isEmpty { continue }
+                if records.isEmpty { return }
             }
             guard metadata.hasSuffix("\n"), !records.isEmpty,
                   rule.layout == .files ? records.count == count : count == 1 else { throw Failure.invalid }
+            var batch: [AIItem] = []
             for (offset, path) in paths.enumerated() {
+                try Task.checkCancellation()
                 guard let path, validPath(path) else {
                     warn("Skipped unsupported filenames or protected paths.")
                     continue
@@ -215,13 +338,21 @@ struct DockerAIService: Sendable {
                 var measured = false
                 var sharedFiles = Set<String>()
                 var protection: String? = rule.reviewOnly ? "Review only. May contain work or recovery data." : nil
+                var projectName: String?
+                if project {
+                    protection = "Review only. Inside a project workspace."
+                    let location = path + "/"
+                    if let range = location.range(of: "/\(rule.relativePath)/", options: .backwards) {
+                        projectName = location[..<range.lowerBound].split(separator: "/").last.map(String.init)
+                    }
+                }
                 if uncertain { protection = "Review only. Custom path could contain unrelated work." }
                 if protection == nil && insideProtectedDirectory(path) {
                     protection = "Contains read-only app or recovery data"
                 }
                 for line in lines {
                     if line == "store" {
-                        if protection == nil { protection = "Contains read-only app or recovery data" }
+                        if protection == nil { protection = "Contains protected app data or a project marker" }
                         continue
                     }
                     if line == "sensitive" {
@@ -262,8 +393,22 @@ struct DockerAIService: Sendable {
                 let fingerprint = protection == nil ? hash.finalize().map { String(format: "%02x", $0) }.joined() : ""
                 let item = AIItem(target: target, tool: rule.tool, kind: rule.kind, path: path,
                                   bytes: bytes, modified: Date(timeIntervalSince1970: TimeInterval(latest)),
-                                  fingerprint: fingerprint, protection: protection)
-                if seen.insert(item.id).inserted { report.items.append(item) }
+                                  fingerprint: fingerprint, protection: protection, project: projectName,
+                                  discovery: project ? "Project workspace · \(rule.relativePath)" : nil)
+                batch.append(item)
+            }
+            // A malformed stat row can invalidate the pairing of the entire batch.
+            for item in batch {
+                // A project can also be a configured home. Count the path once
+                // and preserve the more restrictive result of the two scans.
+                if let position = seen[item.id] {
+                    if item.protection != nil && report.items[position].protection == nil {
+                        report.items[position] = item
+                    }
+                } else {
+                    seen[item.id] = report.items.count
+                    report.items.append(item)
+                }
             }
         }
     }
@@ -274,16 +419,33 @@ struct DockerAIService: Sendable {
     set -u
     export LC_ALL=C PATH=/bin:/usr/bin:/sbin:/usr/sbin
     unset CDPATH
-    host=$1 id=$2 wanted=$3 expected=$4 store_markers=$5
-    shift 5
+    host=$1 id=$2 wanted=$3 expected=$4 store_markers=$5 docker_mounts=$6 working_dir=$7 project_markers=$8
+    instruction_names=$9
+    shift 9
     fmt='%d %i %f %h %b %s %Y %Z'
     export fmt
     for tool in stat find sha256sum; do command -v "$tool" >/dev/null || exit 44; done
     [ -r /proc/self/mountinfo ] || exit 44
 
-    # Include bind mounts on the same device. Reject a rule if it contains a
-    # mount, or lies inside one. mountinfo escapes whitespace and backslashes.
+    # A discovery root can have mounted descendants. A measured item cannot.
+    overlaps_mount() {
+        case "$mount" in *\\*) mount=$(printf '%b.' "$mount") || exit 44; mount=${mount%.} ;; esac
+        [ "$mount" != / ] || return 0
+        case "$1/" in "$mount/"*) return 0 ;; esac
+        if [ "$2" != parent ]; then
+            case "$mount/" in "$1/"*) return 0 ;; esac
+        fi
+        return 1
+    }
+    # Check Docker's declared destinations and the live kernel mount table,
+    # including same-device bind mounts created since the inspection.
     unmounted() {
+        pending=$docker_mounts
+        while [ -n "$pending" ]; do
+            mount=${pending%%:*}
+            pending=${pending#*:}
+            overlaps_mount "$1" "${2:-}" && return 1
+        done
         rootSeen=
         while IFS=' ' read -r number parent device source mount rest; do
             case "$mount" in
@@ -291,11 +453,17 @@ struct DockerAIService: Sendable {
                 /*) ;;
                 *) exit 44 ;;
             esac
-            case "$mount" in *\\*) mount=$(printf '%b.' "$mount") || exit 44; mount=${mount%.} ;; esac
-            case "$1/" in "$mount/"*) return 1 ;; esac
-            case "$mount/" in "$1/"*) return 1 ;; esac
+            overlaps_mount "$1" "${2:-}" && return 1
         done < /proc/self/mountinfo
         [ -n "$rootSeen" ] || exit 44
+    }
+    # Don't reread a large mount table for every absent catalog entry.
+    # With nested mounts, check each path before even testing existence.
+    discovery_root() {
+        nested_mounts=no
+        unmounted "$1" && return 0
+        nested_mounts=yes
+        unmounted "$1" parent
     }
     physical() {
         [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] &&
@@ -392,7 +560,7 @@ struct DockerAIService: Sendable {
     reserve() {
         # Only resolve aliases to protect the physical target. Never scan via them.
         case "$1" in
-            /*) (cd -P "$1" 2>/dev/null && printf '%s.' "$PWD") || printf '%s.' "$1" ;;
+            /*) unmounted "$1" parent && (cd -P "$1" 2>/dev/null && printf '%s.' "$PWD") || printf '%s.' "$1" ;;
         esac
     }
     contains_home() {
@@ -404,20 +572,35 @@ struct DockerAIService: Sendable {
         return 1
     }
     skipped() {
-        [ -n "$wanted" ] || printf 'skip\0'
+        [ -n "$wanted" ] || printf 'skip\0%s\0' "${1:-$base}"
+    }
+    denied() {
+        [ -n "$wanted" ] || printf 'denied\0%s\0' "$1"
     }
     inspect_item() {
-        if [ -L "$1" ]; then skipped; return; fi
+        if [ -L "$1" ]; then skipped "$1"; return; fi
         [ -e "$1" ] || return
-        if contains_home "$1"; then skipped; return; fi
+        if [ "$area" != uid ] && contains_home "$1"; then skipped "$1"; return; fi
         printf '%s\0' "$index" 1 "$1"
         metadata "$1" 2>/dev/null || echo incomplete
         printf '\0'
+    }
+    numbered_workspace() {
+        case "$1" in /tmp/*) workspace=${1#/tmp/} ;; *) return 1 ;; esac
+        workspace=${workspace%%/*}
+        case "${workspace%-*}" in apptec-agent|claude|codex) ;; *) return 1 ;; esac
+        case "${workspace##*-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
     }
     visit() {
         area=$1 home=$2
         shift 2
         case "$home/" in /*/../*|*/./*|*//*|*/.git/*) return ;; /*) ;; *) return ;; esac
+        # A numbered workspace has one read-only aggregate, even when it
+        # contains a configured home. Never authorize a nested cleanup rule.
+        if [ "$area" != uid ] && numbered_workspace "$home"; then return; fi
+        if ! discovery_root "$home" || [ -L "$home" ]; then skipped "$home"; return; fi
+        [ -d "$home" ] || return
+        if [ ! -x "$home" ]; then denied "$home"; return; fi
         while [ "$#" -gt 0 ]; do
             index=$1 scope=$2 base="$home/$3" layout=$4 relative=$3
             shift 4
@@ -428,11 +611,36 @@ struct DockerAIService: Sendable {
                     if [ "$uncertain" = yes ]; then index=?$index; fi ;;
                 uid) [ "$scope" = uid ] && [ "${home%-*}" = "/tmp/$relative" ] || continue; base=$home ;;
                 scratch) [ "$scope" = scratch ] || continue; base=$home ;;
+                project)
+                    [ -z "$wanted" ] || return
+                    if [ "${scope%%:*}" = build ]; then
+                        manifest=$home/${scope#*:}
+                        unmounted "$manifest" parent && [ ! -L "$manifest" ] && [ -f "$manifest" ] || continue
+                        marked=no instructions=$instruction_names:
+                        while [ -n "$instructions" ]; do
+                            instruction=${instructions%%:*}
+                            instructions=${instructions#*:}
+                            if unmounted "$home/$instruction" parent && [ ! -L "$home/$instruction" ] &&
+                                [ -f "$home/$instruction" ]; then marked=yes; break; fi
+                        done
+                        [ "$marked" = yes ] || continue
+                    elif [ "$scope" = scratch ]; then
+                        unmounted "$home/worktrees" parent && [ ! -L "$home/worktrees" ] &&
+                            [ -d "$home/worktrees" ] || continue
+                    else
+                        [ "$scope" = home ] || continue
+                    fi
+                    index=!$index ;;
                 *) [ "$scope" = "$area" ] || continue ;;
             esac
+            if [ "$nested_mounts" = yes ] && ! unmounted "$base"; then skipped; continue; fi
+            [ -e "$base" ] || [ -L "$base" ] || continue
+            if [ "$nested_mounts" = no ] && ! unmounted "$base"; then skipped; continue; fi
             # If this is a tool home, do not offer its children as generic scratch.
-            if [ "$base" -ef "$CODEX_HOME" ] || [ "$base" -ef "$CLAUDE_CONFIG_DIR" ] ||
-               [ "$base" -ef "$XDG_CACHE_HOME" ] || [ "$base" -ef "$HOME" ]; then continue; fi
+            if [ "$area" != uid ] && {
+                [ "$base" -ef "$CODEX_HOME" ] || [ "$base" -ef "$CLAUDE_CONFIG_DIR" ] ||
+                [ "$base" -ef "$XDG_CACHE_HOME" ] || [ "$base" -ef "$HOME" ]
+            }; then continue; fi
             if [ -n "$wanted" ]; then
                 case "$layout" in
                     children)
@@ -455,14 +663,17 @@ struct DockerAIService: Sendable {
                 # rules. Only a matching, eligible fingerprint can remove it.
                 if contains_home "$wanted"; then continue; fi
             fi
-            if ! eligible_root; then skipped; continue; fi
-            [ -e "$base" ] || [ -L "$base" ] || continue
+            if [ "$area" != project ] && ! eligible_root; then skipped; continue; fi
             boundary=$base
             if [ "$layout" = file ]; then
                 [ -f "$base" ] && [ ! -L "$base" ] || { skipped; continue; }
                 boundary=${base%/*}
             fi
-            if ! physical "$boundary" || ! unmounted "$base"; then
+            if [ ! -L "$boundary" ] && [ -d "$boundary" ] && { [ ! -r "$boundary" ] || [ ! -x "$boundary" ]; }; then
+                denied "$boundary"
+                continue
+            fi
+            if ! physical "$boundary"; then
                 skipped
                 continue
             fi
@@ -491,7 +702,7 @@ struct DockerAIService: Sendable {
                             [ -e "$1/.git" ] || [ -L "$1/.git" ] ||
                                 [ "$1." = "$2" ] || [ "$1." = "$3" ] ||
                                 [ "$1." = "$4" ] || [ "$1." = "$5" ] || exit 1
-                            printf "skip\0"
+                            printf "skip\0%s\0" "$1"
                         ' sh {} "$user_home_path" "$codex_home" "$claude_home" "$cache_home" \; \
                         -prune -o -type f -name '*.jsonl' \
                         -exec /bin/sh -c '
@@ -508,9 +719,12 @@ struct DockerAIService: Sendable {
                                     printf "\0"
                                 done
                             fi
-                        ' sh "$index" {} + 2>/dev/null || skipped ;;
+                        ' sh "$index" {} + 2>/dev/null || denied "$base" ;;
             esac
         done
+        if [ -z "$wanted" ] && [ "$area" != scratch ] && [ "$area" != uid ]; then
+            printf 'checked\0%s\0' "$home"
+        fi
     }
     # The top-level group has passed the physical path, Git and mount checks.
     # Descend only into real directories, skipping worktrees and measured scratch.
@@ -534,11 +748,34 @@ struct DockerAIService: Sendable {
                 "$user_home_path"|"$codex_home"|"$claude_home"|"$cache_home") continue ;;
             esac
             if [ "$2" -ge 6 ] || [ "$remaining" -le 0 ]; then limited=yes; return; fi
-            if [ ! -r "$child" ] || [ ! -x "$child" ] || [ -e "$child/.git" ] || [ -L "$child/.git" ]; then
-                skipped
+            if [ ! -r "$child" ] || [ ! -x "$child" ]; then denied "$child"; continue; fi
+            if [ -e "$child/.git" ] || [ -L "$child/.git" ]; then
+                skipped "$child"
                 continue
             fi
             search_workers "$child" "$(($2 + 1))"
+        done
+    }
+    # Only inspect exact catalog locations at the project root. This path is
+    # scan-only, even for normally removable histories inside a Git checkout.
+    project() {
+        project_root=$1
+        shift
+        case "$project_root" in
+            ''|/|/tmp|/tmp/*|/root|/home|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) return ;;
+            */.git|*/.git/*|*/worktrees|*/worktrees/*|*/node_modules|*/.venv) return ;;
+        esac
+        discovery_root "$project_root" && [ ! -L "$project_root" ] && [ -d "$project_root" ] || return
+        if ! physical "$project_root"; then skipped "$project_root"; return; fi
+        names=$project_markers:
+        while [ -n "$names" ]; do
+            probe=$project_root/${names%%:*}
+            names=${names#*:}
+            if [ "$nested_mounts" = yes ] && ! unmounted "$probe" parent; then continue; fi
+            if [ ! -L "$probe" ] && [ -e "$probe" ]; then
+                visit project "$project_root" "$@"
+                return
+            fi
         done
     }
     # Alternate homes replace only the first component of matching tool rules.
@@ -566,7 +803,7 @@ struct DockerAIService: Sendable {
     cache_home=$(reserve "$XDG_CACHE_HOME")
     visit tmp /tmp "$@"
     visit home /root "$@"
-    if [ ! -L /home ]; then
+    if unmounted /home parent && [ ! -L /home ]; then
         for home in /home/*; do
             [ "$home" = "${HOME:-}" ] || visit home "$home" "$@"
         done
@@ -575,26 +812,33 @@ struct DockerAIService: Sendable {
     configured .codex "${CODEX_HOME:-}" "$@"
     configured .claude "${CLAUDE_CONFIG_DIR:-}" "$@"
     configured .cache "${XDG_CACHE_HOME:-}" "$@"
-    if [ -z "$wanted" ]; then
+    if [ -z "$wanted" ] && unmounted /tmp parent && [ ! -L /tmp ]; then
         remaining=4096 limited=
         for group in /tmp/* /tmp/.[!.]* /tmp/..?*; do
+            unmounted "$group" parent || continue
             [ ! -L "$group" ] && [ -d "$group" ] || continue
             case "$group" in
                 /tmp/apptec-agent|/tmp/claude|/tmp/codex|/tmp/worktrees|/tmp/node_modules|/tmp/.venv) continue ;;
             esac
-            case "${group%-*}" in
-                /tmp/apptec-agent|/tmp/claude|/tmp/codex)
-                    case "${group##*-}" in
-                        ''|*[!0-9]*) ;;
-                        *) visit uid "$group" "$@"; continue ;;
-                    esac ;;
-            esac
+            if numbered_workspace "$group"; then visit uid "$group" "$@"; continue; fi
             if [ "$remaining" -le 0 ]; then limited=yes; continue; fi
             visit scratch "$group" "$@"
         done
-        [ -z "$limited" ] || printf 'limit\0'
+        [ -z "$limited" ] || printf 'limit\0%s\0' /tmp
     fi
     [ -z "$wanted" ] || exit 42
+    project "$working_dir" "$@"
+    for root in /workspace /workspaces /projects; do
+        unmounted "$root" parent && physical "$root" || continue
+        [ "$root" = "$working_dir" ] || project "$root" "$@"
+        remaining=256
+        for child in "$root"/*; do
+            [ "$child" != "$working_dir" ] || continue
+            if [ "$remaining" -le 0 ]; then printf 'limit\0%s\0' "$root"; break; fi
+            remaining=$((remaining - 1))
+            project "$child" "$@"
+        done
+    done
     printf 'end\0'
     """#
 }

@@ -4,7 +4,7 @@ struct ContentView: View {
     @State private var deviceMonitor = DeviceMonitor()
     @State private var scanAccess = ScanAccess()
     @State private var path = NavigationPath()
-    @State private var workspace = AIWorkspace()
+    let workspace: AIWorkspace
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -46,5 +46,5 @@ struct ContentView: View {
 }
 
 #Preview {
-    ContentView()
+    ContentView(workspace: AIWorkspace())
 }

@@ -101,10 +101,10 @@ struct FileDragTests {
         #expect(ourURLs == referenceURLs)
     }
 
-    @Test("hidden-space sentinel carries no file URL but still reaches the collector")
+    @Test("synthetic paths carry no file URL")
     func sentinelHasNoFileURL() throws {
         let sentinel = CollectedFile(
-            path: HiddenSpaceInfo.sentinelPath, name: "Hidden", size: 1, isDirectory: false
+            path: "::Hidden", name: "Hidden", size: 1, isDirectory: false
         )
         let pasteboard = write([sentinel])
         defer { pasteboard.releaseGlobally() }
@@ -124,7 +124,7 @@ struct FileDragTests {
         let (root, files) = try makeFixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let sentinel = CollectedFile(
-            path: HiddenSpaceInfo.sentinelPath, name: "Hidden", size: 1, isDirectory: false
+            path: "::Hidden", name: "Hidden", size: 1, isDirectory: false
         )
         let pasteboard = write([files[0], sentinel, files[1]])
         defer { pasteboard.releaseGlobally() }

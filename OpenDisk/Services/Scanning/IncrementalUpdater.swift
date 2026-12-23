@@ -41,26 +41,23 @@ enum IncrementalUpdater {
             guard consistent else { return false }
         }
 
-        guard !isCancelled() else { return false }
-        refreshLargeFileSizes(in: tree, rootPath: rootPath)
+        guard !isCancelled(), refreshFileSizes(in: tree, rootPath: rootPath) else { return false }
         tree.withLock { $0.finishIncrementalUpdate() }
         return true
     }
 
-    private static let driftCheckMinimumBytes: Int64 = 64 << 20
-
-    private static func refreshLargeFileSizes(in tree: borrowing Mutex<FileTree>, rootPath: String) {
+    private static func refreshFileSizes(in tree: borrowing Mutex<FileTree>, rootPath: String) -> Bool {
         let candidates = tree.withLock { current in
-            current.reachableFiles(allocatedAtLeast: driftCheckMinimumBytes).map {
-                (id: $0, path: current.path(of: $0, rootPath: rootPath))
+            current.filesToRemeasure().map {
+                (id: $0, path: current.path(of: $0, rootPath: rootPath), key: current.identity(of: $0))
             }
         }
         var updates: [(id: FileTree.NodeID, size: Int64)] = []
         for candidate in candidates {
             var info = stat()
-            guard lstat(candidate.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-                continue
-            }
+            guard lstat(candidate.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  candidate.key == FileTree.HardLinkKey(device: info.st_dev, fileID: info.st_ino)
+            else { return false }
             updates.append((candidate.id, Int64(info.st_blocks) * 512))
         }
         tree.withLock { current in
@@ -68,6 +65,7 @@ enum IncrementalUpdater {
                 current.updateAllocatedSize(of: update.id, to: update.size)
             }
         }
+        return true
     }
 
     private static func resolveTarget(
@@ -120,25 +118,15 @@ enum IncrementalUpdater {
             current.removeAllChildren(of: node)
 
             for file in contents.files {
-                let id = current.addNode(
-                    name: file.name, parent: node, size: file.size, isDirectory: false
-                )
-                if file.linkCount > 1, file.fileID > 0 {
-                    current.recordHardLink(
-                        id,
-                        key: FileTree.HardLinkKey(device: device, fileID: file.fileID),
-                        allocatedSize: file.size
-                    )
-                }
+                current.addScannedFile(file, under: node, device: device)
                 updatedBytes += file.size
             }
-            for name in contents.subdirectoryNames {
-                if let existing = survivingDirectories[name] {
+            for (name, fileID) in contents.subdirectories {
+                let key = FileTree.HardLinkKey(device: device, fileID: fileID)
+                if let existing = survivingDirectories[name], current.identity(of: existing) == key {
                     current.link(existing, under: node)
                 } else {
-                    let id = current.addNode(
-                        name: name, parent: node, size: 0, isDirectory: true
-                    )
+                    let id = current.addScannedDirectory(name: name, under: node, key: key)
                     newSubdirectories.append((name, id))
                 }
             }
@@ -149,7 +137,7 @@ enum IncrementalUpdater {
 
         metrics.add(
             bytes: updatedBytes,
-            items: contents.files.count + contents.subdirectoryNames.count
+            items: contents.files.count + contents.subdirectories.count
         )
 
         for (name, id) in newSubdirectories {

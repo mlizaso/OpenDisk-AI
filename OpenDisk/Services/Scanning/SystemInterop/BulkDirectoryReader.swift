@@ -11,7 +11,7 @@ struct DirectoryFileEntry {
 struct DirectoryContents {
     var incomplete = false
     var files: [DirectoryFileEntry] = []
-    var subdirectoryNames: [String] = []
+    var subdirectories: [(name: String, fileID: UInt64)] = []
     var mountPointNames: [String] = []
 }
 
@@ -66,7 +66,7 @@ final class BulkDirectoryReader {
 
         var contents = DirectoryContents()
         contents.files.reserveCapacity(128)
-        contents.subdirectoryNames.reserveCapacity(32)
+        contents.subdirectories.reserveCapacity(32)
 
         while true {
             let count = getattrlistbulk(fd, &request, buffer, Self.bufferSize, 0)
@@ -150,7 +150,7 @@ final class BulkDirectoryReader {
             if mountStatus != 0 {
                 contents.mountPointNames.append(name)
             } else {
-                contents.subdirectoryNames.append(name)
+                contents.subdirectories.append((name, fileID))
             }
             return
         }

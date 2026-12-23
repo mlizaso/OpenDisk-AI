@@ -9,26 +9,21 @@ extension CoordinateSpaceProtocol where Self == NamedCoordinateSpace {
 struct CollectorBar: View {
     let collector: Collector
     var isTargeted: Bool = false
-    var onDeleted: (Int64) -> Void
+    var onReview: () -> Void
 
-    @State private var phase: Phase = .idle
     @State private var footerHovered = false
     @State private var listHovered = false
     @State private var footerHeight: CGFloat = 0
-    @State private var showConfirm = false
     @State private var previewItem: PreviewItem?
-    @State private var lastResult: Collector.Result?
     @State private var listVisible = false
     @State private var collapseTask: Task<Void, Never>?
-
-    private enum Phase: Equatable { case idle, deleting, done }
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
     }
 
     private var wantsList: Bool {
-        phase == .idle && !collector.isEmpty && collector.draggingOut == nil
+        !collector.isEmpty && collector.draggingOut == nil
             && (footerHovered || listHovered || isTargeted)
     }
 
@@ -37,7 +32,7 @@ struct CollectorBar: View {
     }
 
     private var rejecting: Bool {
-        phase == .idle && collector.draggedProtectedReason != nil
+        collector.draggedProtectedReason != nil
     }
 
     private var listHeight: CGFloat {
@@ -89,24 +84,10 @@ struct CollectorBar: View {
             .animation(.spring(duration: 0.3), value: listVisible)
             .animation(.easeInOut(duration: 0.15), value: collecting)
             .animation(.spring(duration: 0.3), value: collector.count)
-            .animation(.spring(duration: 0.3), value: phase)
             .animation(.spring(duration: 0.3), value: collector.blockedNotice)
             .animation(.easeInOut(duration: 0.15), value: rejecting)
-            .animation(.snappy(duration: 0.25), value: collector.deletionProgress)
             .sheet(item: $previewItem) { item in
                 QuickLookSheet(url: item.url)
-            }
-            .confirmationDialog(
-                "Delete \(collector.count) item\(collector.count == 1 ? "" : "s")?",
-                isPresented: $showConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Delete \(collector.formattedTotal)", role: .destructive) {
-                    Task { await performDeletion() }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This permanently deletes the collected items and can’t be undone.")
             }
     }
 
@@ -134,12 +115,7 @@ struct CollectorBar: View {
         if rejecting {
             rejectionView
         } else {
-            switch phase {
-            case .idle:
-                if collector.isEmpty { hintView } else { footerRow }
-            case .deleting:  deletingView
-            case .done:      doneView
-            }
+            if collector.isEmpty { hintView } else { footerRow }
         }
     }
 
@@ -159,7 +135,7 @@ struct CollectorBar: View {
     private var footerRow: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(collector.formattedTotal)
+                Text("Estimated \(collector.formattedTotal)")
                     .font(.headline)
                     .monospacedDigit()
                     .contentTransition(.numericText())
@@ -174,10 +150,8 @@ struct CollectorBar: View {
                 collector.endDragOut(operation: operation)
             }
             Spacer()
-            Button {
-                showConfirm = true
-            } label: {
-                Text("Delete")
+            Button(action: onReview) {
+                Text("Review")
                     .fontWeight(.semibold)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
@@ -199,67 +173,6 @@ struct CollectorBar: View {
         .foregroundStyle(collecting ? Color.accentColor : Color.secondary)
         .frame(maxWidth: .infinity)
         .padding(.vertical, 2)
-    }
-
-    private var deletingView: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(deletingTitle)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    if let progress = collector.deletionProgress {
-                        HStack(spacing: 0) {
-                            Text("Freed ").foregroundStyle(.secondary)
-                            Text(ByteFormatter.formatFileSize(progress.freedBytes))
-                                .fontWeight(.semibold)
-                                .monospacedDigit()
-                                .contentTransition(.numericText())
-                            Text(" · \(progress.completed) of \(progress.total)")
-                                .foregroundStyle(.secondary)
-                        }
-                        .font(.caption)
-                    }
-                }
-                Spacer()
-            }
-            if let progress = collector.deletionProgress, progress.total > 0 {
-                ProgressView(
-                    value: Double(min(progress.completed, progress.total)),
-                    total: Double(progress.total)
-                )
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-            }
-        }
-    }
-
-    private var deletingTitle: String {
-        if let name = collector.deletionProgress?.currentName, !name.isEmpty {
-            return "Deleting \(name)…"
-        }
-        return "Deleting…"
-    }
-
-    private var doneView: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
-            if let result = lastResult {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text("Freed ").foregroundStyle(.secondary)
-                    Text(ByteFormatter.formatFileSize(result.freedBytes)).fontWeight(.semibold)
-                }
-                if !result.failures.isEmpty {
-                    Text(" · \(result.failures.count) couldn't be removed")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-            Spacer()
-        }
-        .font(.callout)
     }
 
     private var listPanel: some View {
@@ -294,16 +207,6 @@ struct CollectorBar: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .panelBackground(tint: .orange, in: shape)
-    }
-
-    private func performDeletion() async {
-        phase = .deleting
-        let result = await collector.deleteAll()
-        lastResult = result
-        phase = .done
-        onDeleted(result.freedBytes)
-        try? await Task.sleep(for: .seconds(2))
-        if phase == .done { phase = .idle }
     }
 }
 

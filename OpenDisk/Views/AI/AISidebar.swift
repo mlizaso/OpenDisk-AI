@@ -24,7 +24,18 @@ struct AISidebar: View {
                 label("Disk Analyzer", icon: "internaldrive", selected: false)
             }
             .disabled(workspace.removalCount > 0)
-            Divider().padding(.vertical, 14).padding(.horizontal, 9)
+            Divider().padding(.vertical, 9).padding(.horizontal, 9)
+            ForEach(AIPanel.allCases) { panel in
+                Button {
+                    workspace.panel = panel
+                } label: {
+                    Label(panel.rawValue, systemImage: panel.icon)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .sidebarStyle(selected: false, compact: true)
+                }
+                .disabled(workspace.busy && panel != .coverage)
+            }
+            Divider().padding(.vertical, 9).padding(.horizontal, 9)
             section("Locations")
             targetRow(.mac)
 
@@ -37,7 +48,7 @@ struct AISidebar: View {
                         ProgressView().controlSize(.mini)
                     } else if workspace.dockerError != nil {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    } else {
+                    } else if workspace.discovered {
                         Text("\(workspace.targets.count - 1)")
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -47,6 +58,7 @@ struct AISidebar: View {
                 .sidebarStyle(selected: workspace.scope == .containers)
             }
             .help(workspace.dockerError ?? "Show all running containers")
+            .accessibilityIdentifier("containers-scope")
 
             if workspace.targets.count > 1 {
                 ScrollView {
@@ -59,8 +71,7 @@ struct AISidebar: View {
                 }
                 .scrollIndicators(.automatic)
             } else {
-                Text(workspace.discovering ? "Finding containers…" :
-                        workspace.dockerError == nil ? "No running containers" : "Docker unavailable")
+                Text(workspace.dockerStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.leading, 38)
@@ -131,7 +142,9 @@ struct AISidebar: View {
                     .font(.system(size: isMac ? 13 : 12))
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 1)
-                if let report {
+                if workspace.retrying == target {
+                    ProgressView().controlSize(.mini)
+                } else if let report {
                     if !report.warnings.isEmpty {
                         Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                     } else if !isMac {
@@ -149,6 +162,11 @@ struct AISidebar: View {
         .help(([target.name, target.image, isMac ? nil : String(target.id.prefix(12)),
                 report.map { ByteFormatter.formatFileSize($0.items.totalBytes) }, report?.warnings.first])
                 .compactMap { $0 }.joined(separator: "\n"))
+        .contextMenu {
+            if !isMac {
+                Button("Rescan this container") { workspace.retry(target) }.disabled(workspace.busy)
+            }
+        }
     }
 }
 

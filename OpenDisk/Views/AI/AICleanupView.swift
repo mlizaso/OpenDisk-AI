@@ -1,12 +1,19 @@
 import SwiftUI
 
 struct AICleanupView: View {
-    let workspace: AIWorkspace
+    @Bindable var workspace: AIWorkspace
     let disk: DeviceInfo?
     let openDisks: () -> Void
 
-    @State private var filter: AIKind?
-    @State private var reviewing = false
+    @State private var results: AIResults?
+    @State private var displayed: AIResults.Request?
+    @State private var chart: [AIStorageChart.Slice] = []
+    @State private var chartBytes: Int64 = 0
+    private struct Review: Identifiable {
+        let id = UUID()
+        let items: [AIItem]
+    }
+    @State private var review: Review?
     @State private var showingNotices = false
     @State private var showingReceipt = false
     @State private var confirmScan = false
@@ -14,6 +21,7 @@ struct AICleanupView: View {
 
     var body: some View {
         let items = workspace.visibleItems
+        let request = AIResults.Request(workspace)
         HStack(spacing: 0) {
             AISidebar(workspace: workspace, disk: disk, openDisks: openDisks)
             Divider()
@@ -21,18 +29,25 @@ struct AICleanupView: View {
                 header(items)
                     .padding(.horizontal, 30)
                     .padding(.top, 16).padding(.bottom, 22)
+                if workspace.preferences.notify, !workspace.busy, let message = workspace.growthNotice {
+                    Button { workspace.panel = .history } label: {
+                        Label(message, systemImage: "chart.line.uptrend.xyaxis")
+                    }
+                    .buttonStyle(.link)
+                    .padding(.bottom, 10)
+                }
                 if items.isEmpty {
                     empty
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    AIStorageChart(items: items, filter: $filter)
+                    AIStorageChart(groups: chart, total: chartBytes, filter: $workspace.category)
                         .padding(.horizontal, 30)
-                    AIItemList(workspace: workspace, items: items, filter: $filter)
+                    AIItemList(workspace: workspace, results: displayed == request ? results : nil)
                         .padding(.top, 25)
                         .padding(.horizontal, 30)
                 }
                 Divider()
-                footer
+                footer(displayed == request ? results : nil)
             }
             .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea())
         }
@@ -45,15 +60,34 @@ struct AICleanupView: View {
         .onAppear {
             if workspace.lastScan == nil && !workspace.cancelled && !OpenDiskApp.isTesting { workspace.start() }
         }
-        .onChange(of: workspace.scope) { filter = nil }
+        .task(id: request) {
+            if displayed?.revision != request.revision || displayed?.scope != request.scope {
+                let prepared = await Task.detached(priority: .userInitiated) {
+                    let total = items.totalBytes
+                    return (total, AIStorageChart.slices(for: items, total: total))
+                }.value
+                guard !Task.isCancelled else { return }
+                (chartBytes, chart) = prepared
+            }
+            if !request.query.isEmpty { try? await Task.sleep(for: .milliseconds(120)) }
+            guard !Task.isCancelled else { return }
+            let filtered = await AIResults.prepare(items: items, request: request)
+            guard !Task.isCancelled else { return }
+            results = filtered
+            displayed = request
+        }
+        .onChange(of: workspace.scope) { workspace.category = nil; workspace.search = "" }
         .onChange(of: workspace.scanning) {
-            if workspace.scanning { filter = nil }
+            if workspace.scanning && workspace.retrying == nil { workspace.category = nil }
         }
         .onChange(of: workspace.removalCount) { before, after in
             if before > 0 && after == 0 { showingReceipt = true }
         }
-        .sheet(isPresented: $reviewing) {
-            AIReviewSheet(items: workspace.chosen, confirm: workspace.clean)
+        .sheet(item: $review) { snapshot in
+            AIReviewSheet(original: snapshot.items) { workspace.cleanSubset($0, from: snapshot.items) }
+        }
+        .sheet(item: $workspace.panel) { panel in
+            AIInsights(workspace: workspace, panel: panel)
         }
         .sheet(isPresented: $showingReceipt) {
             AIReceiptSheet(receipts: workspace.receipts)
@@ -89,7 +123,9 @@ struct AICleanupView: View {
                         Text("Cleaning \(workspace.receipts.count) of \(workspace.removalCount)…")
                     } else if workspace.scanning {
                         ProgressView().controlSize(.small)
-                        if workspace.deepScan && workspace.reports[.mac] == nil {
+                        if let target = workspace.retrying {
+                            Text("Rescanning \(target.name)…")
+                        } else if workspace.deepScan && workspace.reports[.mac] == nil {
                             Text("Deep scan · \(workspace.foldersChecked.formatted()) folders · \(workspace.reports.count) containers checked")
                         } else {
                             Text(workspace.discovering ? "Finding containers…" :
@@ -104,13 +140,12 @@ struct AICleanupView: View {
                         } else if workspace.scope == .target(.mac) {
                             Text("Local storage")
                         } else {
-                            let count = workspace.targets.count - 1
                             if workspace.scope == .all { Text("This Mac +") }
-                            Text(count == 1 ? "1 container" : "\(count) containers")
+                            Text(workspace.dockerStatus)
                         }
-                        if let date = workspace.lastScan, !workspace.cancelled {
+                        if let date = scanDate, !workspace.cancelled {
                             Text("·")
-                            Text("\(workspace.deepScan ? "Deep scan" : "Scanned") \(date, format: .dateTime.hour().minute())")
+                            Text("Scanned \(date, format: .dateTime.hour().minute())")
                         }
                     }
                 }
@@ -142,6 +177,11 @@ struct AICleanupView: View {
                 Button("Stop scan", systemImage: "stop.circle", action: workspace.stop)
                     .controlSize(.large)
             } else {
+                if case .target(let container) = workspace.scope, container != .mac {
+                    Button("Rescan container", systemImage: "arrow.clockwise") { workspace.retry(container) }
+                        .controlSize(.large).disabled(workspace.busy)
+                        .help("Keep other locations and recheck this container’s selection")
+                }
                 Button("Rescan", systemImage: "arrow.clockwise") { rescan(deep: false) }
                 .keyboardShortcut("r")
                 .controlSize(.large)
@@ -156,6 +196,11 @@ struct AICleanupView: View {
         }
     }
 
+    private var scanDate: Date? {
+        if case .target(let target) = workspace.scope { return workspace.checkedAt[target] }
+        return workspace.lastScan
+    }
+
     @ViewBuilder
     private var empty: some View {
         if workspace.scanning {
@@ -164,7 +209,7 @@ struct AICleanupView: View {
             ContentUnavailableView("Scan stopped", systemImage: "stop.circle",
                                    description: Text("Rescan to check all locations."))
         } else if workspace.scope == .containers && workspace.targets.count == 1 {
-            ContentUnavailableView(workspace.dockerError == nil ? "No running containers" : "Docker unavailable",
+            ContentUnavailableView(workspace.dockerStatus,
                                    systemImage: "shippingbox",
                                    description: Text(workspace.dockerError ?? "Start a container, then rescan."))
         } else {
@@ -175,24 +220,33 @@ struct AICleanupView: View {
         }
     }
 
-    private var footer: some View {
+    private func footer(_ filtered: AIResults?) -> some View {
         HStack(spacing: 10) {
+            if let filtered {
+                Text("\(ByteFormatter.formatFileSize(filtered.eligibleBytes)) eligible here")
+                    .foregroundStyle(.secondary)
+            }
             if workspace.selection.isEmpty {
-                Image(systemName: "checkmark.shield")
-                    .foregroundStyle(.secondary)
-                Text("Select items to review before cleanup.")
-                    .foregroundStyle(.secondary)
+                if filtered == nil {
+                    Label("Review before cleanup", systemImage: "checkmark.shield").foregroundStyle(.secondary)
+                }
                 if !workspace.receipts.isEmpty && workspace.removalCount == 0 {
                     Button("Last cleanup") { showingReceipt = true }.buttonStyle(.link)
                 }
             } else {
                 Text("\(workspace.selection.count) selected")
+                if let filtered {
+                    let hidden = workspace.selection.keys.filter { !filtered.visibleIDs.contains($0) }.count
+                    if hidden > 0 { Text("\(hidden) hidden").foregroundStyle(.orange) }
+                }
                 Text("·").foregroundStyle(.secondary)
                 Text(ByteFormatter.formatFileSize(Array(workspace.selection.values).totalBytes)).bold()
                 Button("Clear", action: workspace.clear).buttonStyle(.link)
             }
             Spacer()
-            Button("Review selection", systemImage: "checklist") { reviewing = true }
+            Button("Review selection", systemImage: "checklist") {
+                review = Review(items: workspace.chosen)
+            }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(workspace.selection.isEmpty || workspace.busy)

@@ -29,6 +29,24 @@ The app builds with Apple frameworks alone. This fork has its own application id
 
 The chart shows allocated bytes found, including protected items. The outer ring breaks categories into individual items and groups small slices. Clones, hard links, Docker layers and Trash can make the space actually recovered smaller.
 
+### Plan a cleanup
+
+Use **Filters** or press **Command-F** to search. The Conservative profile shows caches and logs at least 30 days old. Balanced includes caches and logs at least a week old plus scratch and sessions at least 30 days old. Inactive workspaces uses modification time as a hint. Custom lets you combine age in days, minimum size in MB, categories and a tool. The app remembers your filters. No profile selects or removes files automatically.
+
+Control-click a row to always keep its path or project. Manage exceptions under **Always keep**. The eligibility total reflects your current view. The footer flags selections outside that view. You can uncheck paths or keep all Docker items in the final review. Cancelling review leaves the original selection intact.
+
+### Understand the inventory
+
+| Sidebar | What it shows |
+| --- | --- |
+| Projects | Related sessions, temporary work, worktrees and caches by project, tool and location. Names come from paths and repository markers. Unrelated repositories with the same name may be grouped together. |
+| What grew? | Per-tool changes since the previous comparable scan or the most recent scan at least seven days earlier. Mac quick and deep scans and different sets of extra folders have separate baselines. Offline and incomplete targets never count as zero. |
+| Model manager | Local model files, versions, shared storage, incomplete downloads and estimated exclusive space where known. Container models show inventory totals. Model management here is read-only. |
+| Duplicates | Suggestions across Mac and Docker based on matching names, category and allocated size. **Verify Mac files** explicitly reads eligible individual Mac files of matching lengths, including sessions, to compare SHA-256 hashes locally. Folders, protected items and containers are excluded from verification. Hard links count once. No hashes or contents are saved. |
+| Scan coverage | Per-location status, limits, exclusions and retries. Add folders and external drives for read-only discovery on future scans. **Export summary** writes aggregate JSON without file paths, project names, container identifiers, free-form warnings or contents. |
+
+**Settings** offers a menu bar monitor, hourly checks while the app runs and growth notifications. These three options start off. Hourly checks use regular scans and pause while a deep inventory is displayed, a review panel is open, a scan or cleanup is in progress, or items are selected. Alerts sum positive increases across comparable locations. History keeps up to 4,096 per-location samples locally for up to 30 days, recording times and tool totals under a hashed scope identifier. Turn history off to clear it. Saved folders and keep rules are separate local preferences.
+
 ### Coverage
 
 | Source | Examples |
@@ -45,7 +63,9 @@ The inventory includes recognized Codex and OpenCode databases and their SQLite 
 
 On Mac, **Deep scan** also looks for standalone copies of those database files and renamed tool homes. It recognizes a Codex home by a known database or companion alongside `sessions` or `archived_sessions`. For Claude Code it looks for `history.jsonl`, `projects` and `file-history` together. Only matching catalog entries are shown, and these extra matches stay read-only.
 
-Discovery uses file and directory metadata. It does not read prompts to infer a file’s origin, contact an AI service, or delete cloud history. A custom location without a recognizable name or structure can be missed. Environment overrides such as `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `XDG_CACHE_HOME` must be visible to the process. **Settings** includes a Full Disk Access check. macOS permissions, inaccessible users, symlinks and volume boundaries limit what can be measured.
+Discovery uses file and directory metadata. The model manager can read bounded Ollama manifests and inspect Hugging Face snapshot links to identify shared blobs. The app does not read prompts to infer a file’s origin, contact an AI service, or delete cloud history. A custom location without a recognizable name or structure can be missed. Environment overrides such as `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `XDG_CACHE_HOME` must be visible to the process. **Settings** checks a sample of protected paths. macOS permissions, inaccessible users, symlinks and volume boundaries limit what can be measured.
+
+In project directories, markers such as `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` help identify workspaces. OpenDisk AI does not offer these instructions for deletion. It can report Cursor workspaces and project build caches as read-only context. Swift, Turborepo and pytest caches require both a project marker and the corresponding build manifest. These caches may also come from non-AI work.
 
 ### Docker and Linux
 
@@ -55,11 +75,13 @@ Under `/tmp`, the inventory includes numbered Codex, Claude and AppTec Agent wor
 
 Images need a compatible Linux `/bin/sh`, `/proc/self/mountinfo` and common tools such as `find`, `stat` and `sha256sum`. Directory removal also uses `base64` and `xargs`. Unavailable containers stay listed with a warning. Rules crossing mounted storage are skipped. Use this feature only with containers you trust.
 
+The container scanner also checks the configured working directory and common project roots under `/workspace`, `/workspaces` and `/projects`, with up to 256 direct children per root. Bind mounts and Docker volumes appear as exclusions and contribute no extra bytes. Completed batches survive CLI timeouts or output limits as read-only results. Choose **Rescan container** to retry that target. Unchanged eligible selections persist and other locations remain untouched.
+
 ### Removal behavior
 
 - **Mac AI cleanup** moves reviewed items to the Trash. You can restore them before emptying it.
 - **Docker cleanup is permanent.** There is no container Trash. Cleanup rechecks metadata and mount boundaries, then removes checked paths. A writer can still change a path between a check and the filesystem operation. If an operation times out, verify the container before retrying.
-- **Disk Analyzer** uses OpenDisk’s separate Collector. Its confirmed deletion is permanent, including the contents of selected folders. It does not apply the AI-specific age rules.
+- **Disk Analyzer** uses OpenDisk’s separate Collector. Its confirmed deletion is permanent, including the contents of selected folders. It does not apply AI-specific age or keep rules. **Review caches and downloads** separates rebuildable caches from costly downloads, which start unchecked. Collector results distinguish estimated bytes from observed changes in volume free space. The folder browser sorts before paging and reveals search hits even outside the initial page.
 
 AI cleanup protects items changed in the last hour, detected Git worktrees and incomplete results. Age alone cannot tell whether a session is in use. Review the paths, especially before removing conversations, scratch work or models.
 

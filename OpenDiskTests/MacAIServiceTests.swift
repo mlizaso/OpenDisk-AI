@@ -19,6 +19,23 @@ struct MacAIServiceTests {
         try await body(root, service)
     }
 
+    @Test("Build caches need a project marker and a corresponding build manifest and stay protected")
+    func projectCaches() async throws {
+        try await withFixture { root, service in
+            try write(root, "repo/AGENTS.md")
+            try write(root, "repo/Package.swift")
+            let cache = try write(root, "repo/.build/build.db")
+            try write(root, "repo/.turbo/unrelated")
+            try write(root, "plain/Package.swift")
+            try write(root, "plain/.build/build.db")
+            let report = await service.scan(deep: true)
+            let item = try #require(report.items.first)
+            #expect(report.items.count == 1)
+            #expect(item.path == cache.deletingLastPathComponent().path)
+            #expect(item.project == "repo" && item.blockedReason != nil)
+        }
+    }
+
     @Test("Every catalog root reaches the Mac inventory exactly once in both modes")
     func catalogCoverage() async throws {
         try await withFixture { root, service in
@@ -64,6 +81,147 @@ struct MacAIServiceTests {
             #expect(Set(report.items.map(\.path)) == [path, path + "-wal", path + "-shm"])
             #expect(report.items.totalBytes >= 65536)
             #expect(report.items.allSatisfy { $0.protection != nil })
+        }
+    }
+
+    @Test("Ollama tags count actual allocated blobs once and expose partial downloads and missing layers")
+    func ollamaModels() async throws {
+        try await withFixture { root, service in
+            let models = root.appendingPathComponent(".ollama/models")
+            let shared = String(repeating: "a", count: 64)
+            let missing = String(repeating: "b", count: 64)
+            try write(models, "blobs/sha256-\(shared)")
+            try write(models, "blobs/sha256-\(missing)-partial-0")
+            for tag in ["latest", "small"] {
+                let config = String(repeating: tag == "latest" ? "c" : "d", count: 64)
+                try write(models, "blobs/sha256-\(config)")
+                let manifest = try write(models, "manifests/registry/library/example/\(tag)")
+                let json = """
+                    {"config":{"digest":"sha256:\(config)","size":4096},"layers":[
+                        {"digest":"sha256:\(shared)"},{"digest":"sha256:\(shared)"},{"digest":"sha256:\(missing)"}
+                    ]}
+                    """
+                try Data(json.utf8).write(to: manifest)
+            }
+            let report = await service.scan()
+            let stores = await AIModelService.inspect(report.items)
+            let store = try #require(stores.first)
+            #expect(store.warning == nil)
+            #expect(store.sharedBytes == 4096)
+            #expect(store.incompleteFiles == 1 && store.incompleteBytes == 4096)
+            #expect(store.versions.map(\.name) == ["registry/library/example:latest", "registry/library/example:small"])
+            for version in store.versions {
+                #expect(version.bytes == 8192 && version.sharedBytes == 4096)
+                #expect(version.missingFiles == 1)
+                #expect(version.exclusiveBytes == nil)
+            }
+        }
+    }
+
+    @Test("Model savings exclude shared blobs, hard links and partial files")
+    func modelSavings() async throws {
+        try await withFixture { root, service in
+            let models = root.appendingPathComponent(".ollama/models")
+            let shared = String(repeating: "a", count: 64)
+            try write(models, "blobs/sha256-\(shared)")
+            try write(models, "blobs/sha256-\(shared)-partial")
+            for tag in ["large", "small"] {
+                let config = String(repeating: tag == "large" ? "b" : "c", count: 64)
+                let file = try write(models, "blobs/sha256-\(config)")
+                if tag == "large" {
+                    try FileManager.default.linkItem(at: file, to: root.appendingPathComponent("outside"))
+                }
+                let manifest = try write(models, "manifests/registry/library/example/\(tag)")
+                let json = """
+                    {"config":{"digest":"sha256:\(config)"},"layers":[{"digest":"sha256:\(shared)"}]}
+                    """
+                try Data(json.utf8).write(to: manifest)
+            }
+            let report = await service.scan()
+            let stores = await AIModelService.inspect(report.items)
+            let store = try #require(stores.first)
+            #expect(store.sharedBytes == 4096 && store.incompleteBytes == 4096)
+            #expect(store.versions.map(\.exclusiveBytes) == [0, 4096])
+        }
+    }
+
+    @Test("Malformed, linked, oversized and replaced Ollama metadata cannot redirect model inspection")
+    func invalidModels() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let models = root.appendingPathComponent(".ollama/models")
+            let tags = models.appendingPathComponent("manifests/registry/library/example")
+            let malformed = try write(tags, "invalid")
+            let large = try write(tags, "large")
+            try Data(count: 512 * 1024 + 1).write(to: large)
+            let elsewhere = try write(root, "outside/manifest")
+            try Data(#"{"config":{"digest":"../../outside"},"layers":[]}"#.utf8).write(to: elsewhere)
+            try fm.createSymbolicLink(at: tags.appendingPathComponent("alias"), withDestinationURL: elsewhere)
+            try fm.linkItem(at: elsewhere, to: tags.appendingPathComponent("hardlink"))
+            let report = await service.scan()
+            let initial = await AIModelService.inspect(report.items)
+            let store = try #require(initial.first)
+            #expect(store.warning != nil && store.versions.isEmpty && store.sharedBytes == 0)
+            try Data("{}".utf8).write(to: malformed)
+            let changed = await AIModelService.inspect(report.items)
+            #expect(changed.first?.warning?.contains("rescan") == true)
+            let moved = root.appendingPathComponent("replaced")
+            try fm.moveItem(at: models, to: moved)
+            try fm.createSymbolicLink(at: models, withDestinationURL: moved)
+            let redirected = await AIModelService.inspect(report.items)
+            #expect(redirected.first?.warning?.contains("rescan") == true)
+            #expect(fm.fileExists(atPath: elsewhere.path))
+        }
+    }
+
+    @Test("Hugging Face snapshots share only literal links to blobs in the same model store")
+    func huggingFaceModels() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let model = root.appendingPathComponent(".cache/huggingface/hub/models--team--demo")
+            try write(model, "blobs/one")
+            try write(model, "blobs/two.incomplete")
+            for revision in ["alpha", "beta"] {
+                let snapshot = model.appendingPathComponent("snapshots/\(revision)/weights")
+                try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+                try fm.createSymbolicLink(atPath: snapshot.appendingPathComponent("model.bin").path,
+                                          withDestinationPath: "../../../blobs/one")
+                try fm.createSymbolicLink(atPath: snapshot.appendingPathComponent("external.bin").path,
+                                          withDestinationPath: "../../../../elsewhere/blobs/one")
+            }
+            let report = await service.scan()
+            let stores = await AIModelService.inspect(report.items)
+            let store = try #require(stores.first)
+            #expect(store.name == "team/demo")
+            #expect(store.sharedBytes == 4096 && store.incompleteBytes == 4096)
+            #expect(store.versions.map(\.name) == ["alpha", "beta"])
+            for version in store.versions {
+                #expect(version.bytes == 4096 && version.sharedBytes == 4096 && version.missingFiles == 1)
+            }
+        }
+    }
+
+    @Test("LM Studio files and PyTorch checkpoints use only names and file metadata")
+    func localCheckpoints() async throws {
+        try await withFixture { root, service in
+            try write(root, ".lmstudio/models/acme/demo/small.gguf")
+            try write(root, ".lmstudio/models/acme/demo/large.gguf.partial")
+            try write(root, ".cache/torch/hub/checkpoints/model.pt")
+            try write(root, ".cache/torch/hub/checkpoints/other.pth.part")
+            try write(root, ".codex/tmp/irrelevant.bin")
+            let report = await service.scan()
+            let stores = await AIModelService.inspect(report.items)
+            #expect(stores.count == 3)
+            #expect(stores.allSatisfy { $0.warning == nil })
+            let lm = try #require(stores.first { $0.item.tool == "LM Studio" })
+            #expect(lm.versions.map(\.name) == ["demo/small.gguf"])
+            #expect(lm.incompleteFiles == 1 && lm.incompleteBytes == 4096)
+            #expect(stores.contains { $0.name == "other.pth.part" && $0.incompleteBytes == 4096 })
+            let docker = AIItem(target: AITarget(id: "docker", name: "container", image: nil),
+                tool: lm.item.tool, kind: .models, path: lm.item.path, bytes: lm.item.bytes,
+                modified: lm.item.modified, fingerprint: lm.item.fingerprint, protection: nil)
+            let remote = await AIModelService.inspect([docker])
+            #expect(remote.first?.versions.isEmpty == true && remote.first?.warning != nil)
         }
     }
 
@@ -204,6 +362,112 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Added roots work in both modes and do not duplicate nested, known or already measured items")
+    func addedRoots() async throws {
+        try await withFixture { root, _ in
+            let home = root.appendingPathComponent("home")
+            let project = root.appendingPathComponent("drive/Example")
+            let standard = try write(home, ".codex/cache/data")
+            let history = try write(project, ".codex/history.jsonl")
+            let scratch = try write(project, ".codex/tmp/job/nested/rollout-1.jsonl")
+            let models = try write(root, "models/.ollama/models/blobs/data")
+                .deletingLastPathComponent().deletingLastPathComponent()
+            let service = MacAIService(home: home.path, temporaryDirectories: [], deepRoots: [root.path]) { _ in
+                Issue.record("Added paths must never reach Trash.")
+            }
+            let roots = [project.path, project.path + "/", scratch.deletingLastPathComponent().path,
+                         standard.deletingLastPathComponent().path, models.path, root.path + "/drive"]
+            let regular = await service.scan()
+            #expect(regular.items.map(\.path) == [standard.path])
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep, additionalRoots: roots)
+                #expect(report.warnings.isEmpty)
+                #expect(report.items.count == 4)
+                #expect(report.items.totalBytes == 4 * 4096)
+                #expect(report.items.contains { $0.path == history.path })
+                #expect(report.items.contains { $0.path == models.path })
+                #expect(report.coverage.contains { $0.state == .checked })
+                #expect(report.coverage.contains { $0.state == .excluded })
+                for item in report.items where item.path != standard.path {
+                    #expect(item.protection != nil && item.discovery != nil)
+                    await #expect(throws: (any Error).self) { try await service.remove(item) }
+                }
+            }
+        }
+    }
+
+    @Test("Unavailable, symlinked and excluded roots never redirect discovery")
+    func invalidRoots() async throws {
+        try await withFixture { root, service in
+            let hidden = root.appendingPathComponent("outside")
+            try write(hidden, "project/.codex/history.jsonl")
+            let link = root.appendingPathComponent("alias")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: hidden)
+            let missing = root.path + "/disconnected"
+            let report = await service.scan(additionalRoots: [
+                missing, link.path + "/project", root.path + "/foo/../outside", "relative",
+                root.path + "/.git", root.path + "/.Trash", hidden.path + "\0"
+            ])
+            #expect(report.items.isEmpty)
+            #expect(report.coverage.contains { $0.path == missing && $0.state == .unavailable })
+            #expect(report.coverage.contains { $0.path == "relative" && $0.state == .excluded })
+            #expect(report.coverage.contains { $0.path == link.path + "/project" && $0.state != .checked })
+        }
+    }
+
+    @Test("AI project markers provide context without collecting instructions or settings")
+    func localProjects() async throws {
+        try await withFixture { root, service in
+            try write(root, "Team/AGENTS.md")
+            try write(root, "Team/.cursor/rules/team.mdc")
+            try write(root, "Team/.cursor/settings.json")
+            try write(root, "Team/.cursor/worktrees/topic/data")
+            try write(root, "Team/.aider.tags.cache.v4/index")
+            try write(root, "Team/.aider.tags.cache.vbackup/unrelated")
+            try write(root, "Team/.codex/sessions/history.jsonl")
+            try write(root, "Team/Library/.git")
+            let nested = try write(root, "Team/Library/.aider.chat.history.md")
+            let report = await service.scan(deep: true)
+            #expect(report.items.count == 4)
+            for item in report.items {
+                #expect(item.project == (item.path == nested.path ? "Library" : "Team"))
+                #expect(item.discovery != nil && item.protection != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+        }
+    }
+
+    @Test("New AI project markers are rechecked before moving a previously eligible item")
+    func newProjectMarker() async throws {
+        try await withFixture { root, service in
+            let file = try write(root, "Example/.codex/history.jsonl")
+            let before = await service.scan(deep: true)
+            let reviewed = try #require(before.items.first)
+            #expect(reviewed.blockedReason == nil)
+            try write(root, "Example/CLAUDE.md")
+            await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
+            #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    @Test("Scratch inherits a single worktree project without guessing between several")
+    func worktreeProject() async throws {
+        try await withFixture { root, service in
+            try write(root, "apptec-agent/run/worktrees/Example/feature/.git")
+            let scratch = try write(root, "apptec-agent/run/scratch/log").deletingLastPathComponent()
+            try age(scratch)
+            let first = await service.scan()
+            let item = try #require(first.items.first { $0.path == scratch.path })
+            #expect(item.project == "Example" && item.blockedReason == nil)
+            try write(root, "apptec-agent/run/worktrees/Other/feature/.git")
+            let second = await service.scan()
+            let updated = try #require(second.items.first { $0.path == scratch.path })
+            #expect(updated.project == nil)
+            #expect(second.items.allSatisfy { $0.project == nil })
+            try await service.remove(updated)
+        }
+    }
+
     @Test("Deep scan recognizes renamed homes and detached databases without overlapping matches")
     func renamedHomes() async throws {
         try await withFixture { root, service in
@@ -254,6 +518,25 @@ struct MacAIServiceTests {
             #expect(after.items.allSatisfy { $0.protection != nil })
             await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
             #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    @Test("A new worktrees sibling protects a previously reviewed file inside scratch")
+    func pairedWorkspaceRecheck() async throws {
+        try await withFixture { root, service in
+            let scratch = root.appendingPathComponent("renamed/run/scratch")
+            let file = try write(scratch, ".codex/history.jsonl")
+            let before = await service.scan(deep: true)
+            let reviewed = try #require(before.items.first { $0.path == file.path })
+            #expect(reviewed.blockedReason == nil)
+
+            try write(root, "renamed/run/worktrees/project/file")
+            let after = await service.scan(deep: true)
+            #expect(after.items.map(\.path) == [scratch.path])
+            #expect(after.items.first?.protection != nil)
+            await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Trashed").path))
         }
     }
 

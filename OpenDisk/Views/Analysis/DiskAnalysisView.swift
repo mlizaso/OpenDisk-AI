@@ -22,8 +22,8 @@ struct DiskAnalysisView: View {
     @State private var selectionAnchor: String?
     @State private var quickLookURL: URL?
     @State private var quickLookKeyMonitor: Any?
-    @State private var sort: SortField = .size
-    @State private var sortAscending = false
+    @State private var searchScope: SearchScope = .all
+    @State private var review: CollectorReview?
     private let totalUsedDiskSpace: Int64
     @State private var volumeCapacity: VolumeCapacity?
 
@@ -67,7 +67,15 @@ struct DiskAnalysisView: View {
                 onNavigate: navigateToPath
             )
 
-            if !analyzer.rootItems.isEmpty {
+            if analyzer.unreadableDirectories > 0 {
+                Label("Some folders couldn’t be fully read. Disk usage may be incomplete.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            }
+
+            if analyzer.showsResults {
                 GeometryReader { geometry in
                     HSplitView {
                         listPane
@@ -94,7 +102,7 @@ struct DiskAnalysisView: View {
                     scanStartDate: analyzer.scanStartDate,
                     scanDuration: analyzer.scanDuration,
                     totalBytes: analyzer.displayedTotalBytes,
-                    itemCount: analyzer.rootItems.count,
+                    itemCount: analyzer.folderItemCount,
                     volumeCapacity: volumeCapacity
                 )
             } else if analyzer.isScanning {
@@ -122,7 +130,7 @@ struct DiskAnalysisView: View {
                     action: requestUnmount
                 )
                 .keyboardShortcut("[", modifiers: .command)
-                .help("Unmount and clear scan data")
+                .help("Close this scan and return to disk selection")
                 .confirmationDialog(
                     "Unmount \(rootName)?",
                     isPresented: $isShowingUnmountConfirmation,
@@ -131,7 +139,7 @@ struct DiskAnalysisView: View {
                     Button("Unmount", role: .destructive, action: unmount)
                     Button("Cancel", role: .cancel) {}
                 } message: {
-                    Text("This clears the current scan data and returns to disk selection. It does not eject the disk from macOS.")
+                    Text("This closes the scan and returns to disk selection. The disk stays mounted. OpenDisk AI may keep file names and sizes in its local cache for faster rescans.")
                 }
             }
             ToolbarItem(placement: .primaryAction) {
@@ -172,13 +180,15 @@ struct DiskAnalysisView: View {
             prompt: "Search scanned files and folders"
         )
         .onChange(of: searchText) {
-            analyzer.updateSearch(query: searchText, scope: .all)
-            selectedPaths.removeAll()
-            selectionAnchor = nil
+            analyzer.updateSearch(query: searchText, scope: searchScope)
+            if isSearchActive || analyzer.revealedFilePath == nil { clearSelection() }
+        }
+        .onChange(of: searchScope) {
+            analyzer.updateSearch(query: searchText, scope: searchScope)
+            clearSelection()
         }
         .onChange(of: currentPath) {
-            selectedPaths.removeAll()
-            selectionAnchor = nil
+            if analyzer.revealedFilePath == nil { clearSelection() }
         }
         .onReceive(NotificationCenter.default.publisher(for: FileDragSource.filesMovedNotification)) { _ in
             refresh()
@@ -193,24 +203,13 @@ struct DiskAnalysisView: View {
             currentPath = newPath
         }
         .environment(collector)
-        .sheet(item: $collector.failedDeletion) { result in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Collector results").font(.title2.bold())
-                Text("\(result.deletedCount) deleted · \(result.failures.count) need attention")
-                List(result.failures, id: \.path) { failure in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: failure.path.debugDescription).font(.body.monospaced())
-                        Text(verbatim: failure.error).foregroundStyle(.secondary)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                }
-                Button("Done") { collector.failedDeletion = nil }
-                    .keyboardShortcut(.defaultAction)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+        .sheet(item: $review) { request in
+            CollectorReviewSheet(review: request, collector: collector) {
+                breadcrumbs = []
+                currentPath = rootPath
+                clearSelection()
+                Task { await analyzer.scanDirectory(rootPath) }
             }
-            .padding(20)
-            .frame(width: 540, height: 340)
         }
         .background {
             Button("Undo Collect") { collector.undo() }
@@ -230,40 +229,24 @@ struct DiskAnalysisView: View {
     }
 
     private var isSearchActive: Bool {
-        !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var visibleItems: [FolderItem] {
+        let items = isSearchActive ? analyzer.searchResults : analyzer.rootItems
+        guard !collector.isEmpty else { return items }
         let collected = collector.pathSet
-        if isSearchActive {
-            return analyzer.searchResults.filter { !collected.contains($0.path) }
-        }
-        let filtered = analyzer.rootItems.filter { item in
-            if item.path == HiddenSpaceInfo.sentinelPath {
-                let purgeable = analyzer.collectablePurgeableFiles()
-                return !purgeable.allSatisfy { collected.contains($0.path) }
-            }
-            return !collected.contains(item.path)
-        }
-        return sortedForDisplay(filtered)
+        return items.filter { !collected.contains($0.path) }
     }
 
-    private enum SortField { case name, size }
-
-    private func sortedForDisplay(_ items: [FolderItem]) -> [FolderItem] {
-        switch sort {
-        case .name:
-            return items.sorted {
-                let result = $0.name.localizedCaseInsensitiveCompare($1.name)
-                return sortAscending ? result == .orderedAscending : result == .orderedDescending
-            }
-        case .size:
-            return items.sorted { sortAscending ? $0.size < $1.size : $0.size > $1.size }
-        }
+    private func clearSelection() {
+        selectedPaths.removeAll()
+        selectionAnchor = nil
     }
 
     private func selectionFiles(in items: [FolderItem]) -> [CollectedFile] {
-        items.filter { selectedPaths.contains($0.path) }.map(CollectedFile.init)
+        guard !selectedPaths.isEmpty else { return [] }
+        return items.filter { selectedPaths.contains($0.path) }.map(CollectedFile.init)
     }
 
     @ViewBuilder
@@ -272,6 +255,7 @@ struct DiskAnalysisView: View {
         Group {
             if isSearchActive {
                 SearchResultsView(
+                    scope: $searchScope,
                     items: items,
                     resultsVersion: analyzer.searchResultsVersion,
                     totalMatches: analyzer.searchTotalMatches,
@@ -285,28 +269,73 @@ struct DiskAnalysisView: View {
                 )
             } else {
                 VStack(spacing: 0) {
+                    if !analyzer.cacheCandidates.isEmpty { cacheReview }
                     columnHeader
-                    ScanResultsView(
-                        items: items,
-                        displayVersion: analyzer.displayVersion,
-                        selectedPaths: selectedPaths,
-                        selectionFiles: selectionFiles(in: items),
-                        onQuickLook: quickLook,
-                        onFolderTap: handleRowTap
-                    )
+                    if analyzer.isOrdering {
+                        ProgressView("Sorting \(analyzer.folderItemCount.formatted()) items…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScanResultsView(
+                            items: items,
+                            revealPath: analyzer.revealedFilePath,
+                            displayVersion: analyzer.displayVersion,
+                            selectedPaths: selectedPaths,
+                            selectionFiles: selectionFiles(in: items),
+                            onQuickLook: quickLook,
+                            onFolderTap: handleRowTap
+                        )
+                    }
+                    if analyzer.canShowMore || analyzer.pageStart > 0 {
+                        pagingControls(visibleCount: items.count)
+                    }
                 }
             }
         }
         .quickLookPreview(
             $quickLookURL,
-            in: items.compactMap {
-                $0.path.hasPrefix("::") ? nil : URL(fileURLWithPath: $0.path)
-            }
+            in: quickLookURL == nil ? [] : items.map { URL(fileURLWithPath: $0.path, isDirectory: $0.isDirectory) }
         )
     }
 
+    private var cacheReview: some View {
+        let candidates = analyzer.cacheCandidates.filter { !collector.contains(path: $0.path) }
+        return Button {
+            review = CollectorReview(files: candidates, isDeletion: false)
+        } label: {
+            HStack {
+                Label("Review caches and downloads", systemImage: "checklist")
+                Spacer()
+                Text("\(candidates.count) folder\(candidates.count == 1 ? "" : "s")").foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .disabled(candidates.isEmpty)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func pagingControls(visibleCount: Int) -> some View {
+        HStack {
+            Text("\(visibleCount.formatted()) of \(analyzer.folderItemCount.formatted()) shown")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            if analyzer.pageStart > 0 {
+                Button("Previous", action: analyzer.showPrevious)
+            }
+            if analyzer.canShowMore {
+                Button("Show More", action: analyzer.showMore)
+            }
+            Button("Show All", action: analyzer.showAll)
+        }
+        .controlSize(.small)
+        .padding(8)
+        .background(.bar)
+    }
+
     private func handleQuickLookKey(_ event: NSEvent) -> NSEvent? {
-        guard event.keyCode == 49, !event.isARepeat,
+        guard review == nil, event.keyCode == 49, !event.isARepeat,
               event.modifierFlags.intersection([.command, .option, .control]).isEmpty
         else { return event }
         if event.window?.firstResponder is NSTextView { return event }
@@ -389,20 +418,16 @@ struct DiskAnalysisView: View {
         Divider()
     }
 
-    private func sortHeaderButton(_ field: SortField, _ label: String) -> some View {
+    private func sortHeaderButton(_ field: DiskAnalyzer.SortField, _ label: String) -> some View {
         Button {
-            if sort == field {
-                sortAscending.toggle()
-            } else {
-                sort = field
-                sortAscending = (field == .name)
-            }
+            analyzer.sort(by: field)
+            clearSelection()
         } label: {
             HStack(spacing: 3) {
                 Text(label)
-                Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                Image(systemName: analyzer.sortAscending ? "chevron.up" : "chevron.down")
                     .font(.system(size: 8, weight: .bold))
-                    .opacity(sort == field ? 1 : 0)
+                    .opacity(analyzer.sortField == field ? 1 : 0)
             }
             .contentShape(Rectangle())
         }
@@ -450,12 +475,22 @@ struct DiskAnalysisView: View {
     }
 
     private func openSearchResult(_ item: FolderItem) {
-        let destination = item.isDirectory
-            ? item.path
-            : (item.path as NSString).deletingLastPathComponent
+        guard analyzer.openSearchResult(item) else { return }
+        let destination = analyzer.currentPath
+        if destination != currentPath {
+            if let index = breadcrumbs.firstIndex(of: destination) {
+                breadcrumbs.removeSubrange(index...)
+            } else {
+                breadcrumbs.append(currentPath)
+            }
+            currentPath = destination
+        }
         searchPresented = false
         searchText = ""
-        navigateToPath(destination)
+        if !item.isDirectory {
+            selectedPaths = [item.path]
+            selectionAnchor = item.path
+        }
     }
 
     @ViewBuilder
@@ -476,10 +511,8 @@ struct DiskAnalysisView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(8)
 
-            CollectorBar(collector: collector, isTargeted: isCollectorTargeted) { _ in
-                breadcrumbs = []
-                currentPath = rootPath
-                Task { await analyzer.scanDirectory(rootPath) }
+            CollectorBar(collector: collector, isTargeted: isCollectorTargeted) {
+                review = CollectorReview(files: collector.items, isDeletion: true)
             }
         }
         .coordinateSpace(.collectorDrop)
@@ -497,13 +530,8 @@ struct DiskAnalysisView: View {
             collector.resolveDragOut(droppedAt: location)
             return true
         }
-        let expanded = files.flatMap { file in
-            file.path == HiddenSpaceInfo.sentinelPath
-                ? analyzer.collectablePurgeableFiles()
-                : [file]
-        }
         collector.flagDraggedProtected(nil)
-        let allowed = expanded.filter { ProtectedPaths.reason(for: $0.path) == nil }
+        let allowed = files.filter { ProtectedPaths.reason(for: $0.path) == nil }
         guard !allowed.isEmpty else { return false }
         collector.add(allowed)
         selectedPaths.subtract(allowed.map(\.path))
@@ -512,7 +540,7 @@ struct DiskAnalysisView: View {
 
     private func refresh() {
         Task {
-            await analyzer.scanDirectory(currentPath.hasPrefix("::") ? rootPath : currentPath)
+            await analyzer.scanDirectory(currentPath)
         }
     }
 
@@ -556,11 +584,11 @@ struct DiskAnalysisView: View {
                     FullDiskAccess.relaunch()
                 }
             }
-        } else if analyzer.unreadableDirectories > 0 {
+        } else if analyzer.currentFolderIsIncomplete {
             ContentUnavailableView {
                 Label("Couldn't Read This Location", systemImage: "lock.slash")
             } description: {
-                Text("macOS denied access to this location. Check its permissions, or remove and re-grant it, then rescan.")
+                Text("OpenDisk AI couldn’t finish reading this folder. Check that it’s available and you have permission to read it, then rescan.")
             } actions: {
                 Button("Rescan") {
                     Task { await analyzer.scanDirectory(rootPath) }
@@ -571,7 +599,7 @@ struct DiskAnalysisView: View {
             ContentUnavailableView(
                 "Nothing to Show",
                 systemImage: "folder",
-                description: Text("This folder is empty, or nothing in it was large enough to scan.")
+                description: Text("This folder has no scanned items.")
             )
         }
     }

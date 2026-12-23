@@ -1,12 +1,16 @@
 import SwiftUI
 
 struct SettingsView: View {
+    let preferences: AIPreferences
     @State private var isFullDiskAccessGranted = false
     @State private var isCheckingAccess = false
     @AppStorage("fda_show_prompt_at_startup") private var showPromptAtStartup = false
 
     var body: some View {
         Form {
+            if !ScanAccess.isSandboxed {
+                AIMonitorSettings(preferences: preferences)
+            }
             Section {
                 LabeledContent("Status") {
                     HStack {
@@ -14,7 +18,7 @@ struct SettingsView: View {
                             .fill(isFullDiskAccessGranted ? .green : .orange)
                             .frame(width: 10, height: 10)
 
-                        Text(isFullDiskAccessGranted ? "Granted" : "Not Granted")
+                        Text(isFullDiskAccessGranted ? "Sample locations readable" : "Access unverified")
                             .foregroundStyle(isFullDiskAccessGranted ? .green : .orange)
 
                         Spacer()
@@ -26,7 +30,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Text("Full Disk Access allows OpenDisk AI to analyze all files and folders on your system for accurate disk usage information.")
+                Text("This check reads a few protected locations. See Scan coverage for the results of your actual scan.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -80,6 +84,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .frame(minWidth: 520, minHeight: 510)
         .navigationTitle("Settings")
         .onAppear(perform: checkFullDiskAccessStatus)
     }
@@ -99,6 +104,6 @@ struct SettingsView: View {
 }
 
 #Preview {
-    SettingsView()
+    SettingsView(preferences: AIPreferences())
         .frame(width: 600, height: 500)
 }

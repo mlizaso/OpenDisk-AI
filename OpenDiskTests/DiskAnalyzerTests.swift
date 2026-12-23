@@ -93,6 +93,134 @@ struct DiskAnalyzerTests {
         #expect(analyzer.rootItems.map(\.name) == ["movie.mov", "Documents"])
         #expect(analyzer.rootItems.first?.size == 2_000_000)
         #expect(analyzer.rootItems.last?.itemCount == 1)
+        #expect(analyzer.folderItemCount == 3)
+        #expect(analyzer.canShowMore)
+        analyzer.showAll()
+        #expect(analyzer.rootItems.last?.name == "tiny.txt")
+        #expect(!analyzer.canShowMore)
+        analyzer.sort(by: .size)
+        #expect(analyzer.rootItems.first?.name == "tiny.txt")
+        analyzer.sort(by: .size)
+        #expect(!analyzer.canShowMore)
+    }
+
+    @Test("sorting uses all children before paging and extending the list")
+    func sortAndPage() async {
+        let root = "/Volumes/Test"
+        var tree = FileTree(rootName: root)
+        let folder = tree.addNode(name: "Folder", parent: FileTree.rootID, size: 0, isDirectory: true)
+        for index in 0..<250 {
+            tree.addNode(name: String(format: "part-%03d", index), parent: folder,
+                         size: 2_000 + Int64(index), isDirectory: false)
+        }
+        tree.rollUpDirectorySizes()
+        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        await analyzer.scanDirectory(root)
+        #expect(analyzer.navigateToPath(root + "/Folder"))
+        #expect(analyzer.rootItems.first?.name == "part-249")
+        #expect(analyzer.rootItems.count == 100)
+        #expect(analyzer.folderItemCount == 250)
+        analyzer.sort(by: .name)
+        #expect(analyzer.rootItems.first?.name == "part-000")
+        #expect(analyzer.rootItems.last?.name == "part-099")
+        analyzer.showMore()
+        #expect(analyzer.rootItems.count == 200)
+        #expect(analyzer.rootItems.last?.name == "part-199")
+        analyzer.sort(by: .name)
+        #expect(analyzer.rootItems.first?.name == "part-249")
+        analyzer.sort(by: .size)
+        analyzer.sort(by: .size)
+        #expect(analyzer.rootItems.first?.size == 2_000)
+        analyzer.showAll()
+        #expect(analyzer.rootItems.count == 250)
+        #expect(Set(analyzer.rootItems.map(\.path)).count == 250)
+        #expect(!analyzer.canShowMore)
+        #expect(analyzer.navigateToPath(root))
+        #expect(analyzer.folderItemCount == 1)
+    }
+
+    @Test("large root folders stay paged and stale sorts cannot replace a new folder")
+    func largeRoot() async {
+        let root = "/Volumes/Test"
+        var tree = FileTree(rootName: root)
+        let folder = tree.addNode(name: "Folder", parent: FileTree.rootID, size: 0, isDirectory: true)
+        tree.addNode(name: "only", parent: folder, size: 1, isDirectory: false)
+        for index in 0..<5_000 {
+            tree.addNode(name: "item-\(index)", parent: FileTree.rootID,
+                         size: Int64(5_000 - index), isDirectory: false)
+        }
+        tree.rollUpDirectorySizes()
+        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        await analyzer.scanDirectory(root)
+        #expect(analyzer.folderItemCount == 5_001)
+        #expect(analyzer.rootItems.count == 100)
+        analyzer.sort(by: .name)
+        analyzer.sort(by: .size)
+        analyzer.sort(by: .size)
+        await waitUntil { !analyzer.isOrdering }
+        #expect(analyzer.rootItems.first?.size == 1)
+        #expect(analyzer.rootItems.count == 100)
+        analyzer.sort(by: .name)
+        #expect(analyzer.navigateToPath(root + "/Folder"))
+        await waitUntil { analyzer.chartRoot?.path == root + "/Folder" }
+        #expect(analyzer.rootItems.map(\.name) == ["only"])
+        #expect(analyzer.folderItemCount == 1)
+        #expect(analyzer.chartRoot?.path == root + "/Folder")
+    }
+
+    @Test("opening a tiny search hit jumps straight to its page and preserves the full folder")
+    func revealBeyondPage() async throws {
+        let root = "/Volumes/Test"
+        var tree = FileTree(rootName: root)
+        let folder = tree.addNode(name: "Needle", parent: FileTree.rootID, size: 0, isDirectory: true)
+        for index in 0..<231 {
+            tree.addNode(name: "other-\(index)", parent: folder, size: 4_096, isDirectory: false)
+        }
+        tree.addNode(name: "needle.txt", parent: folder, size: 0, isDirectory: false)
+        tree.rollUpDirectorySizes()
+        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        await analyzer.scanDirectory(root)
+        analyzer.updateSearch(query: "needle", scope: .folders)
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.map(\.name) == ["Needle"])
+        analyzer.updateSearch(query: "needle", scope: .files)
+        await waitUntil { !analyzer.isSearchRunning }
+        let match = try #require(analyzer.searchResults.first)
+        #expect(match.name == "needle.txt")
+        #expect(analyzer.openSearchResult(match))
+        analyzer.updateSearch(query: "", scope: .files)
+        #expect(analyzer.currentPath == root + "/Needle")
+        #expect(analyzer.revealedFilePath == match.path)
+        #expect(analyzer.rootItems.contains(match))
+        #expect(analyzer.folderItemCount == 232)
+        #expect(analyzer.pageStart == 200)
+        #expect(analyzer.rootItems.count <= 100)
+        analyzer.showPrevious()
+        #expect(analyzer.pageStart == 100)
+        analyzer.showAll()
+        #expect(analyzer.rootItems.count == 232)
+        #expect(Set(analyzer.rootItems.map(\.path)).count == 232)
+        #expect(analyzer.navigateToPath(root))
+        #expect(analyzer.revealedFilePath == nil)
+    }
+
+    @Test("cache candidates are a separate review of existing scan entries")
+    func reviewCandidates() async {
+        let root = UserHome.path + "/.cache"
+        var tree = FileTree(rootName: root)
+        let models = tree.addNode(name: "huggingface", parent: FileTree.rootID, size: 0, isDirectory: true)
+        let hub = tree.addNode(name: "hub", parent: models, size: 0, isDirectory: true)
+        tree.addNode(name: "model", parent: hub, size: 42_000, isDirectory: false)
+        tree.rollUpDirectorySizes()
+        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        await analyzer.scanDirectory(root)
+        #expect(analyzer.rootItems.map(\.name) == ["huggingface"])
+        #expect(analyzer.folderItemCount == 1)
+        #expect(analyzer.displayedTotalBytes == 42_000)
+        #expect(analyzer.cacheCandidates.map(\.path) == [root + "/huggingface/hub"])
+        #expect(CleanableCacheCatalog.defaultSelection(in: analyzer.cacheCandidates).isEmpty)
+        #expect(analyzer.navigateToPath(root + "/huggingface"))
+        #expect(analyzer.cacheCandidates.isEmpty)
     }
 
     @Test("navigates into a directory and back from the completed tree")
@@ -108,6 +236,55 @@ struct DiskAnalyzerTests {
 
         analyzer.navigateToPath("/Volumes/Test")
         #expect(analyzer.rootItems.count == 2)
+    }
+
+    @Test("A denied rescan discards prior search results, navigation, and progress")
+    func deniedRescan() async {
+        let path = "/Volumes/Test"
+        let scanner = GatedScanner(partial: Self.makeResult(rootPath: path).tree,
+                                   final: Self.makeResult(rootPath: path))
+        let analyzer = DiskAnalyzer(scanner: scanner, hasFullDiskAccess: { false })
+        async let first: Void = analyzer.scanDirectory(path)
+        await waitUntil { !analyzer.rootItems.isEmpty }
+        analyzer.updateSearch(query: "report", scope: .all)
+        await waitUntil { !analyzer.searchResults.isEmpty }
+        #expect(analyzer.searchTotalMatches == 1)
+
+        await analyzer.scanDirectory("/")
+        scanner.release()
+        await first
+        #expect(analyzer.needsFullDiskAccess)
+        #expect(!analyzer.isScanning && analyzer.scanStartDate == nil)
+        #expect(analyzer.rootItems.isEmpty && analyzer.chartRoot == nil)
+        #expect(analyzer.displayedTotalBytes == 0 && analyzer.searchTotalMatches == 0)
+        #expect(analyzer.searchResults.isEmpty && !analyzer.searchResultsArePartial)
+        #expect(!analyzer.navigateToPath(path + "/Documents"))
+        analyzer.updateSearch(query: "movie", scope: .all)
+        #expect(!analyzer.isSearchRunning)
+        #expect(!analyzer.showsResults)
+    }
+
+    @Test("A read failure elsewhere does not hide global search or mark an empty folder unreadable")
+    func searchFromEmptyFolder() async {
+        let path = "/Volumes/Test"
+        var tree = Self.makeResult(rootPath: path).tree
+        tree.addNode(name: "Empty", parent: FileTree.rootID, size: 0, isDirectory: true)
+        let locked = tree.addNode(name: "Locked", parent: FileTree.rootID, size: 0, isDirectory: true)
+        tree.markUnreadable(locked)
+        let result = ScanResult(rootPath: path, tree: tree, unreadableDirectories: 1)
+        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: result))
+        await analyzer.scanDirectory(path)
+        #expect(analyzer.showsResults && analyzer.unreadableDirectories == 1)
+        #expect(analyzer.navigateToPath(path + "/Locked"))
+        #expect(analyzer.currentFolderIsIncomplete)
+        #expect(analyzer.navigateToPath(path + "/Empty"))
+        #expect(!analyzer.currentFolderIsIncomplete && !analyzer.showsResults)
+        analyzer.updateSearch(query: "report", scope: .all)
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.showsResults)
+        #expect(analyzer.searchResults.map(\.name) == ["report.pdf"])
+        analyzer.updateSearch(query: "", scope: .all)
+        #expect(!analyzer.showsResults)
     }
 
     @Test("ignores navigation to paths outside the scanned tree")

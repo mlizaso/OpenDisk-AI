@@ -64,6 +64,137 @@ struct DockerAIServiceTests {
         #expect(!FileManager.default.fileExists(atPath: history.path))
     }
 
+    @Test("Retrying one container clears stale choices and preserves unrelated selections")
+    @MainActor
+    func retryContainer() async throws {
+        let fixture = try Fixture()
+        let history = "root/.codex/history.jsonl"
+        try fixture.write(history)
+        let sibling = try fixture.write("root/.claude/history.jsonl")
+        let local = try fixture.write("mac/.codex/history.jsonl")
+        try fixture.age()
+        let mac = MacAIService(home: fixture.root.appendingPathComponent("mac").path, temporaryDirectories: []) {
+            _ in Issue.record("Unexpected Mac cleanup")
+        }
+        let workspace = AIWorkspace(mac: mac, docker: fixture.service)
+        func waitForScan() async throws {
+            let deadline = ContinuousClock.now + .seconds(15)
+            while workspace.busy && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(!workspace.busy)
+        }
+        workspace.start()
+        try await waitForScan()
+        workspace.select(workspace.allItems, enabled: true)
+        let before = workspace.chosen
+        try #require(before.count == 3)
+        let checked = workspace.checkedAt[.mac]
+        let changed = try fixture.write(history, "changed since review")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)],
+                                              ofItemAtPath: changed.path)
+        workspace.retry(target)
+        try await waitForScan()
+        #expect(workspace.checkedAt[.mac] == checked)
+        #expect(workspace.allItems.allSatisfy { $0.blockedReason == nil })
+        #expect(Set(workspace.chosen.map(\.path)) == [local.path, sibling.path])
+        workspace.select(before, enabled: true)
+        #expect(workspace.chosen.count == 2)
+    }
+
+    @Test("Docker bind and volume destinations stay outside inventory and stale removals")
+    func inspectedMounts() async throws {
+        let fixture = try Fixture()
+        let history = try fixture.write("root/.codex/history.jsonl")
+        let volume = try fixture.write("custom user/.claude/projects/team/chat.jsonl")
+        let nested = try fixture.write("root/.ollama/models/folder:with\\slash/data")
+        let unrelated = try fixture.write("root/.aider.input.history")
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        let original = try #require(before.items.first { $0.path == history.path })
+        let bind = history.deletingLastPathComponent().path
+        let destination = volume.deletingLastPathComponent().path
+        try fixture.inspect(mounts: [
+            ["bind", bind, ""],
+            ["volume", destination, "shared-conversations"],
+            ["bind", nested.deletingLastPathComponent().path, ""],
+        ])
+        try fixture.write("guard-mounts")
+        let report = await fixture.service.scan(target)
+        #expect(report.items.map(\.path) == [unrelated.path])
+        #expect(report.coverage.contains { $0.path == bind && $0.state == .excluded && $0.detail.contains("Bind") })
+        #expect(report.coverage.contains {
+            $0.path == destination && $0.state == .excluded && $0.detail.contains("shared-conversations")
+        })
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(original) }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("mount-read").path))
+        for file in [history, volume, nested] { #expect(FileManager.default.fileExists(atPath: file.path)) }
+    }
+
+    @Test("Project roots match only known artifacts and never authorize removal")
+    func projectWorkspaces() async throws {
+        let fixture = try Fixture()
+        try fixture.write("workspaces/ivy/.git")
+        try fixture.write("workspaces/ivy/AGENTS.md")
+        try fixture.write("workspaces/ivy/Package.swift")
+        let cache = try fixture.write("workspaces/ivy/.build/build.db")
+        try fixture.write("workspaces/ivy/.turbo/untagged")
+        try fixture.write("workspaces/other/Package.swift")
+        try fixture.write("workspaces/other/.build/build.db")
+        try fixture.write("workspaces/ivy/.codex/auth.json")
+        try fixture.write("workspaces/ivy/.cursor/rules/guide.mdc")
+        let aider = try fixture.write("workspaces/ivy/.aider.chat.history.md")
+        let session = try fixture.write("workspaces/ivy/.codex/sessions/year/chat.jsonl")
+        let cursor = try fixture.write("workspaces/ivy/.cursor/projects/demo/file")
+        let scratch = try fixture.write("projects/solar/scratch/output")
+        try fixture.write("projects/solar/worktrees/source")
+        try fixture.write("projects/random/scratch/unrelated")
+        let custom = try fixture.write("build/acme/.claude/history.jsonl")
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("build/acme"))
+        try fixture.write("workspaces/mounted/.aider.chat.history.md")
+        try fixture.mount(fixture.root.appendingPathComponent("workspaces/mounted"))
+        try fixture.link("workspaces/alias", to: fixture.root.appendingPathComponent("workspaces/ivy"))
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(Set(report.items.map(\.path)) == [
+            aider.path, session.path, cursor.deletingLastPathComponent().path, cache.deletingLastPathComponent().path,
+            scratch.deletingLastPathComponent().path, custom.path,
+        ])
+        #expect(Set(report.items.compactMap(\.project)) == ["ivy", "solar", "acme"])
+        #expect(report.coverage.contains { $0.path.hasSuffix("/workspaces/ivy") && $0.state == .checked })
+        for item in report.items {
+            #expect(item.protection != nil && item.fingerprint.isEmpty && item.discovery != nil)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        }
+    }
+
+    @Test("Project instructions and Cursor workspaces protect enclosing temporary data")
+    func projectProtection() async throws {
+        let fixture = try Fixture()
+        try fixture.write("tmp/codex/one/AGENTS.md")
+        try fixture.write("tmp/claude/two/.cursor/rules/guide.mdc")
+        try fixture.write("tmp/apptec-agent/three/.cursor/projects/team/session")
+        try fixture.write("tmp/codex/four/.cursor/worktrees/project")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.items.count == 4)
+        #expect(report.items.allSatisfy { $0.blockedReason != nil && $0.fingerprint.isEmpty })
+    }
+
+    @Test("A project that is also the container home is counted once and stays read-only")
+    func projectHome() async throws {
+        let fixture = try Fixture()
+        try fixture.write("custom user/CLAUDE.md")
+        let chat = try fixture.write("custom user/.codex/history.jsonl")
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("custom user"))
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.items.map(\.path) == [chat.path])
+        let item = try #require(report.items.first)
+        #expect(item.project == "custom user")
+        #expect(item.protection != nil && item.fingerprint.isEmpty)
+    }
+
     @Test("A failed session stat keeps readable siblings paired with their metadata")
     func partialSessionBatch() async throws {
         let fixture = try Fixture()
@@ -291,6 +422,46 @@ struct DockerAIServiceTests {
             await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
             #expect(FileManager.default.fileExists(atPath: item.path + "/scratch/output"))
         }
+    }
+
+    @Test("Tool and user homes cannot make numbered workspaces removable")
+    func numberedWorkspaceHomes() async throws {
+        let fixture = try Fixture()
+        try fixture.write("numbered")
+        let homes = [
+            "codex-501": "history.jsonl",
+            "apptec-agent-502": "claude/history.jsonl",
+            "claude-500": "user/.codex/history.jsonl",
+            "codex-503": "cache/whisper/model",
+        ]
+        for (group, path) in homes { try fixture.write("tmp/\(group)/\(path)") }
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.items.count == homes.count)
+        for (group, path) in homes {
+            let root = fixture.root.path + "/tmp/" + group
+            let item = try #require(report.items.first { $0.path == root })
+            #expect(item.blockedReason != nil && item.fingerprint.isEmpty)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: root + "/" + path))
+        }
+    }
+
+    @Test("Unnumbered tool homes and nonnumeric lookalikes keep dedicated cleanup rules")
+    func unnumberedWorkspaceHomes() async throws {
+        let fixture = try Fixture()
+        try fixture.write("unnumbered")
+        let history = try fixture.write("tmp/codex-501-copy/history.jsonl")
+        let session = try fixture.write("tmp/claude/projects/team/session.jsonl")
+        let unrelated = try fixture.write("tmp/codex-501-copy/notes")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(Set(report.items.map(\.path)) == [history.path, session.path])
+        for item in report.items {
+            try await fixture.service.remove(item)
+            #expect(!FileManager.default.fileExists(atPath: item.path))
+        }
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
     }
 
     @Test("Renamed workers in hidden and nested groups count scratch once and respect boundaries")
@@ -545,6 +716,55 @@ struct DockerAIServiceTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    @Test("An interrupted inventory preserves complete batches without authorizing removal",
+          arguments: ["timeout", "overflow", "failure", "truncated", "corrupt", "bad batch"])
+    func interruptedInventory(_ reason: String) async throws {
+        let fixture = try Fixture()
+        let first = "/root/.codex/sessions/one.jsonl"
+        let second = "/root/.codex/sessions/two.jsonl"
+        let row = "1 2 81a4 1 8 5 1600000000 1600000000\n"
+        let complete = "0\02\0\(first)\0\(second)\0\(row)\(row)\0"
+        var tail = "0\01\0/root/.codex/sessions/unfinished.jsonl\0\(row)"
+        switch reason {
+        case "timeout": try fixture.write("stall")
+        case "failure":
+            try fixture.write("failure")
+            tail = "end\0"
+        case "corrupt": tail += "bad row\n\0end\0"
+        case "bad batch":
+            tail = "0\02\0/root/.codex/sessions/unpaired.jsonl\0\(first)\0\(row)bad row\n\0end\0"
+        default: break
+        }
+        try fixture.write("batches", complete + tail)
+        // Allow the fake CLI to start under concurrent XCTest load. Only the
+        // explicit stall fixture should exercise the deadline.
+        let service = DockerAIService(executable: fixture.cli, timeout: .seconds(reason == "timeout" ? 4 : 20),
+                                      inventoryLimit: reason == "overflow" ? complete.utf8.count + 2 : 4096)
+        let report = await service.scan(target)
+        #expect(report.items.map(\.path) == [first, second])
+        #expect(report.items.allSatisfy { $0.bytes == 4096 && $0.blockedReason != nil && $0.fingerprint.isEmpty })
+        #expect(!report.warnings.isEmpty)
+        let limited = reason == "timeout" || reason == "overflow"
+        #expect(report.coverage.contains { $0.state == (limited ? .limited : .unavailable) })
+        for item in report.items {
+            await #expect(throws: (any Error).self) { try await service.remove(item) }
+        }
+    }
+
+    @Test("The decoder handles batch and metadata boundaries across pipe reads")
+    func largeBatch() async throws {
+        let fixture = try Fixture()
+        let paths = (0..<3000).map { "/root/.codex/sessions/\($0).jsonl" }
+        let records = paths.indices.map { "1 \($0) 81a4 1 \($0) 5 1600000000 1600000000\n" }
+        try fixture.write("batches", "0\0\(paths.count)\0" + paths.joined(separator: "\0") + "\0" +
+                          records.joined() + "\0end\0")
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(report.items.map(\.path) == paths)
+        #expect(report.items.last?.bytes == Int64(2999 * 512))
+        #expect(report.items.allSatisfy { $0.blockedReason == nil && !$0.fingerprint.isEmpty })
+    }
+
     // Execute the production script over private fixtures only. The CLI double
     // redirects Linux roots and adapts BSD stat, without contacting a daemon.
     private final class Fixture: Sendable {
@@ -568,6 +788,12 @@ struct DockerAIServiceTests {
                 ./*) case "$PWD" in "$fixture"/*) ;; *) exit 7 ;; esac ;;
                 *) exit 7 ;;
             esac
+            if [ -f "$fixture/guard-mounts" ]; then
+                case "$1" in
+                    "$fixture/root/.codex"/*|"$fixture/custom user/.claude"/*|"$fixture/root/.ollama"/*)
+                        touch "$fixture/mount-read"; exit 7 ;;
+                esac
+            fi
             if [ -f "$fixture/incomplete" ] && [ "$3" = -depth ]; then
                 printf '%s\0' "$1/first"
                 exit 1
@@ -588,8 +814,21 @@ struct DockerAIServiceTests {
                 echo '["\#(DockerAIServiceTests.id)","sample","linux"]'
                 exit
             fi
+            if [ "$3" = inspect ]; then
+                [ "$4" = --type ] && [ "$5" = container ] && [ "$6" = --format ] &&
+                    [ "$8" = "\#(DockerAIServiceTests.id)" ] || exit 1
+                case "$7" in *Source*|*Config.Env*) exit 1 ;; esac
+                if [ -f "$fixture/inspection" ]; then cat "$fixture/inspection"; else echo '""'; fi
+                exit
+            fi
             [ "$3" = exec ] && [ "$4" = "\#(DockerAIServiceTests.id)" ] &&
                 [ "$5" = /bin/sh ] && [ "$6" = -c ] || exit 1
+            if [ -f "$fixture/batches" ]; then
+                cat "$fixture/batches"
+                if [ -f "$fixture/stall" ]; then exec sleep 10; fi
+                [ ! -f "$fixture/failure" ] || exit 1
+                exit 0
+            fi
             shift 6
             export HOME="$fixture/custom user"
             export CODEX_HOME="$fixture/codex state" CLAUDE_CONFIG_DIR="$fixture/claude state"
@@ -598,8 +837,19 @@ struct DockerAIServiceTests {
             if [ -f "$fixture/generic" ]; then CODEX_HOME="$fixture/workspace"; fi
             if [ -f "$fixture/temporary" ]; then CODEX_HOME="$fixture/tmp/codex"; fi
             if [ -f "$fixture/nested" ]; then CODEX_HOME="$fixture/root/.codex/sessions/codex"; fi
+            if [ -f "$fixture/numbered" ]; then
+                CODEX_HOME="$fixture/tmp/codex-501"
+                CLAUDE_CONFIG_DIR="$fixture/tmp/apptec-agent-502/claude"
+                HOME="$fixture/tmp/claude-500/user"
+                XDG_CACHE_HOME="$fixture/tmp/codex-503/cache"
+            fi
+            if [ -f "$fixture/unnumbered" ]; then
+                CODEX_HOME="$fixture/tmp/codex-501-copy"
+                CLAUDE_CONFIG_DIR="$fixture/tmp/claude"
+            fi
             body=$(printf '%s' "$1" | sed -e 's|/proc/self/mountinfo|$fixture/mountinfo|g' \
                 -e 's|/tmp|$fixture/tmp|g' -e 's|/root|$fixture/root|g' -e 's|/home|$fixture/home|g' \
+                -e 's|/workspace|$fixture/workspace|g' -e 's|/projects|$fixture/projects|g' \
                 -e 's|PATH=/bin|PATH=$fixture/bin:/bin|')
             shift
             exec /bin/sh -c "$body" "$@"
@@ -628,6 +878,12 @@ struct DockerAIServiceTests {
                 info += "2 1 0:1 / \(point) rw - ext4 sample rw\n"
             }
             try write("mountinfo", info)
+        }
+
+        func inspect(workingDirectory: URL? = nil, mounts: [[String]] = []) throws {
+            let encoder = JSONEncoder()
+            let rows = try [encoder.encode(workingDirectory?.path ?? "")] + mounts.map { try encoder.encode($0) }
+            try write("inspection", rows.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "\n"))
         }
 
         func link(_ path: String, to destination: URL) throws {

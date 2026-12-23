@@ -145,6 +145,41 @@ struct HardLinkIncrementalTests {
         }
     }
 
+    @Test("a parent-only refresh detects a replacement directory with the same name")
+    func replacementDirectory() async throws {
+        try await withTemporaryTree { fixture in
+            let root = fixture.appendingPathComponent("root")
+            let reports = root.appendingPathComponent("reports")
+            let sibling = root.appendingPathComponent("sibling")
+            try makeDirectory(reports)
+            try makeDirectory(sibling)
+            let oldFile = reports.appendingPathComponent("old.txt")
+            let newFile = reports.appendingPathComponent("new.txt")
+            let kept = sibling.appendingPathComponent("keep.txt")
+            try writeFile(oldFile, bytes: 4096)
+            try writeFile(kept, bytes: 8192)
+            let initial = await scan(root)
+            let cached = try #require(FileTree(serializedData: initial.serializedData()))
+            let siblingID = try #require(cached.nodeID(forPath: sibling.path, rootPath: root.path))
+            let siblingKey = try #require(cached.identity(of: siblingID))
+
+            try fileManager.moveItem(at: reports, to: fixture.appendingPathComponent("previous"))
+            try makeDirectory(reports)
+            try writeFile(newFile, bytes: 32768)
+            let (applied, updated) = try await applyChanges(changedDirectories: [root], to: cached, root: root)
+
+            #expect(applied)
+            let result = try #require(FileTree(serializedData: updated.serializedData()))
+            let full = await scan(root)
+            #expect(result.nodeID(forPath: oldFile.path, rootPath: root.path) == nil)
+            #expect(result.nodeID(forPath: newFile.path, rootPath: root.path) != nil)
+            #expect(result.nodeID(forPath: kept.path, rootPath: root.path) != nil)
+            let keptID = try #require(result.nodeID(forPath: sibling.path, rootPath: root.path))
+            #expect(result.identity(of: keptID) == siblingKey)
+            #expect(total(result) == total(full))
+        }
+    }
+
     @Test("a new directory holding a link to a known file matches a full scan")
     func newDirectoryWithKnownLink() async throws {
         try await withTemporaryTree { root in
@@ -184,6 +219,28 @@ struct HardLinkIncrementalTests {
             try fileManager.removeItem(at: link)
             let (_, remaining) = try await applyChanges(changedDirectories: [folder], to: updated, root: root)
             #expect(total(remaining) == total(full))
+        }
+    }
+
+    @Test("growth and unlink in one batch remeasure the surviving small hard link")
+    func changedThenUnlinked() async throws {
+        try await withTemporaryTree { root in
+            let folder = root.appendingPathComponent("other")
+            try makeDirectory(folder)
+            let original = root.appendingPathComponent("original.bin")
+            let link = folder.appendingPathComponent("link.bin")
+            try writeFile(original, bytes: 4096)
+            try fileManager.linkItem(at: original, to: link)
+            let initial = await scan(root)
+
+            try writeFile(link, bytes: 32768)
+            try fileManager.removeItem(at: link)
+            let (applied, updated) = try await applyChanges(changedDirectories: [folder], to: initial, root: root)
+
+            let full = await scan(root)
+            #expect(applied)
+            #expect(total(full) > total(initial))
+            #expect(total(updated) == total(full))
         }
     }
 
@@ -254,6 +311,30 @@ struct HardLinkIncrementalTests {
             let rescanned = await scan(root)
             #expect(total(updated) == total(rescanned))
             #expect(total(updated) >= 100 << 20)
+        }
+    }
+
+    @Test("a missing or replaced large file without an event requests a full traversal")
+    func largeFileReplacement() async throws {
+        try await withTemporaryTree { root in
+            let disk = root.appendingPathComponent("vm.raw")
+            try writeFile(disk, bytes: 64 << 20)
+            let initial = await scan(root)
+            let cached = try #require(FileTree(serializedData: initial.serializedData()))
+            let unchanged = try await applyChanges(to: cached, root: root)
+            #expect(unchanged.applied)
+            try fileManager.moveItem(at: disk, to: root.appendingPathComponent("previous.raw"))
+            let missing = try await applyChanges(to: cached, root: root)
+            #expect(!missing.applied)
+
+            try makeDirectory(disk)
+            let directory = try await applyChanges(to: cached, root: root)
+            #expect(!directory.applied)
+
+            try fileManager.removeItem(at: disk)
+            try writeFile(disk, bytes: 4096)
+            let replaced = try await applyChanges(to: cached, root: root)
+            #expect(!replaced.applied)
         }
     }
 
@@ -340,7 +421,7 @@ struct HardLinkIncrementalTests {
     @Test("trees saved in the previous format are rejected")
     func previousFormatIsRejected() {
         var data = FileTree(rootName: "/").serializedData()
-        withUnsafeBytes(of: UInt32(0x444D_5433)) { data.replaceSubrange(0..<4, with: $0) }
+        withUnsafeBytes(of: UInt32(0x444D_5434)) { data.replaceSubrange(0..<4, with: $0) }
         #expect(FileTree(serializedData: data) == nil)
     }
 }

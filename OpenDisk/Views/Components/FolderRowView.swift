@@ -18,7 +18,7 @@ struct FolderRowView: View {
     private var fileURL: URL { URL(fileURLWithPath: item.path) }
 
     var body: some View {
-        if isSynthetic && item.path != HiddenSpaceInfo.sentinelPath {
+        if isSynthetic {
             row
         } else {
             row.fileDrag { _ in

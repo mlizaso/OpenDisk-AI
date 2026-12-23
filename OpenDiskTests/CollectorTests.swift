@@ -217,8 +217,11 @@ struct CollectorTests {
 
         #expect(result.deletedCount == 2)
         #expect(result.failures.isEmpty)
-        #expect(collector.failedDeletion == nil)
-        #expect(result.freedBytes == 12)
+        #expect(collector.deletionResult?.id == result.id)
+        #expect(result.estimatedBytes == 12)
+        #expect(result.volumes.count == 1)
+        #expect(result.volumes.first?.before != nil)
+        #expect(result.volumes.first?.after != nil)
         #expect(!FileManager.default.fileExists(atPath: a.path))
         #expect(!FileManager.default.fileExists(atPath: dir.path))
         #expect(collector.isEmpty)
@@ -226,7 +229,7 @@ struct CollectorTests {
         #expect(!collector.canUndo)
     }
 
-    @Test("deleteAll keeps failed items and reports the failure")
+    @Test("deleteAll removes missing items from the queue and reports the failure")
     func deleteAllReportsFailures() async throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -241,11 +244,12 @@ struct CollectorTests {
 
         #expect(result.deletedCount == 1)
         #expect(result.failures.count == 1)
-        #expect(collector.failedDeletion?.id == result.id)
+        #expect(collector.deletionResult?.id == result.id)
         #expect(result.failures.first?.path == doomed.path)
-        #expect(result.freedBytes == 4)
-        #expect(collector.count == 1)
-        #expect(collector.contains(path: doomed.path))
+        #expect(result.estimatedBytes == 4)
+        #expect(collector.isEmpty)
+        #expect(result.failures.first?.needsReview == true)
+        #expect(!collector.contains(path: doomed.path))
         #expect(!collector.contains(path: a.path))
     }
 
@@ -319,8 +323,8 @@ struct CollectorTests {
         let result = await collector.deleteAll()
         #expect(result.deletedCount == 0)
         #expect(result.failures.count == 1)
-        #expect(collector.failedDeletion?.failures.first?.path == target.path)
-        #expect(collector.failedDeletion?.failures.first?.error.isEmpty == false)
+        #expect(collector.deletionResult?.failures.first?.path == target.path)
+        #expect(collector.deletionResult?.failures.first?.error.isEmpty == false)
         #expect(FileManager.default.fileExists(atPath: child.path))
     }
 
@@ -330,6 +334,91 @@ struct CollectorTests {
         for suffix in ["/.Trash", "/Library/Developer/Xcode/Archives", "/.cache/huggingface"] {
             #expect(!paths.contains(UserHome.path + suffix))
         }
+    }
+
+    @Test("model and large downloads require opt-in, including parent folders")
+    func downloadReview() {
+        let candidates = CleanableCacheCatalog.locations.map { location in
+            CollectedFile(path: location.path, name: location.name, size: 100, isDirectory: true)
+        }
+        let selected = CleanableCacheCatalog.defaultSelection(in: candidates)
+        #expect(selected.contains(UserHome.path + "/Library/Caches/pip"))
+        for suffix in ["/.cache/huggingface/hub", "/.cache/torch/hub/checkpoints",
+                       "/.cache/ms-playwright", "/.cache/puppeteer"] {
+            #expect(!selected.contains(UserHome.path + suffix))
+        }
+        let parent = CollectedFile(path: UserHome.path + "/.cache", name: ".cache", size: 400, isDirectory: true)
+        #expect(CleanableCacheCatalog.defaultSelection(in: [parent]).isEmpty)
+    }
+
+    @Test("only checked files are removed and measured free space can fall despite a deletion")
+    func observedDeltaAndSelection() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = try makeFile("selected", in: root, bytes: 10)
+        let other = try makeFile("unchecked", in: root, bytes: 8)
+        let collector = Collector { _ in FileManager.default.fileExists(atPath: target.path) ? 1_000 : 950 }
+        collector.add([target, other])
+        let empty = await collector.deleteAll(includedPaths: [])
+        #expect(empty.deletedCount == 0)
+        #expect(collector.count == 2)
+        #expect(collector.canUndo)
+        let result = await collector.deleteAll(includedPaths: [target.path])
+        #expect(result.deletedCount == 1)
+        #expect(result.estimatedBytes == 10)
+        #expect(result.volumes.count == 1)
+        #expect(result.volumes.first?.before == 1_000)
+        #expect(result.volumes.first?.after == 950)
+        #expect(result.volumes.first?.delta == -50)
+        #expect(collector.items == [other])
+        #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+
+    @Test("two hard-link names share an estimate and deleting both revalidates the second name")
+    func hardLinkNames() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try makeFile("first", in: root, bytes: 12)
+        let second = CollectedFile(path: root.appendingPathComponent("second").path,
+                                   name: "second", size: first.size, isDirectory: false)
+        try FileManager.default.linkItem(at: first.url, to: second.url)
+        let collector = Collector { _ in nil }
+        collector.add(first)
+        #expect(collector.totalBytes == 0)
+        collector.add(second)
+        #expect(collector.totalBytes == 12)
+        let result = await collector.deleteAll()
+        #expect(result.deletedCount == 2)
+        #expect(result.estimatedBytes == 12)
+        #expect(result.failures.isEmpty)
+        #expect(result.volumes.count == 1)
+        #expect(result.volumes.first?.delta == nil)
+        #expect(!FileManager.default.fileExists(atPath: second.path))
+    }
+
+    @Test("one removed hard link earns no estimate and a later change blocks retry")
+    func changedRemainingLink() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try makeFile("first", in: root)
+        let second = CollectedFile(path: root.appendingPathComponent("second").path,
+                                   name: "second", size: first.size, isDirectory: false)
+        try FileManager.default.linkItem(at: first.url, to: second.url)
+        let collector = Collector()
+        collector.add([first, second])
+        let result = await collector.deleteAll(includedPaths: [first.path])
+        #expect(result.deletedCount == 1)
+        #expect(result.estimatedBytes == 0)
+        #expect(collector.items == [second])
+        try Data(count: 8).write(to: second.url)
+        let retry = await collector.deleteAll()
+        #expect(retry.deletedCount == 0)
+        #expect(retry.failures.first?.needsReview == true)
+        #expect(collector.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: second.path))
+        let fresh = CollectedFile(path: second.path, name: second.name, size: 8, isDirectory: false)
+        collector.add(fresh)
+        #expect(collector.items == [fresh])
     }
 
     @Test("files collected during deletion stay queued and are not deleted")
@@ -352,7 +441,7 @@ struct CollectorTests {
         let result = await collector.deleteAll()
 
         #expect(result.deletedCount == 1)
-        #expect(result.freedBytes == 4)
+        #expect(result.estimatedBytes == 4)
         #expect(result.failures.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: target.path))
         #expect(FileManager.default.fileExists(atPath: added.path))

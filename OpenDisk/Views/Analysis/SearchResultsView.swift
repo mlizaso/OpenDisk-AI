@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SearchResultsView: View {
+    @Binding var scope: SearchScope
     let items: [FolderItem]
     let resultsVersion: Int
     let totalMatches: Int
@@ -14,6 +15,14 @@ struct SearchResultsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Picker("Search scope", selection: $scope) {
+                ForEach(SearchScope.allCases) { scope in
+                    Text(scope.rawValue).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(8)
             if !items.isEmpty {
                 header
                 Divider()

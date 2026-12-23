@@ -1,42 +1,53 @@
 import SwiftUI
 
 struct AIReviewSheet: View {
-    let items: [AIItem]
+    let original: [AIItem]
     let confirm: ([AIItem]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var confirming = false
-
-    private var localCount: Int { items.filter { $0.target == .mac }.count }
-    private var dockerCount: Int { items.count - localCount }
-    private var action: String {
-        if dockerCount == 0 { return "Move to Trash" }
-        if localCount == 0 { return "Delete permanently" }
-        return "Move to Trash and delete"
-    }
+    @State private var excluded: Set<String> = []
 
     var body: some View {
+        let items = original.filter { !excluded.contains($0.id) }
+        let local = items.filter { $0.target == .mac }
+        let docker = items.filter { $0.target != .mac }
+        let action = docker.isEmpty ? "Move to Trash" : local.isEmpty ? "Delete permanently" : "Move to Trash and delete"
+        let kinds = Set(items.map(\.kind))
         VStack(alignment: .leading, spacing: 14) {
             Text("Review selection").font(.title2.bold())
             Text("\(items.count) selected · \(ByteFormatter.formatFileSize(items.totalBytes))")
-            if localCount > 0 {
-                Label("Mac items (\(localCount)) will move to the Trash. Empty it later to reclaim space.",
+            if !local.isEmpty {
+                Label("Mac Trash · \(local.count) selected · \(ByteFormatter.formatFileSize(local.totalBytes)). Empty the Trash later to reclaim space.",
                       systemImage: "trash")
             }
-            if dockerCount > 0 {
-                Label("Container items (\(dockerCount)) will be permanently deleted. This cannot be undone.",
+            if !docker.isEmpty {
+                Label("Docker · \(docker.count) selected · \(ByteFormatter.formatFileSize(docker.totalBytes)). Permanent deletion cannot be undone.",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
+                Button("Keep all Docker items") {
+                    excluded.formUnion(original.filter { $0.target != .mac }.map(\.id))
+                }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(items) { item in
-                        AIReceiptRow(item: item, status: nil)
+                    ForEach(original) { item in
+                        HStack {
+                            Toggle("Include \(item.path)", isOn: Binding(
+                                get: { !excluded.contains(item.id) },
+                                set: { include in
+                                    if include { excluded.remove(item.id) } else { excluded.insert(item.id) }
+                                }
+                            )).labelsHidden().toggleStyle(.checkbox)
+                                .accessibilityIdentifier("include-reviewed-item")
+                            AIReceiptRow(item: item, status: nil)
+                                .opacity(excluded.contains(item.id) ? 0.5 : 1)
+                        }.padding(.leading, 10)
                     }
                 }
             }
             .frame(minHeight: 170, maxHeight: 320)
             .background(.background, in: RoundedRectangle(cornerRadius: 10))
-            ForEach(AIKind.allCases.filter { kind in items.contains { $0.kind == kind } }, id: \.self) { kind in
+            ForEach(AIKind.allCases.filter { kinds.contains($0) }, id: \.self) { kind in
                 Label(kind.detail, systemImage: kind.symbol).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
@@ -44,6 +55,7 @@ struct AIReviewSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(action, role: .destructive) { confirming = true }
                     .buttonStyle(.borderedProminent).tint(.red)
+                    .disabled(items.isEmpty)
             }
             .confirmationDialog("Remove all \(items.count) selected items?", isPresented: $confirming, titleVisibility: .visible) {
                 Button(action, role: .destructive) {
@@ -52,12 +64,13 @@ struct AIReviewSheet: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(dockerCount > 0 ? "Deletion inside Docker is permanent. Close any affected tools first." :
+                Text(!docker.isEmpty ? "Deletion inside Docker is permanent. Close any affected tools first." :
                         "Close any affected tools first. Items will move to the Mac Trash.")
             }
         }
         .padding(24).frame(width: 615)
     }
+
 }
 
 struct AIReceiptSheet: View {

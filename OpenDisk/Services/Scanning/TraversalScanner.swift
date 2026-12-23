@@ -158,26 +158,18 @@ enum TraversalScanner {
 
             let directoryPrefix = item.path.directoryPrefix
             var discovered: [WorkItem] = []
-            discovered.reserveCapacity(contents.subdirectoryNames.count)
+            discovered.reserveCapacity(contents.subdirectories.count)
 
             tree.withLock { tree in
                 for (index, file) in contents.files.enumerated() {
-                    let id = tree.addNode(
-                        name: file.name, parent: item.directoryID,
-                        size: countedSizes[index], isDirectory: false
+                    tree.addScannedFile(
+                        file, under: item.directoryID, device: device, countedSize: countedSizes[index]
                     )
-                    if file.linkCount > 1, file.fileID > 0 {
-                        tree.recordHardLink(
-                            id,
-                            key: FileTree.HardLinkKey(device: device, fileID: file.fileID),
-                            allocatedSize: file.size
-                        )
-                    }
                 }
-                for name in contents.subdirectoryNames {
-                    let id = tree.addNode(
-                        name: name, parent: item.directoryID,
-                        size: 0, isDirectory: true
+                for (name, fileID) in contents.subdirectories {
+                    let id = tree.addScannedDirectory(
+                        name: name, under: item.directoryID,
+                        key: FileTree.HardLinkKey(device: device, fileID: fileID)
                     )
                     discovered.append(WorkItem(directoryID: id, path: directoryPrefix + name))
                 }
@@ -191,7 +183,7 @@ enum TraversalScanner {
 
             metrics.add(
                 bytes: directoryBytes,
-                items: contents.files.count + contents.subdirectoryNames.count
+                items: contents.files.count + contents.subdirectories.count
                     + contents.mountPointNames.count
             )
             launch(state.push(discovered))

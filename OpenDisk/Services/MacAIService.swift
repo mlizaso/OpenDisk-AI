@@ -19,8 +19,8 @@ struct MacAIService: Sendable {
     }
 
     // /tmp and /var are system aliases. Never resolve links under the artifact roots.
-    private static func physicalPath(_ path: String) -> String {
-        if path == "/tmp" || path.hasPrefix("/tmp/") || path.hasPrefix("/var/") {
+    static func physicalPath(_ path: String) -> String {
+        if path == "/tmp" || path == "/var" || path.hasPrefix("/tmp/") || path.hasPrefix("/var/") {
             return "/private" + path
         }
         return path
@@ -86,8 +86,9 @@ struct MacAIService: Sendable {
         self.trash = trash
     }
 
-    func scan(deep: Bool = false, progress: (@Sendable (Int) -> Void)? = nil) async -> AIReport {
-        inventory(deep: deep, progress: progress)
+    func scan(deep: Bool = false, additionalRoots: [String] = [],
+              progress: (@Sendable (Int) -> Void)? = nil) async -> AIReport {
+        inventory(deep: deep, additionalRoots: additionalRoots, progress: progress)
     }
 
     func remove(_ item: AIItem) async throws {
@@ -104,10 +105,11 @@ struct MacAIService: Sendable {
     }
 
     // Reuse discovery for deletion, following only the selected branch of the inventory.
-    private func inventory(deep: Bool, only selected: String? = nil,
+    private func inventory(deep: Bool, only selected: String? = nil, additionalRoots: [String] = [],
                            progress: (@Sendable (Int) -> Void)? = nil) -> AIReport {
         var report = AIReport(target: .mac)
         for (base, rules) in locations {
+            let warningCount = report.warnings.count
             for rule in rules {
                 if Task.isCancelled { return report }
                 let path = base + "/" + rule.relativePath
@@ -142,17 +144,33 @@ struct MacAIService: Sendable {
                     // Most users only have a few of the supported tools installed.
                 } catch {
                     report.warnings.append("Could not fully scan \(path). \(error.localizedDescription)")
+                    report.coverage.append(AICoverage(path: path, state: Self.failureState(error),
+                                                      detail: error.localizedDescription))
                 }
             }
+            let partial = report.warnings.count > warningCount
+            report.coverage.append(AICoverage(path: base, state: partial ? .limited : .checked,
+                                              detail: "Checked \(rules.count) known AI locations"))
         }
-        if deep && (selected == nil || report.items.isEmpty) {
-            discover(only: selected, into: &report, progress: progress)
+        if (deep || !additionalRoots.isEmpty) && (selected == nil || report.items.isEmpty) {
+            discover(roots: deep ? deepRoots : [], additionalRoots: additionalRoots,
+                     only: selected, into: &report, progress: progress)
         }
         return report
     }
 
+    private static func failureState(_ error: Error) -> AICoverage.State {
+        switch error {
+        case POSIXError.EACCES, POSIXError.EPERM, CocoaError.fileReadNoPermission: .denied
+        case POSIXError.ELOOP: .excluded
+        case POSIXError.ENOENT, POSIXError.ENOTDIR: .unavailable
+        default: .limited
+        }
+    }
+
     private func collect(_ root: Entry, rule: AIRule, only selected: String?,
-                         parents: [Entry] = [], protection: String? = nil, into report: inout AIReport) throws {
+                         parents: [Entry] = [], protection: String? = nil, project: String? = nil,
+                         discovery: String? = nil, into report: inout AIReport) throws {
         // A failed listing only loses that branch. Revalidation still requires
         // complete evidence and never substitutes an empty listing on error.
         func candidates(in folder: Entry, session: Bool = false) throws -> [Entry]? {
@@ -164,11 +182,14 @@ struct MacAIService: Sendable {
             } catch {
                 if selected != nil || error is CancellationError { throw error }
                 report.warnings.append("Could not fully scan \(folder.path). \(error.localizedDescription)")
+                report.coverage.append(AICoverage(path: folder.path, state: Self.failureState(error),
+                                                  detail: error.localizedDescription))
                 return nil
             }
         }
 
         var ancestors = parents
+        var sessionProjects: [String: String] = [:]
         if let selected, selected != root.path { ancestors.append(root) }
         var pending = rule.layout == .directory || rule.layout == .file
             ? [root] : try candidates(in: root) ?? []
@@ -193,9 +214,10 @@ struct MacAIService: Sendable {
                !configuredHomes.contains(Self.physicalPath(entry.path).lowercased()),
                entry.path == root.path + "/" + entry.name {
                 guard let contents = try candidates(in: entry, session: true) else { continue }
-                if contents.contains(where: { $0.name.lowercased() == "worktrees" }),
+                if let worktrees = contents.first(where: { $0.name.lowercased() == "worktrees" }),
                    !contents.contains(where: { $0.name.lowercased() == ".git" }) {
                     if selected != nil { ancestors.append(entry) }
+                    sessionProjects[entry.path] = worktrees.singleProject(on: root.info.st_dev)
                     pending += contents.filter { ["scratch", "worktrees"].contains($0.name.lowercased()) }
                     continue
                 }
@@ -206,11 +228,22 @@ struct MacAIService: Sendable {
                 let containsHome = configuredHomes.contains { $0 == path || $0.hasPrefix(path + "/") }
                 // A relocated aggregate may surround a home already scanned by its own rules.
                 if customRoots.contains(path) { continue }
-                let item = try entry.item(rule: rule, revalidating: selected != nil,
+                var item = try entry.item(rule: rule, revalidating: selected != nil,
                                           excluding: containsHome ? customRoots : [],
                                           protection: containsHome ? "Contains a configured agent home" : protection) {
                     report.warnings.append("Could not measure all contents of \(entry.path).")
+                    report.coverage.append(AICoverage(path: entry.path, state: .limited,
+                                                      detail: "Some files could not be measured"))
                 }
+                let sessionProject = sessionProjects[(entry.path as NSString).deletingLastPathComponent]
+                if rule.relativePath == "apptec-agent", entry.name.lowercased() == "worktrees" {
+                    // Repositories can use the same branch name in different worktrees.
+                    item.project = sessionProject
+                } else {
+                    item.project = sessionProject ?? project ?? item.project
+                }
+                item.discovery = discovery ?? "Known \(rule.tool) location · \(rule.relativePath)"
+                if sessionProject != nil { item.discovery? += " · Single project in worktrees" }
                 // Reject new repository markers or replaced parents during expensive rechecks.
                 for ancestor in ancestors.reversed() { try ancestor.verifyUnchanged() }
                 report.items.append(item)
@@ -218,40 +251,92 @@ struct MacAIService: Sendable {
         }
     }
 
-    private func discover(only selected: String?, into report: inout AIReport,
+    private func discover(roots: [String], additionalRoots: [String], only selected: String?, into report: inout AIReport,
                           progress: (@Sendable (Int) -> Void)?) {
-        let rules = AIRule.homeRules + AIRule.macRules
+        let rules = AIRule.homeRules + AIRule.macRules + AIRule.projectRules
         let byName = Dictionary(grouping: rules) { ($0.relativePath as NSString).lastPathComponent }
         let files = Set(rules.filter { $0.layout == .file }.map { ($0.relativePath as NSString).lastPathComponent })
+            .union(AIRule.projectMarkers)
         let codexStores = Set(AIRule.homeRules.filter {
             $0.reviewOnly && $0.layout == .file && $0.relativePath.hasPrefix(".codex/")
         }.map { ($0.relativePath as NSString).lastPathComponent })
-        let markers = codexStores.union(["sessions", "archived_sessions", "history.jsonl", "projects", "file-history"])
+        let markers = codexStores.union(AIRule.projectMarkers).union([
+            "sessions", "archived_sessions", "history.jsonl", "projects", "file-history", "worktrees", ".cursor"
+        ])
         let known = standardRoots.union(locations.flatMap { base, rules in
             rules.map { Self.physicalPath(base + "/" + $0.relativePath).lowercased() }
         })
         let excluded: Set<String> = ["/dev", "/net", "/home", "/Network", "/Volumes", "/System/Volumes"]
+        let ignored: Set<String> = [".git", ".trash", ".trashes"]
+        let addedReason = "Added scan location. Review only."
+        var added = Set<String>()
+        for raw in additionalRoots {
+            let parts = raw.split(separator: "/")
+            guard raw.hasPrefix("/"), !raw.utf8.contains(0), !parts.contains("."), !parts.contains(".."),
+                  !parts.contains(where: { ignored.contains($0.lowercased()) }) else {
+                report.coverage.append(AICoverage(path: raw, state: .excluded, detail: "Invalid or excluded path"))
+                continue
+            }
+            added.insert("/" + parts.joined(separator: "/"))
+        }
+        // A selected folder can also sit inside a catalog item or another scan root.
+        // Reserve each matched subtree, including ones with no measurable files.
+        var covered = known.union(customRoots)
+        var scannedRoots = Set<Entry.Identity>()
+        let requested = Set(added.map { Self.physicalPath($0).lowercased() })
         var skipped = 0
         var visited = 0
-        for path in deepRoots {
-            guard let root = try? Entry.read(path), root.isDirectory else {
+        let ordered = added.sorted { Self.physicalPath($0).count < Self.physicalPath($1).count }
+        for path in roots + ordered {
+            if Task.isCancelled { return }
+            let key = Self.physicalPath(path).lowercased()
+            let extra = requested.contains(key)
+            if covered.contains(where: { key == $0 || key.hasPrefix($0 + "/") }) {
+                report.coverage.append(AICoverage(path: path, state: .excluded, detail: "Covered by another location"))
+                continue
+            }
+            let root: Entry
+            do {
+                root = try Entry.read(path)
+                guard root.isDirectory else { throw POSIXError(.ENOTDIR) }
+                guard root.isOwned || root.info.st_uid == 0 else { throw POSIXError(.EACCES) }
+                guard scannedRoots.insert(root.identity).inserted else {
+                    report.coverage.append(AICoverage(path: path, state: .excluded, detail: "Covered by another location"))
+                    continue
+                }
+                if extra, let rule = root.matchingRule(in: byName[root.name] ?? []) {
+                    guard root.isOwned else { throw POSIXError(.EACCES) }
+                    let before = report.warnings.count
+                    try collect(root, rule: rule, only: nil, protection: addedReason,
+                                discovery: "Added location · \(rule.relativePath)", into: &report)
+                    covered.insert(key)
+                    report.coverage.append(AICoverage(path: path, state: before < report.warnings.count ? .limited : .checked,
+                                                      detail: "Added \(rule.tool) location"))
+                    continue
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                report.coverage.append(AICoverage(path: path, state: Self.failureState(error),
+                                                  detail: error.localizedDescription))
                 skipped += 1
                 continue
             }
+            let before = (visited: visited, skipped: skipped, warnings: report.warnings.count)
+            var excludedFolders = 0
             var devices: Set<dev_t> = [root.info.st_dev]
             // macOS exposes the writable Data volume through firmlinks under /.
             if path == "/", let data = VolumeAttributes.deviceID(ofPath: "/System/Volumes/Data") {
                 devices.insert(data)
             }
-            var pending: [(Entry, String?)] = [(root, nil)]
+            var pending: [(Entry, String?, String?)] = [(root, extra ? addedReason : nil, nil)]
             var parents: [Entry] = []
-            while let (folder, inherited) = pending.popLast() {
+            while let (folder, inherited, inheritedProject) = pending.popLast() {
                 if Task.isCancelled { return }
                 visited += 1
                 if visited.isMultiple(of: 2_000) { progress?(visited) }
                 do {
-                    // Keep home markers visible during a selected-branch recheck. A copied home
-                    // can now surround a previously eligible path.
+                    // Keep sibling markers visible in case a home or paired workspace now surrounds the selection.
                     let entries = try folder.children(only: selected, skipRepositories: selected != nil,
                                                       searchingFor: files, including: markers) { error in
                         if selected != nil { throw error }
@@ -259,7 +344,13 @@ struct MacAIService: Sendable {
                     }
                     if selected != nil { parents.append(folder) }
                     let git = entries.contains { $0.name.lowercased() == ".git" }
-                    let risk = inherited ?? (git ? "Inside a Git repository or worktree" : nil)
+                    let marker = entries.contains { $0.isFile && AIRule.projectMarkers.contains($0.name) } ||
+                        entries.contains { $0.name == ".cursor" && $0.isDirectory && $0.isOwned &&
+                            devices.contains($0.info.st_dev) &&
+                            (try? Entry.read($0.path + "/rules").isDirectory) == true }
+                    let project = git || marker ? folder.name : inheritedProject
+                    let risk = inherited ?? (git ? "Inside a Git repository or worktree" :
+                        marker ? "Inside an AI project" : nil)
                     let temporary = temporaryRoots.contains(Self.physicalPath(folder.path))
                     let codex = entries.contains { $0.isFile && codexStores.contains($0.name) } &&
                         entries.contains { $0.isDirectory && ($0.name == "sessions" || $0.name == "archived_sessions") }
@@ -269,26 +360,39 @@ struct MacAIService: Sendable {
                     for entry in entries {
                         try Task.checkCancellation()
                         if let selected, selected != entry.path && !selected.hasPrefix(entry.path + "/") { continue }
-                        let physical = Self.physicalPath(entry.path).lowercased()
+                        let physical = Self.physicalPath(entry.path)
                         guard devices.contains(entry.info.st_dev), entry.isDirectory || entry.isFile,
-                              !excluded.contains(entry.path), !known.contains(physical), !customRoots.contains(physical),
-                              entry.name.lowercased() != ".git", entry.name != ".Trash",
-                              entry.name != ".Trashes" else { continue }
+                              !excluded.contains(entry.path), !ignored.contains(entry.name.lowercased()) else {
+                            if entry.isDirectory { excludedFolders += 1 }
+                            continue
+                        }
+                        let key = physical.lowercased()
+                        if covered.contains(key) { continue }
                         guard entry.isOwned || entry.info.st_uid == 0 else {
                             if entry.isDirectory { skipped += 1 }
                             continue
                         }
 
+                        let addedRoot = requested.contains(key)
+                        if addedRoot, !scannedRoots.insert(entry.identity).inserted { continue }
                         let candidates = byName[entry.name] ?? []
-                        if let rule = candidates.first(where: {
-                            entry.path.hasSuffix("/" + $0.relativePath) && ($0.layout == .file) == entry.isFile
-                        }) {
+                        if marker, entry.isDirectory, entry.isOwned,
+                           let cache = AIRule.projectCaches.first(where: { $0.rule.relativePath == entry.name }),
+                           let manifest = try? Entry.read(folder.path + "/" + cache.manifest), manifest.isFile,
+                           manifest.info.st_dev == entry.info.st_dev {
+                            if !added.isEmpty { covered.insert(key) }
+                            try collect(entry, rule: cache.rule, only: selected, parents: parents,
+                                        protection: "Project cache. Other development tools may use it.",
+                                        project: project, discovery: "AI project marker and \(cache.manifest)", into: &report)
+                        } else if let rule = entry.matchingRule(in: candidates) {
                             guard entry.isOwned else { continue }
                             let base = String(entry.path.dropLast(rule.relativePath.count + 1))
                             let owned = !base.isEmpty && (try? Entry.read(base).isOwned) == true
-                            let reason = risk ?? (owned ? nil : "Outside a user-owned location")
+                            let reason = risk ?? (addedRoot ? addedReason : owned ? nil : "Outside a user-owned location")
+                            if !added.isEmpty { covered.insert(key) }
                             try collect(entry, rule: rule, only: selected, parents: parents,
-                                        protection: reason, into: &report)
+                                        protection: reason, project: project,
+                                        discovery: "Matched \(rule.tool) layout · \(rule.relativePath)", into: &report)
                         } else if let rule = candidates.first(where: {
                             guard ($0.layout == .file) == entry.isFile else { return false }
                             return ($0.reviewOnly && entry.isFile) ||
@@ -296,32 +400,69 @@ struct MacAIService: Sendable {
                                 (claude && $0.relativePath == ".claude/" + entry.name)
                         }) ?? entry.possibleArtifact(in: folder, siblings: entries, temporary: temporary) {
                             if selected == nil && entry.isOwned {
+                                if !added.isEmpty { covered.insert(key) }
+                                let workspace = entry.name == "scratch" ? entries.first { $0.name == "worktrees" } : nil
+                                let hint = workspace?.singleProject(on: entry.info.st_dev)
+                                let detail = workspace != nil ? "Paired scratch and worktrees folders" :
+                                    codex || claude ? "Recognized \(rule.tool) home · \(entry.name)" :
+                                    "Possible \(rule.tool) artifact · \(entry.name)"
                                 try collect(entry, rule: rule, only: nil,
-                                            protection: "Possible AI artifact. Review its location manually.", into: &report)
+                                            protection: "Possible AI artifact. Review its location manually.",
+                                            project: hint ?? project, discovery: detail, into: &report)
                             }
                         } else if entry.isDirectory {
-                            let reason = risk ?? (entry.name.hasSuffix(".app") ? "Inside an application" : nil)
-                            pending.append((entry, reason))
+                            let reason = risk ?? (addedRoot ? addedReason :
+                                entry.name.hasSuffix(".app") ? "Inside an application" : nil)
+                            pending.append((entry, reason, project))
                         }
                     }
                 } catch is CancellationError {
                     return
                 } catch {
                     skipped += 1
+                    if folder.path == path || skipped - before.skipped <= 10 {
+                        report.coverage.append(AICoverage(path: folder.path, state: Self.failureState(error),
+                                                          detail: error.localizedDescription))
+                    }
                 }
             }
+            let partial = skipped > before.skipped || report.warnings.count > before.warnings
+            report.coverage.append(AICoverage(path: path, state: partial ? .limited : .checked,
+                detail: "\(visited - before.visited) folders visited · \(excludedFolders) excluded · \(skipped - before.skipped) inaccessible"))
         }
-        if skipped > 0 { report.warnings.append("Deep Scan could not fully inspect \(skipped) folders.") }
+        if skipped > 0 { report.warnings.append("Could not fully inspect \(skipped) folders or entries.") }
     }
 
-    private struct Entry {
+    struct Entry {
+        struct Identity: Hashable {
+            let device: dev_t
+            let inode: ino_t
+        }
+
         let path: String
         let name: String
         let info: stat
 
+        var identity: Identity { Identity(device: info.st_dev, inode: info.st_ino) }
         var isDirectory: Bool { info.st_mode & S_IFMT == S_IFDIR }
         var isFile: Bool { info.st_mode & S_IFMT == S_IFREG }
         var isOwned: Bool { info.st_uid == getuid() }
+
+        func matchingRule(in candidates: [AIRule]) -> AIRule? {
+            if isDirectory, name.hasPrefix(".aider.tags.cache.v"), UInt(name.dropFirst(".aider.tags.cache.v".count)) != nil {
+                return AIRule("Aider", .caches, name, .directory, reviewOnly: true)
+            }
+            return candidates.first {
+                path.hasSuffix("/" + $0.relativePath) && ($0.layout == .file) == isFile
+            }
+        }
+
+        func singleProject(on device: dev_t) -> String? {
+            guard isDirectory, isOwned, info.st_dev == device, let contents = try? children() else { return nil }
+            let projects = contents.filter { $0.isDirectory && !$0.name.hasPrefix(".") }
+            guard projects.count == 1, projects[0].isOwned, projects[0].info.st_dev == device else { return nil }
+            return projects[0].name
+        }
 
         // Finder launches do not inherit tool-specific shell variables. Recognize
         // tool-home markers even when a temporary directory has lost its override.
@@ -433,6 +574,7 @@ struct MacAIService: Sendable {
         }
 
         func item(rule: AIRule, revalidating: Bool, excluding homes: Set<String>, protection initial: String? = nil,
+                  observe: (Entry) throws -> Void = { _ in },
                   onIncomplete: () -> Void) throws -> AIItem {
             var bytes: Int64 = 0
             var latest = Date.distantPast
@@ -440,6 +582,7 @@ struct MacAIService: Sendable {
             var protection = initial ?? (rule.reviewOnly ? "Review only. May contain personal or app data." : nil)
             var incomplete = false
             var links = Set<ino_t>()
+            var projects = Set<String>()
             var pending = [self]
             var verification: [Entry] = []
             while let entry = pending.popLast() {
@@ -451,9 +594,15 @@ struct MacAIService: Sendable {
                     protection = "Contains a mount or another user's files"
                     continue
                 }
+                try observe(entry)
                 let name = entry.name.lowercased()
                 if name == ".git" || (rule.relativePath == "apptec-agent" && name == "worktrees") {
                     protection = "Contains a Git repository or worktree"
+                }
+                if name == ".git" || AIRule.projectMarkers.contains(entry.name) {
+                    let folder = (entry.path as NSString).deletingLastPathComponent
+                    projects.insert((folder as NSString).lastPathComponent)
+                    if protection == nil { protection = "Contains an AI project" }
                 }
                 if Self.sensitiveNames.contains(name) {
                     protection = "Contains possible credentials or configuration"
@@ -510,7 +659,8 @@ struct MacAIService: Sendable {
             if incomplete { onIncomplete() }
             return AIItem(
                 target: .mac, tool: rule.tool, kind: rule.kind, path: path,
-                bytes: bytes, modified: latest, fingerprint: String(hash.finalize()), protection: protection
+                bytes: bytes, modified: latest, fingerprint: String(hash.finalize()), protection: protection,
+                project: projects.count == 1 ? projects.first : nil
             )
         }
     }

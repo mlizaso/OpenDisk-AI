@@ -83,11 +83,22 @@ struct AIInventoryTests {
 
     @Test("Dataset, transfer and compilation caches are protected even inside a larger workspace")
     func extraCacheRules() throws {
-        for path in [".cache/huggingface/xet", ".cache/huggingface/datasets", ".cache/vllm/torch_compile_cache"] {
+        for path in [".cache/huggingface/xet", ".cache/huggingface/datasets", ".cache/huggingface/assets",
+                     ".cache/modelscope/hub/datasets", ".cache/vllm/torch_compile_cache"] {
             let rule = try #require(AIRule.homeRules.first { $0.relativePath == path })
             #expect(rule.reviewOnly && rule.kind == .caches && rule.layout == .directory)
             #expect(AIRule.protectedDirectoryPaths.contains(path))
         }
+    }
+
+    @Test("Model downloads stay scoped to dedicated folders on both platforms")
+    func extraModelRules() throws {
+        let rules = AIRule.homeRules + AIRule.macRules
+        for path in [".cache/llama.cpp", "Library/Caches/llama.cpp", ".cache/modelscope/hub/models"] {
+            let rule = try #require(rules.first { $0.relativePath == path })
+            #expect(rule.reviewOnly && rule.kind == .models && rule.layout == .children)
+        }
+        #expect(!rules.contains { $0.relativePath == ".cache/modelscope" || $0.relativePath == ".cache/modelscope/hub" })
     }
 
     @Test("Copilot indexes, histories and platform caches are scoped and read-only")

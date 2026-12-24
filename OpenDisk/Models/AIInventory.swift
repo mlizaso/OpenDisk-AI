@@ -95,8 +95,12 @@ struct AIRule: Hashable, Sendable {
         AIRule("OpenCode", .caches, ".cache/opencode"),
         AIRule("Cursor", .logs, ".cursor-server/data/logs"),
         AIRule("Hugging Face", .models, ".cache/huggingface/hub"),
+        AIRule("Hugging Face", .caches, ".cache/huggingface/assets", .directory, reviewOnly: true),
         AIRule("Hugging Face", .caches, ".cache/huggingface/datasets", .directory, reviewOnly: true),
         AIRule("Hugging Face", .caches, ".cache/huggingface/xet", .directory, reviewOnly: true),
+        AIRule("ModelScope", .models, ".cache/modelscope/hub/models", reviewOnly: true),
+        AIRule("ModelScope", .caches, ".cache/modelscope/hub/datasets", .directory, reviewOnly: true),
+        AIRule("llama.cpp", .models, ".cache/llama.cpp", reviewOnly: true),
         AIRule("vLLM", .caches, ".cache/vllm/torch_compile_cache", .directory, reviewOnly: true),
         AIRule("LM Studio", .models, ".lmstudio/models"),
         AIRule("Ollama", .models, ".ollama/models", .directory),
@@ -186,6 +190,7 @@ struct AIRule: Hashable, Sendable {
     }
 
     static let macRules: [Self] = [
+        AIRule("llama.cpp", .models, "Library/Caches/llama.cpp", reviewOnly: true),
         AIRule("GitHub Copilot", .caches, "Library/Caches/copilot", .directory, reviewOnly: true),
         AIRule("ChatGPT", .caches, "Library/Caches/com.openai.chat", .directory),
         AIRule("ChatGPT", .caches, "Library/Containers/com.openai.chat/Data/Library/Caches", .directory),

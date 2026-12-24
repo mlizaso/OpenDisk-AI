@@ -631,6 +631,8 @@ struct MacAIServiceTests {
                 "outputs/.claude/projects/team/\(UUID().uuidString)/tool-results/answer.txt",
                 "copilot/.github/copilot-instructions.md", "claude/.claude/rules/project.md",
                 "shared/.cache/huggingface/hub/blobs/ab/weights", "locks/.cache/huggingface/hub/.locks/models--demo/lease",
+                "model/.cache/modelscope/hub/models/team/checkpoint/weight.bin",
+                "assets/.cache/huggingface/assets/test/archive", "local/Library/Caches/llama.cpp/download",
                 "agent/.openclaw/agents/main/agent/openclaw-agent.sqlite",
                 "copied/.config/Code/User/globalStorage/kilocode.kilo-code/tasks/session",
                 "recovery/.gemini/tmp/project/checkpoint", "brain/.gemini/antigravity/brain/job/data"

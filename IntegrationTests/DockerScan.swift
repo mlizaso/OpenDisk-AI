@@ -14,6 +14,8 @@ struct DockerScan {
                 "/app/team/blobs", "/app/team/manifests", "/app/team/models--demo",
                 "/app/team/repo/.claude/projects/other/01234567-89ab-cdef-0123-456789abcdef/tool-results",
                 "/app/team/repo/.build", "/root/.cache/huggingface/hub/.locks",
+                "/root/.cache/llama.cpp/model.gguf", "/app/assets",
+                "/root/.cache/modelscope/hub/models/team", "/root/.cache/modelscope/hub/datasets",
                 "/src/client/.claude/history.jsonl", "/code/lib/.aider.chat.history.md",
                 "/src/python/.ruff_cache", "/src/python/.mypy_cache",
                 "/tmp/jobs/local/scratch", "/app/hub/models--demo",

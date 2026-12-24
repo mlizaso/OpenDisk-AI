@@ -79,6 +79,13 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > /app/hub/models--demo
     echo excluded > /app/token
     echo fixture > /root/.cache/huggingface/hub/.locks/lock
+    mkdir -p /root/.cache/llama.cpp /root/.cache/modelscope/hub/models/team \
+        /root/.cache/modelscope/hub/datasets /app/assets
+    echo fixture > /root/.cache/llama.cpp/model.gguf
+    echo fixture > /root/.cache/modelscope/hub/models/team/weights.safetensors
+    echo fixture > /root/.cache/modelscope/hub/datasets/chunk
+    echo unrelated > /root/.cache/modelscope/metadata
+    echo fixture > /app/assets/archive
     echo fixture > /opt/models/pt/hub/checkpoints/model.pt
     echo fixture > /opt/data/opencode/log/run
     echo excluded > /opt/data/opencode/auth.json

@@ -41,10 +41,10 @@ enum CleanableCacheCatalog {
 
     // A manually collected store may be outside the home folder. Use the same
     // layouts as AI discovery without adding them to bulk cache suggestions.
-    private static let modelRoots = AIRule.homeRules.filter { $0.kind == .models }
+    private static let modelRoots = (AIRule.homeRules + AIRule.macRules).filter { $0.kind == .models }
         .map { "/" + $0.relativePath.lowercased() + "/" }
     private static let dataDownloads = AIRule.homeRules.filter {
-        $0.tool == "Hugging Face" && $0.kind == .caches && $0.reviewOnly
+        ($0.tool == "Hugging Face" || $0.tool == "ModelScope") && $0.kind == .caches && $0.reviewOnly
     }.map { "/" + $0.relativePath.lowercased() + "/" }
     private static let downloadNames = Set((modelRoots + dataDownloads).compactMap {
         $0.split(separator: "/").last.map(String.init)
@@ -58,7 +58,9 @@ enum CleanableCacheCatalog {
         return nil
     }
 
-    private static let modelParents = Set(modelRoots.flatMap { root in
+    // Library and Library/Caches are general-purpose folders. The queue
+    // checks their actual contents before including a containing folder.
+    private static let modelParents = Set(modelRoots.filter { !$0.hasPrefix("/library/") }.flatMap { root in
         let parts = root.split(separator: "/")
         return (1..<parts.count).map { "/" + parts.prefix($0).joined(separator: "/") + "/" }
     })

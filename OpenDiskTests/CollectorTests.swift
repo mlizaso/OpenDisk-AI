@@ -923,19 +923,35 @@ struct CollectorTests {
         #expect(CleanableCacheCatalog.defaultSelection(in: models + others) == Set(others.map(\.path)))
     }
 
-    @Test("Hugging Face data stores and enclosing folders require explicit selection",
-          arguments: ["datasets", "xet"])
+    @Test("A Library cache folder requires opt-in only when a llama.cpp store is present")
+    func libraryModelCache() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let caches = try makeDir("Library/Caches", in: root)
+        let store = try makeDir("llama.cpp", in: caches.url)
+        let data = try makeFile("download", in: store.url)
+        let other = try makeDir("llama.cpp-old", in: caches.url)
+        #expect(CleanableCacheCatalog.kind(for: caches) == nil)
+        #expect(CleanableCacheCatalog.defaultSelection(in: [store, data, other]) == [other.path])
+        let collector = Collector()
+        #expect(collector.add([caches]))
+        let review = await collector.folderReview(in: collector.items)
+        #expect(review.modelFolders == [caches.path] && review.selected.isEmpty)
+    }
+
+    @Test("Data stores and enclosing folders require explicit selection",
+          arguments: ["huggingface/datasets", "huggingface/xet", "huggingface/assets", "modelscope/hub/datasets"])
     func dataDownloadReview(storeName: String) async throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let backup = try makeDir("backup", in: root)
-        let store = try makeDir(".cache/huggingface/\(storeName)", in: backup.url)
+        let store = try makeDir(".cache/\(storeName)", in: backup.url)
         let data = try makeFile("chunk", in: store.url)
-        let similar = try makeDir(".cache/huggingface/\(storeName)-old", in: root)
+        let similar = try makeDir(".cache/\(storeName)-old", in: root)
         let kept = try makeFile("keep", in: similar.url)
         #expect(CleanableCacheCatalog.kind(for: store) == .download)
         #expect(CleanableCacheCatalog.defaultSelection(in: [store, data, similar]) == [similar.path])
-        #expect(!CleanableCacheCatalog.locations.contains { $0.path.hasSuffix("/huggingface/\(storeName)") })
+        #expect(!CleanableCacheCatalog.locations.contains { $0.path.hasSuffix("/.cache/\(storeName)") })
 
         let collector = Collector()
         #expect(collector.add([store, backup, similar]))

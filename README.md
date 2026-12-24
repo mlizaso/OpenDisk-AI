@@ -123,7 +123,7 @@ The container scanner checks the configured working directory and common project
 
 In **Disk Analyzer**, open a folder and choose **Largest Files** to see the largest files beneath it. Switch between **This folder** and **Entire scan**, filter by minimum size on disk, or choose **Incomplete** to find folders that could not be fully read. Paste an absolute path or a path starting with `~/` to find one specific scanned entry. The list shows up to 500 matches and omits queued paths.
 
-The first refresh after upgrading may take longer while the app rebuilds its local disk cache. Later refreshes check the scanned folder's identity before reusing a saved tree. If the snapshot changes during the check, Disk Analyzer falls back to a fresh scan.
+The first refresh after upgrading may take longer while the app rebuilds its local disk cache. Later refreshes check the scanned folder's identity before reusing a saved tree. If the snapshot changes during the check, Disk Analyzer falls back to a fresh scan. Where the volume supplies file IDs, Collector also checks them before queuing a file. This catches replacements even when the new file occupies the same space.
 
 ### Removal behavior
 

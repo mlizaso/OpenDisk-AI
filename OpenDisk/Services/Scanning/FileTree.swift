@@ -30,14 +30,17 @@ struct FileTree: Sendable {
         var firstChild: NodeID
         var nextSibling: NodeID
         var isDirectory: Bool
+        var deviceIndex: UInt16 = 0
+        var fileID: UInt64 = 0
     }
 
     private var nodes: [Node]
     private var names: [String]
     private var hardLinks: [NodeID: HardLink] = [:]
-    // Keep ordinary small files out of the identity table.
+    // Small files also need replacement checks. Keep the ID already returned
+    // by the directory reader, sharing device numbers across the whole tree.
+    private var devices: [UInt64] = []
     private static let driftCheckMinimumBytes: Int64 = 64 << 20
-    private var checkedIdentities: [NodeID: HardLinkKey] = [:]
     private var unreadableDirectories = Set<NodeID>()
 
     init(rootName: String, rootIdentity: HardLinkKey? = nil) {
@@ -46,7 +49,7 @@ struct FileTree: Sendable {
             nextSibling: Self.noNode, isDirectory: true
         )]
         names = [rootName]
-        if let rootIdentity, rootIdentity.fileID > 0 { checkedIdentities[Self.rootID] = rootIdentity }
+        if let rootIdentity { record(rootIdentity, for: Self.rootID) }
     }
 
     mutating func reserveCapacity(_ count: Int) {
@@ -84,19 +87,32 @@ struct FileTree: Sendable {
             hardLinks[id] = HardLink(
                 key: HardLinkKey(device: device, fileID: file.fileID), allocatedSize: file.size
             )
-        } else if file.size >= Self.driftCheckMinimumBytes {
-            checkedIdentities[id] = HardLinkKey(device: device, fileID: file.fileID)
+        } else {
+            record(HardLinkKey(device: device, fileID: file.fileID), for: id)
         }
     }
 
     mutating func addScannedDirectory(name: String, under parent: NodeID, key: HardLinkKey) -> NodeID {
         let id = addNode(name: name, parent: parent, size: 0, isDirectory: true)
-        if key.fileID > 0 { checkedIdentities[id] = key }
+        record(key, for: id)
         return id
     }
 
+    private mutating func record(_ key: HardLinkKey, for id: NodeID) {
+        guard key.fileID > 0 else { return }
+        // Most scans have one device, or the boot and data volumes.
+        let slot = devices.firstIndex(of: key.device) ?? devices.count
+        guard let index = UInt16(exactly: slot) else { return }
+        if slot == devices.count { devices.append(key.device) }
+        nodes[Int(id)].deviceIndex = index
+        nodes[Int(id)].fileID = key.fileID
+    }
+
     func identity(of id: NodeID) -> HardLinkKey? {
-        checkedIdentities[id] ?? hardLinks[id]?.key
+        guard nodes.indices.contains(Int(id)) else { return nil }
+        let node = nodes[Int(id)]
+        guard node.fileID > 0 else { return hardLinks[id]?.key }
+        return HardLinkKey(device: devices[Int(node.deviceIndex)], fileID: node.fileID)
     }
 
     mutating func markUnreadable(_ id: NodeID) {
@@ -186,12 +202,6 @@ struct FileTree: Sendable {
             keptLinks[remap(id)] = link
         }
         hardLinks = keptLinks
-        var keptIdentities = [NodeID: HardLinkKey]()
-        keptIdentities.reserveCapacity(checkedIdentities.count)
-        for (id, key) in checkedIdentities where reachable[Int(id)] {
-            keptIdentities[remap(id)] = key
-        }
-        checkedIdentities = keptIdentities
         unreadableDirectories = Set(unreadableDirectories.map(remap).filter { $0 != Self.noNode })
     }
 
@@ -456,7 +466,7 @@ struct FileTree: Sendable {
             blobLength += length
         }
 
-        var data = Data(capacity: count * 29 + blobLength + 16)
+        var data = Data(capacity: count * 35 + blobLength + 20 + devices.count * 8 + hardLinks.count * 28)
         func append<T>(_ value: T) {
             withUnsafeBytes(of: value) { data.append(contentsOf: $0) }
         }
@@ -485,18 +495,16 @@ struct FileTree: Sendable {
         appendArray(linkedIDs.map { hardLinks[$0]!.key.device })
         appendArray(linkedIDs.map { hardLinks[$0]!.key.fileID })
         appendArray(linkedIDs.map { hardLinks[$0]!.allocatedSize })
-        append(UInt32(checkedIdentities.count))
-        for (id, key) in checkedIdentities {
-            append(id)
-            append(key.device)
-            append(key.fileID)
-        }
+        append(UInt32(devices.count))
+        appendArray(devices)
+        appendArray(nodes.map(\.deviceIndex))
+        appendArray(nodes.map(\.fileID))
         return data
     }
 
     init?(serializedData data: Data) {
         var unreadable = Set<NodeID>()
-        var identities = [NodeID: HardLinkKey]()
+        var volumes = [UInt64]()
         let result: (nodes: [Node], names: [String], hardLinks: [NodeID: HardLink])? = data.withUnsafeBytes { raw in
             var offset = 0
             func read<T>(_ type: T.Type) -> T? {
@@ -583,15 +591,19 @@ struct FileTree: Sendable {
                     allocatedSize: allocatedSizes[index]
                 )
             }
-            guard let identityCount = read(UInt32.self), identityCount <= count32,
-                  raw.count - offset == Int(identityCount) * 20 else { return nil }
-            identities.reserveCapacity(Int(identityCount))
-            for _ in 0..<identityCount {
-                guard let id = read(NodeID.self), id >= Self.rootID, id < bound,
-                      identities[id] == nil, rebuiltHardLinks[id] == nil,
-                      let device = read(UInt64.self), let fileID = read(UInt64.self), fileID > 0
-                else { return nil }
-                identities[id] = HardLinkKey(device: device, fileID: fileID)
+            guard let deviceCount = read(UInt32.self), deviceCount <= UInt32(UInt16.max) + 1,
+                  let devices = readArray(UInt64.self, count: Int(deviceCount)),
+                  let indices = readArray(UInt16.self, count: count),
+                  let ids = readArray(UInt64.self, count: count), offset == raw.count else { return nil }
+            volumes = devices
+            for index in 0..<count {
+                if ids[index] == 0 {
+                    guard indices[index] == 0 else { return nil }
+                    continue
+                }
+                guard Int(indices[index]) < devices.count, rebuiltHardLinks[NodeID(index)] == nil else { return nil }
+                rebuiltNodes[index].deviceIndex = indices[index]
+                rebuiltNodes[index].fileID = ids[index]
             }
             return (rebuiltNodes, rebuiltNames, rebuiltHardLinks)
         }
@@ -599,11 +611,11 @@ struct FileTree: Sendable {
         nodes = result.nodes
         names = result.names
         hardLinks = result.hardLinks
-        checkedIdentities = identities
+        devices = volumes
         unreadableDirectories = unreadable
     }
 
-    private static let serializationMagic: UInt32 = 0x444D_5435
+    private static let serializationMagic: UInt32 = 0x444D_5436
 
     private static func hasValidStructure(_ nodes: [Node]) -> Bool {
         guard nodes[0].isDirectory, nodes[0].parent == noNode, nodes[0].nextSibling == noNode else { return false }
@@ -640,8 +652,9 @@ struct FileTree: Sendable {
             )
             if let link = other.hardLinks[source] {
                 hardLinks[copy] = link
+            } else if let key = other.identity(of: source) {
+                record(key, for: copy)
             }
-            if let key = other.checkedIdentities[source] { checkedIdentities[copy] = key }
             if other.unreadableDirectories.contains(source) { markUnreadable(copy) }
             var child = other.nodes[Int(source)].firstChild
             while child != Self.noNode {

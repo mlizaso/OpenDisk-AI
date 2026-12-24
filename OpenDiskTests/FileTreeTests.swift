@@ -4,6 +4,63 @@ import Testing
 
 @Suite("FileTree serialization")
 struct FileTreeSerializationTests {
+    @Test("Small files keep their source device through adoption, compaction and cache replay")
+    func smallFileDevices() throws {
+        let root = FileTree.rootID
+        let local = FileTree.HardLinkKey(device: UInt64(1), fileID: 50)
+        let other = FileTree.HardLinkKey(device: UInt64.max, fileID: 50)
+        var tree = FileTree(rootName: "/", rootIdentity: local)
+        tree.addNode(name: "detached", parent: root, size: 3, isDirectory: false)
+        let file = DirectoryFileEntry(name: "small", size: 4096, fileID: UInt64.max, linkCount: 1)
+        tree.addScannedFile(file, under: root, device: 1)
+        var sub = FileTree(rootName: "other", rootIdentity: other)
+        sub.addScannedFile(file, under: root, device: -1)
+        let directory = tree.addScannedDirectory(name: "other", under: root, key: other)
+        tree.merge(sub, into: directory)
+        tree.removeChild(named: "detached", of: root)
+        tree.finishIncrementalUpdate()
+        let decoded = try #require(FileTree(serializedData: tree.serializedData()))
+        let sibling = try #require(decoded.child(of: root, named: "small"))
+        let folder = try #require(decoded.child(of: root, named: "other"))
+        let nested = try #require(decoded.child(of: folder, named: "small"))
+        #expect(decoded.identity(of: root) == local && decoded.identity(of: folder) == other)
+        #expect(decoded.identity(of: sibling) == FileTree.HardLinkKey(device: local.device, fileID: file.fileID))
+        #expect(decoded.identity(of: nested) == FileTree.HardLinkKey(device: other.device, fileID: file.fileID))
+        #expect(decoded.filesToRemeasure().isEmpty)
+        #expect(decoded.hardLinkedNodes.isEmpty)
+    }
+
+    @Test("A cache with an unknown device cannot supply a scan identity")
+    func invalidIdentityDevice() {
+        let key = FileTree.HardLinkKey(device: UInt64(1), fileID: 8)
+        var data = FileTree(rootName: "/", rootIdentity: key).serializedData()
+        // The device index column immediately precedes the file IDs.
+        data[data.endIndex - MemoryLayout<UInt64>.size - MemoryLayout<UInt16>.size] = 1
+        #expect(FileTree(serializedData: data) == nil)
+    }
+
+    @Test("A wide scan keeps every file ID without scheduling a metadata read per small file")
+    func wideIdentityCache() throws {
+        let large = ProcessInfo.processInfo.environment["OPENDISK_SCALE"] == "1"
+        let count = large ? 500_000 : 1_024
+        let start = ContinuousClock.now
+        var tree = FileTree(rootName: "/", rootIdentity: .init(device: UInt64(1), fileID: 1))
+        tree.reserveCapacity(count + 1)
+        for index in 0..<count {
+            let file = DirectoryFileEntry(name: "file-\(index)", size: 4096, fileID: UInt64(index + 2), linkCount: 1)
+            tree.addScannedFile(file, under: FileTree.rootID, device: 1)
+        }
+        let data = tree.serializedData()
+        let decoded = try #require(FileTree(serializedData: data))
+        #expect(decoded.nodeCount == count + 1 && decoded.filesToRemeasure().isEmpty)
+        #expect((0..<count).allSatisfy {
+            decoded.identity(of: FileTree.NodeID($0 + 1)) == FileTree.HardLinkKey(device: UInt64(1), fileID: UInt64($0 + 2))
+        })
+        if large {
+            print("Inventory scale · disk identity replay · \(count) files · \(data.count) bytes · \(start.duration(to: .now))")
+        }
+    }
+
     @Test("binary roundtrip preserves structure, sizes and names")
     func serializationRoundtrip() throws {
         var tree = FileTree(rootName: "/Volumes/T")

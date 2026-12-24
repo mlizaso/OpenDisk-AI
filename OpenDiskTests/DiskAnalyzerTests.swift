@@ -295,6 +295,45 @@ struct DiskAnalyzerTests {
         #expect(try Data(contentsOf: file) == Data(repeating: 1, count: 4096))
     }
 
+    @Test("A small replacement with the same allocation cannot be queued from the old scan or cache",
+          arguments: [false, true])
+    func staleSmallFile(cached: Bool) async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let file = root.appendingPathComponent("report")
+        try Data(repeating: 1, count: 4096).write(to: file)
+        var tree = await TraversalScanner.scan(
+            path: root.path, rootName: root.path, metrics: ScanMetrics(), isCancelled: { false }
+        )
+        tree.rollUpDirectorySizes()
+        if cached { tree = try #require(FileTree(serializedData: tree.serializedData())) }
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root.path, tree: tree)))
+        await analyzer.scanDirectory(root.path)
+        let row = try #require(analyzer.rootItems.first)
+        let key = try #require(row.scanIdentity)
+        analyzer.updateSearch(query: file.path, scope: .files)
+        await waitUntil { !analyzer.isSearchRunning && analyzer.chartRoot != nil }
+        let hit = try #require(analyzer.searchResults.first)
+        let chart = try #require(analyzer.chartRoot)
+        let layout = RingsChartLayout.layout(root: chart, in: CGSize(width: 400, height: 400))
+        let ring = try #require(layout.segments.first { $0.path == file.path })
+        let collector = Collector()
+        #expect(collector.add(CollectedFile(row)))
+        collector.undo()
+        try fm.moveItem(at: file, to: root.appendingPathComponent("old"))
+        try Data(repeating: 2, count: 4096).write(to: file)
+        var info = stat()
+        try #require(lstat(file.path, &info) == 0)
+        #expect(info.st_blocks * 512 == row.size && info.st_ino != key.fileID)
+        for entry in [CollectedFile(row), CollectedFile(hit), ring.collectedFile] {
+            #expect(entry.scanIdentity == key)
+            #expect(!collector.add(entry))
+        }
+        #expect(collector.isEmpty && collector.blockedNotice?.contains("Rescan") == true)
+    }
+
     @Test("navigates into a directory and back from the completed tree")
     func navigationServesTreeSlices() async {
         let analyzer = makeAnalyzer(

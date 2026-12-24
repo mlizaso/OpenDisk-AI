@@ -567,10 +567,10 @@ struct HardLinkIncrementalTests {
         }
     }
 
-    @Test("trees saved in the previous format are rejected")
-    func previousFormatIsRejected() {
+    @Test("trees without complete file identities are rejected", arguments: [UInt32(0x444D_5434), 0x444D_5435])
+    func previousFormatIsRejected(magic: UInt32) {
         var data = FileTree(rootName: "/").serializedData()
-        withUnsafeBytes(of: UInt32(0x444D_5434)) { data.replaceSubrange(0..<4, with: $0) }
+        withUnsafeBytes(of: magic) { data.replaceSubrange(0..<4, with: $0) }
         #expect(FileTree(serializedData: data) == nil)
     }
 }

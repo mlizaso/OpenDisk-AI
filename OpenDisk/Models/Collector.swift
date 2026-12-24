@@ -69,8 +69,8 @@ final class Collector {
                 // The scanner credits only one name of a hard-linked file.
                 return file.isDirectory || sameAllocation || (file.size == 0 && info.st_nlink > 1)
             }
-            // Small files may have no saved ID. Reject a stale size even then.
-            // Manual callers can supply logical bytes, and links are remeasured.
+            // Some volumes omit IDs. Manual callers can also supply logical
+            // bytes, and links are remeasured.
             return file.isDirectory || info.st_nlink > 1 || sameAllocation || file.size == info.st_size
         }
 

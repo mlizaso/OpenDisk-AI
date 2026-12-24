@@ -18,30 +18,25 @@ private struct FakeScanner: DiskScanning {
 }
 
 private final class GatedScanner: DiskScanning, Sendable {
-    private let partialTree: FileTree?
     private let finalResult: ScanResult
-    private let stream: AsyncStream<Void>
-    private let releaseGate: @Sendable () -> Void
+    private let snapshots = AsyncStream<PartialScanResult>.makeStream()
 
     init(partial: FileTree?, final: ScanResult) {
-        partialTree = partial
         finalResult = final
-        var continuation: AsyncStream<Void>.Continuation!
-        stream = AsyncStream { continuation = $0 }
-        let captured = continuation!
-        releaseGate = { captured.finish() }
+        if let partial { publish(partial, sequence: 1) }
     }
 
-    func release() { releaseGate() }
+    func publish(_ tree: FileTree, sequence: Int) {
+        snapshots.continuation.yield(PartialScanResult(sequence: sequence, tree: tree))
+    }
+
+    func release() { snapshots.continuation.finish() }
 
     func scan(
         path: String,
         onEvent: @escaping @Sendable (ScanEvent) -> Void
     ) async -> ScanResult {
-        if let partialTree {
-            onEvent(.partial(PartialScanResult(sequence: 1, tree: partialTree)))
-        }
-        for await _ in stream {}
+        for await snapshot in snapshots.stream { onEvent(.partial(snapshot)) }
         return finalResult
     }
 }
@@ -160,12 +155,45 @@ struct DiskAnalyzerTests {
         await waitUntil { !analyzer.isOrdering }
         #expect(analyzer.rootItems.first?.size == 1)
         #expect(analyzer.rootItems.count == 100)
+        analyzer.showAll()
+        #expect(analyzer.isOrdering && analyzer.rootItems.count == 100)
+        await waitUntil { !analyzer.isOrdering }
+        #expect(analyzer.rootItems.count == 5_001 && !analyzer.canShowMore)
+        #expect(analyzer.rootItems.first?.size == 1 && analyzer.rootItems.last?.size == 5_000)
         analyzer.sort(by: .name)
         #expect(analyzer.navigateToPath(root + "/Folder"))
         await waitUntil { analyzer.chartRoot?.path == root + "/Folder" }
         #expect(analyzer.rootItems.map(\.name) == ["only"])
         #expect(analyzer.folderItemCount == 1)
         #expect(analyzer.chartRoot?.path == root + "/Folder")
+    }
+
+    @Test("expansion survives subsequent partial snapshots and the final tree")
+    func preserveExpandedPages() async {
+        let root = "/Volumes/Test"
+        func tree(_ count: Int) -> FileTree {
+            var tree = FileTree(rootName: root)
+            for i in 0..<count {
+                tree.addNode(name: "part-\(i)", parent: FileTree.rootID, size: Int64(i + 1), isDirectory: false)
+            }
+            tree.rollUpDirectorySizes()
+            return tree
+        }
+        let scanner = GatedScanner(partial: tree(250), final: ScanResult(rootPath: root, tree: tree(360)))
+        let analyzer = DiskAnalyzer(scanner: scanner)
+        async let scan: Void = analyzer.scanDirectory(root)
+        await waitUntil { analyzer.folderItemCount == 250 }
+        analyzer.showMore()
+        scanner.publish(tree(310), sequence: 2)
+        await waitUntil { analyzer.folderItemCount == 310 }
+        #expect(analyzer.rootItems.count == 200)
+        #expect(analyzer.rootItems.first?.name == "part-309")
+        analyzer.showAll()
+        scanner.release()
+        await scan
+        #expect(analyzer.rootItems.count == 360 && !analyzer.canShowMore)
+        #expect(analyzer.rootItems.first?.name == "part-359")
+        #expect(Set(analyzer.rootItems.map(\.path)).count == 360)
     }
 
     @Test("opening a tiny search hit jumps straight to its page and preserves the full folder")
@@ -409,6 +437,37 @@ struct DiskAnalyzerTests {
         await waitUntil { !analyzer.searchResults.isEmpty }
         #expect(analyzer.searchResults.map(\.name) == ["report.pdf"])
         #expect(analyzer.searchResultsArePartial == false)
+    }
+
+    @Test("active and reopened searches pick up newer partial snapshots before scan completion")
+    func successivePartialSearches() async {
+        let root = "/Volumes/Test"
+        func tree(_ name: String) -> FileTree {
+            var tree = FileTree(rootName: root)
+            tree.addNode(name: name, parent: FileTree.rootID, size: 2_048, isDirectory: false)
+            tree.rollUpDirectorySizes()
+            return tree
+        }
+        let scanner = GatedScanner(partial: tree("other"), final: ScanResult(rootPath: root, tree: tree("final")))
+        let analyzer = DiskAnalyzer(scanner: scanner)
+        async let scan: Void = analyzer.scanDirectory(root)
+        await waitUntil { analyzer.rootItems.first?.name == "other" }
+        analyzer.updateSearch(query: "hit", scope: .files)
+        await waitUntil { analyzer.searchResultsArePartial && !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.isEmpty && analyzer.searchResultsArePartial)
+        scanner.publish(tree("first-hit"), sequence: 2)
+        await waitUntil { analyzer.searchResults.first?.name == "first-hit" }
+        #expect(analyzer.isScanning && analyzer.searchResults.map(\.name) == ["first-hit"])
+        analyzer.updateSearch(query: "", scope: .files)
+        scanner.publish(tree("second-hit"), sequence: 3)
+        await waitUntil { analyzer.rootItems.first?.name == "second-hit" }
+        analyzer.updateSearch(query: "hit", scope: .files)
+        await waitUntil { analyzer.searchResults.first?.name == "second-hit" }
+        #expect(analyzer.isScanning && analyzer.searchResults.map(\.name) == ["second-hit"])
+        scanner.release()
+        await scan
+        await waitUntil { !analyzer.searchResultsArePartial && !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.isEmpty && analyzer.searchTotalMatches == 0)
     }
 
     @Test("An active search updates for collection, rescans and undo without retyping")

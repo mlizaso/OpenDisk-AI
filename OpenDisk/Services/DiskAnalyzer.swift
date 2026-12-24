@@ -6,7 +6,7 @@ import Observation
 final class DiskAnalyzer {
     enum SortField { case name, size }
     private nonisolated static let pageSize = 100
-    private static let minVisibleSize: Int64 = 1_024
+    private nonisolated static let minVisibleSize: Int64 = 1_024
 
     private(set) var sortField: SortField = .size
     private(set) var sortAscending = false
@@ -14,6 +14,7 @@ final class DiskAnalyzer {
     private(set) var revealedFilePath: String?
     private var orderedChildren: [FileTree.NodeID] = []
     private var orderingTask: Task<Void, Never>?
+    private var expandedLimit: Int?
     var isOrdering: Bool { orderingTask != nil }
     private(set) var pageStart = 0
 
@@ -59,6 +60,7 @@ final class DiskAnalyzer {
     private var lastAppliedPartialSequence = 0
     private var searchIndex: SearchIndex?
     private var searchIndexIsPartial = false
+    private var indexedPartialSequence = 0
     private var searchIndexBuildTask: Task<Void, Never>?
     private var searchQuery = ""
     private var searchScope: SearchScope = .all
@@ -93,6 +95,7 @@ final class DiskAnalyzer {
         orderingTask = nil
         orderedChildren = []
         pageStart = 0
+        expandedLimit = nil
         revealedFilePath = nil
         cacheCandidates = []
         chartRoot = nil
@@ -106,6 +109,7 @@ final class DiskAnalyzer {
         searchTask = nil
         searchIndex = nil
         searchIndexIsPartial = false
+        indexedPartialSequence = 0
         searchSequence += 1
         searchResults = []
         searchResultsArePartial = false
@@ -209,9 +213,7 @@ final class DiskAnalyzer {
             scanResult = ScanResult(rootPath: scanRootPath, tree: partial.tree)
             resultIsPartial = true
             refreshDisplayedItems()
-            if !searchQuery.isEmpty && searchIndex == nil && searchIndexBuildTask == nil {
-                rebuildSearchIndex()
-            }
+            if !searchQuery.isEmpty { rebuildSearchIndex() }
         }
     }
 
@@ -223,7 +225,7 @@ final class DiskAnalyzer {
 
     private func refreshDisplayedItems() {
         if let node = nodeID(forPath: currentPath) {
-            display(node: node)
+            display(node: node, refreshing: true)
         } else {
             revealedFilePath = nil
             currentPath = scanRootPath
@@ -231,12 +233,16 @@ final class DiskAnalyzer {
         }
     }
 
-    private func display(node: FileTree.NodeID) {
+    private func display(node: FileTree.NodeID, refreshing: Bool = false) {
         guard let tree = scanResult?.tree else { return }
         cacheCandidates = !resultIsPartial && node == FileTree.rootID ? cacheEntries(in: tree) : []
         displayedTotalBytes = tree.size(of: node)
-        orderChildren(of: node, in: tree)
         scheduleChartRebuild(for: node)
+        if !refreshing { expandedLimit = nil }
+        // Let a pending sort publish its page before picking up newer partials.
+        // Repeated snapshots must not keep restarting a slow first sort.
+        if refreshing && resultIsPartial && isOrdering { return }
+        loadChildren(tree.children(of: node), in: tree, keepRows: refreshing)
     }
 
     func sort(by field: SortField) {
@@ -244,49 +250,96 @@ final class DiskAnalyzer {
         sortAscending = field == sortField ? !sortAscending : field == .name
         sortField = field
         revealedFilePath = nil
-        orderChildren(of: node, in: tree, limit: max(Self.pageSize, rootItems.count))
+        expandedLimit = max(Self.pageSize, expandedLimit ?? rootItems.count)
+        loadChildren(tree.children(of: node), in: tree)
     }
 
-    private func orderChildren(of node: FileTree.NodeID, in tree: FileTree, limit: Int? = nil) {
-        // Order compact IDs once. Materialize paths and count children only on the requested page.
+    private struct Page: Sendable {
+        let ordered: [FileTree.NodeID]
+        let start: Int
+        let items: [FolderItem]
+    }
+
+    private func loadChildren(_ children: [FileTree.NodeID], in tree: FileTree,
+                              keepRows: Bool = false, alreadySorted: Bool = false) {
         orderingTask?.cancel()
         orderingTask = nil
-        let children = tree.children(of: node)
         let field = sortField, ascending = sortAscending
-        if children.count <= 4_096 {
-            orderedChildren = Self.sorted(children, in: tree, by: field, ascending: ascending)
-            showPage(in: tree, limit: limit)
-            return
+        let limit = expandedLimit, previousStart = pageStart
+        let path = currentPath, reveal = revealedFilePath, root = scanRootPath
+        let sequence = lastAppliedPartialSequence
+        let compact = !resultIsPartial && field == .size && !ascending && limit == nil
+
+        @Sendable func makePage() throws -> Page {
+            let ordered: [FileTree.NodeID]
+            if alreadySorted {
+                ordered = children
+            } else {
+                ordered = try Self.sorted(children, in: tree, by: field, ascending: ascending)
+            }
+            let count = min(ordered.count, limit ?? Self.pageSize)
+            var start = 0
+            var end = count
+            if limit != .max, let reveal, let target = tree.nodeID(forPath: reveal, rootPath: root),
+               let rank = ordered.firstIndex(of: target) {
+                let targetStart = rank / Self.pageSize * Self.pageSize
+                if limit == nil || rank < previousStart || rank >= previousStart + count {
+                    start = targetStart
+                } else {
+                    start = previousStart
+                }
+                end = min(ordered.count, start + count)
+            } else if compact {
+                let large = ordered.prefix(end).prefix { tree.size(of: $0) > Self.minVisibleSize }
+                if !large.isEmpty { end = large.count }
+            }
+            let items = try Self.folderItems(ordered[start..<end], in: tree, prefix: path.directoryPrefix)
+            return Page(ordered: ordered, start: start, items: items)
         }
 
-        pageStart = 0
-        rootItems = []
-        orderedChildren = children
-        orderingTask = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            let ordered = await Task.detached(priority: .userInitiated) {
-                Self.sorted(children, in: tree, by: field, ascending: ascending)
-            }.value
-            guard let self, !Task.isCancelled else { return }
-            self.orderingTask = nil
-            self.orderedChildren = ordered
-            self.showPage(in: tree, limit: limit)
+        if children.count <= 4_096 {
+            if let page = try? makePage() { displayPage(page, sequence: sequence) }
+        } else {
+            if !keepRows {
+                pageStart = 0
+                rootItems = []
+            }
+            orderedChildren = children
+            // Cancel the worker itself when navigation or a new sort supersedes it.
+            orderingTask = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let page = try? makePage() else { return }
+                await self?.displayPage(page, sequence: sequence)
+            }
+        }
+    }
+
+    private func displayPage(_ page: Page, sequence: Int) {
+        guard !Task.isCancelled else { return }
+        orderingTask = nil
+        orderedChildren = page.ordered
+        pageStart = page.start
+        rootItems = page.items
+        displayVersion += 1
+        if resultIsPartial && sequence != lastAppliedPartialSequence,
+           let tree = scanResult?.tree, let node = nodeID(forPath: currentPath) {
+            loadChildren(tree.children(of: node), in: tree, keepRows: true)
         }
     }
 
     private nonisolated static func sorted(
         _ children: [FileTree.NodeID], in tree: FileTree, by field: SortField, ascending: Bool
-    ) -> [FileTree.NodeID] {
-        switch field {
-        case .size:
-            return children.sorted {
+    ) throws -> [FileTree.NodeID] {
+        let direction: ComparisonResult = ascending ? .orderedAscending : .orderedDescending
+        var comparisons = 0
+        return try children.sorted {
+            comparisons += 1
+            if comparisons & 0xFFF == 0 { try Task.checkCancellation() }
+            switch field {
+            case .size:
                 let lhs = tree.size(of: $0), rhs = tree.size(of: $1)
                 if lhs == rhs { return tree.name(of: $0) < tree.name(of: $1) }
                 return ascending ? lhs < rhs : lhs > rhs
-            }
-        case .name:
-            let direction: ComparisonResult = ascending ? .orderedAscending : .orderedDescending
-            return children.sorted {
+            case .name:
                 let lhs = tree.name(of: $0), rhs = tree.name(of: $1)
                 let order = lhs.localizedCaseInsensitiveCompare(rhs)
                 return order == .orderedSame ? lhs < rhs : order == direction
@@ -294,44 +347,27 @@ final class DiskAnalyzer {
         }
     }
 
-    private func showPage(in tree: FileTree, limit: Int?) {
-        pageStart = 0
-        var end = min(orderedChildren.count, limit ?? Self.pageSize)
-        if let path = revealedFilePath, let target = nodeID(forPath: path),
-           let rank = orderedChildren.firstIndex(of: target) {
-            pageStart = rank / Self.pageSize * Self.pageSize
-            end = min(orderedChildren.count, pageStart + Self.pageSize)
-        } else if !resultIsPartial && sortField == .size && !sortAscending && limit == nil {
-            // Keep the default overview compact. Small entries are still counted and expandable.
-            let large = orderedChildren.prefix(end).prefix { tree.size(of: $0) > Self.minVisibleSize }
-            if !large.isEmpty { end = large.count }
-        }
-        rootItems = folderItems(in: pageStart..<end)
-        displayVersion += 1
-    }
-
     func showMore() {
         let start = pageStart + rootItems.count
         guard canShowMore else { return }
         rootItems.append(contentsOf: folderItems(in: start..<min(start + Self.pageSize, folderItemCount)))
+        expandedLimit = rootItems.count
         displayVersion += 1
     }
 
     func showPrevious() {
-        guard pageStart > 0 else { return }
+        guard !isOrdering, pageStart > 0 else { return }
         let start = max(0, pageStart - Self.pageSize)
         rootItems.insert(contentsOf: folderItems(in: start..<pageStart), at: 0)
         pageStart = start
+        expandedLimit = rootItems.count
         displayVersion += 1
     }
 
     func showAll() {
-        guard scanResult != nil, !isOrdering else { return }
-        let end = pageStart + rootItems.count
-        rootItems.insert(contentsOf: folderItems(in: 0..<pageStart), at: 0)
-        rootItems.append(contentsOf: folderItems(in: end..<folderItemCount))
-        pageStart = 0
-        displayVersion += 1
+        guard let tree = scanResult?.tree, !isOrdering else { return }
+        expandedLimit = .max
+        loadChildren(orderedChildren, in: tree, keepRows: true, alreadySorted: true)
     }
 
     private var pendingChartNode: FileTree.NodeID?
@@ -393,9 +429,11 @@ final class DiskAnalyzer {
             isSearchRunning = false
             return
         }
+        if searchIndex == nil || (resultIsPartial && indexedPartialSequence != lastAppliedPartialSequence) {
+            rebuildSearchIndex()
+        }
         guard let index = searchIndex else {
             isSearchRunning = true
-            if searchIndexBuildTask == nil { rebuildSearchIndex() }
             return
         }
 
@@ -416,22 +454,26 @@ final class DiskAnalyzer {
     }
 
     private func rebuildSearchIndex() {
-        searchIndexBuildTask?.cancel()
-        guard let result = scanResult else {
-            searchIndexBuildTask = nil
-            return
-        }
+        // A large index can outlast several partial snapshots. Finish one build
+        // at a time and pick up the newest tree when the search runs again.
+        guard searchIndexBuildTask == nil, let result = scanResult else { return }
         let tree = result.tree
         let isPartial = resultIsPartial
+        let sequence = lastAppliedPartialSequence
         let generation = generation
         searchIndexBuildTask = Task { [weak self] in
             let index = await Task.detached(priority: .userInitiated) {
                 SearchIndex(tree: tree)
             }.value
             guard let self, !Task.isCancelled, self.generation == generation else { return }
+            self.searchIndexBuildTask = nil
+            if isPartial && !self.resultIsPartial {
+                self.rebuildSearchIndex()
+                return
+            }
             self.searchIndex = index
             self.searchIndexIsPartial = isPartial
-            self.searchIndexBuildTask = nil
+            self.indexedPartialSequence = sequence
             self.runActiveSearch()
         }
     }
@@ -443,8 +485,13 @@ final class DiskAnalyzer {
 
     private func folderItems(in range: Range<Int>) -> [FolderItem] {
         guard let tree = scanResult?.tree else { return [] }
-        let prefix = currentPath.directoryPrefix
-        return orderedChildren[range].map { child in
+        return (try? Self.folderItems(orderedChildren[range], in: tree, prefix: currentPath.directoryPrefix)) ?? []
+    }
+
+    private nonisolated static func folderItems(_ children: ArraySlice<FileTree.NodeID>,
+                                               in tree: FileTree, prefix: String) throws -> [FolderItem] {
+        try children.enumerated().map { index, child in
+            if index & 0x3FF == 0 { try Task.checkCancellation() }
             let name = tree.name(of: child)
             return FolderItem(
                 name: name, path: prefix + name, size: tree.size(of: child),

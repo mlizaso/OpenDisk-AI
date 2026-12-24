@@ -123,9 +123,11 @@ struct SearchIndex: Sendable {
         tokens.sort { $0.count > $1.count }
         let primary = tokens[0]
         let secondary = Array(tokens.dropFirst())
-        // Avoid materializing a path for every hit or resolving each collected
-        // path by walking a potentially very large sibling list.
+        // Refresh can move the scan root inside a previously collected folder.
+        let root = tree.name(of: FileTree.rootID).directoryPrefix
+        if paths.contains(where: { root.hasPrefix($0.directoryPrefix) }) { return .empty }
         let excludedNames = Set(paths.map { ($0 as NSString).lastPathComponent })
+        let excludedPaths = Set(paths.map(\.directoryPrefix))
 
         let count = tree.nodeCount
         let chunkSize = 262_144
@@ -136,7 +138,7 @@ struct SearchIndex: Sendable {
                 let names = (chunk * chunkSize)..<min(count, (chunk + 1) * chunkSize)
                 group.addTask {
                     sweep(names: names, primary: primary, secondary: secondary, scope: scope,
-                          excludedNames: excludedNames, excludedPaths: paths)
+                          excludedNames: excludedNames, excludedPaths: excludedPaths)
                 }
             }
             var heap = MinSizeHeap(capacity: Self.resultLimit)
@@ -153,9 +155,9 @@ struct SearchIndex: Sendable {
         if Task.isCancelled { return .empty }
 
         let ranked = heap.entries.sorted {
-            $0.size == $1.size
-                ? tree.name(of: $0.id) < tree.name(of: $1.id)
-                : $0.size > $1.size
+            if $0.size != $1.size { return $0.size > $1.size }
+            let lhs = tree.name(of: $0.id), rhs = tree.name(of: $1.id)
+            return lhs == rhs ? $0.id < $1.id : lhs < rhs
         }
         let items = ranked.map { entry in
             FolderItem(
@@ -176,6 +178,13 @@ struct SearchIndex: Sendable {
         var heap = MinSizeHeap(capacity: Self.resultLimit)
         var matched = 0
         var cancelled = false
+        // Siblings usually arrive together. Reuse their ancestor check and only
+        // materialize paths for names that could be in the Collector.
+        var lastParent = FileTree.rootID
+        var parentExcluded = false
+        func excluded(_ id: FileTree.NodeID) -> Bool {
+            excludedNames.contains(tree.name(of: id)) && excludedPaths.contains(tree.path(of: id).directoryPrefix)
+        }
 
         blob.withUnsafeBufferPointer { blobBuffer in
             offsets.withUnsafeBufferPointer { offset in
@@ -232,8 +241,20 @@ struct SearchIndex: Sendable {
                                 if !matchesAll { continue }
                             }
                             let id = FileTree.NodeID(index)
-                            if !excludedNames.isEmpty, excludedNames.contains(tree.name(of: id)),
-                               excludedPaths.contains(tree.path(of: id)) { continue }
+                            if !excludedNames.isEmpty {
+                                let parent = tree.parent(of: id)
+                                if parent != lastParent {
+                                    lastParent = parent
+                                    var ancestor = parent
+                                    var remaining = tree.nodeCount
+                                    while ancestor > FileTree.rootID && remaining > 0 && !excluded(ancestor) {
+                                        remaining -= 1
+                                        ancestor = tree.parent(of: ancestor)
+                                    }
+                                    parentExcluded = ancestor != FileTree.rootID
+                                }
+                                if parentExcluded || excluded(id) { continue }
+                            }
                             matched += 1
                             let nodeSize = size[index]
                             if heapFull && nodeSize <= heapMin { continue }
@@ -254,9 +275,15 @@ struct SearchIndex: Sendable {
 }
 
 private struct MinSizeHeap {
-    struct Entry {
+    struct Entry: Comparable {
         let size: Int64
         let id: FileTree.NodeID
+
+        // Break ties by scan order so parallel chunk completion cannot change
+        // which equally sized hits survive the result limit.
+        static func < (lhs: Entry, rhs: Entry) -> Bool {
+            lhs.size == rhs.size ? lhs.id > rhs.id : lhs.size < rhs.size
+        }
     }
 
     private(set) var entries: [Entry] = []
@@ -268,11 +295,12 @@ private struct MinSizeHeap {
     }
 
     mutating func offer(size: Int64, id: FileTree.NodeID) {
+        let candidate = Entry(size: size, id: id)
         if entries.count < capacity {
-            entries.append(Entry(size: size, id: id))
+            entries.append(candidate)
             siftUp(from: entries.count - 1)
-        } else if size > entries[0].size {
-            entries[0] = Entry(size: size, id: id)
+        } else if candidate > entries[0] {
+            entries[0] = candidate
             siftDown(from: 0)
         }
     }
@@ -281,7 +309,7 @@ private struct MinSizeHeap {
         var child = index
         while child > 0 {
             let parent = (child - 1) / 2
-            guard entries[child].size < entries[parent].size else { break }
+            guard entries[child] < entries[parent] else { break }
             entries.swapAt(child, parent)
             child = parent
         }
@@ -293,10 +321,10 @@ private struct MinSizeHeap {
             let left = 2 * parent + 1
             let right = left + 1
             var smallest = parent
-            if left < entries.count && entries[left].size < entries[smallest].size {
+            if left < entries.count && entries[left] < entries[smallest] {
                 smallest = left
             }
-            if right < entries.count && entries[right].size < entries[smallest].size {
+            if right < entries.count && entries[right] < entries[smallest] {
                 smallest = right
             }
             guard smallest != parent else { return }

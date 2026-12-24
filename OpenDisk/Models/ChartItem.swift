@@ -48,18 +48,21 @@ struct ChartItem: Equatable, Identifiable, Sendable {
         let isDirectory = tree.isDirectory(node)
         let totalSize = tree.size(of: node)
         let parentSize = max(totalSize, 1)
-        let hasChildren = isDirectory && tree.childCount(of: node) > 0
         var children: [ChartItem] = []
         var cursor = 0.0
 
-        if hasChildren && depth < maxDepth {
+        if isDirectory && depth < maxDepth {
             let prefix = path.directoryPrefix
-            for child in tree.childrenSortedForDisplay(of: node) {
-                let childSize = tree.size(of: child)
-                guard childSize > 0 else { break }
-                let share = Double(childSize) / Double(parentSize) * 100
+            func shareOfParent(_ child: FileTree.NodeID) -> Double {
+                Double(tree.size(of: child)) / Double(parentSize) * 100
+            }
+            // Sort only children large enough to draw, even in very wide folders.
+            let visible = tree.childrenSortedForDisplay(of: node) {
+                fractionOfRoot * shareOfParent($0) / 100 >= minVisibleFraction
+            }
+            for child in visible {
+                let share = shareOfParent(child)
                 let childFraction = fractionOfRoot * share / 100
-                guard childFraction >= minVisibleFraction else { break }
                 let childName = tree.name(of: child)
                 children.append(buildItem(
                     tree: tree, node: child, name: childName,
@@ -76,7 +79,7 @@ struct ChartItem: Equatable, Identifiable, Sendable {
             depth: depth, relStart: relStart, relSize: relSize,
             fractionOfRoot: fractionOfRoot,
             kind: isDirectory ? .directory : .file,
-            hasHiddenChildren: hasChildren && depth >= maxDepth,
+            hasHiddenChildren: isDirectory && depth >= maxDepth && tree.childCount(of: node) > 0,
             children: children
         )
     }

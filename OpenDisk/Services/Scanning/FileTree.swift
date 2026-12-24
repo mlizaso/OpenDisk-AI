@@ -256,8 +256,8 @@ struct FileTree: Sendable {
         return nodeID(atComponents: path.dropFirst(prefix.count).split(separator: "/"))
     }
 
-    func childrenSortedForDisplay(of id: NodeID) -> [NodeID] {
-        children(of: id).sorted {
+    func childrenSortedForDisplay(of id: NodeID, including visible: (NodeID) -> Bool = { _ in true }) -> [NodeID] {
+        children(of: id).filter(visible).sorted {
             let (a, b) = (size(of: $0), size(of: $1))
             return a == b ? name(of: $0) < name(of: $1) : a > b
         }

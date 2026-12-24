@@ -5,6 +5,7 @@ enum CleanableCacheCatalog {
         case cache = "Rebuildable cache"
         case download = "Large download"
         case model = "Model download"
+        case possibleModel = "Possible model weights"
     }
 
     struct Location {
@@ -42,29 +43,41 @@ enum CleanableCacheCatalog {
     // layouts as AI discovery without adding them to bulk cache suggestions.
     private static let modelRoots = AIRule.homeRules.filter { $0.kind == .models }
         .map { "/" + $0.relativePath.lowercased() + "/" }
+    private static let modelRootNames = Set(modelRoots.compactMap { $0.split(separator: "/").last.map(String.init) })
+
+    static func isModelRoot(_ path: String, named name: String) -> Bool {
+        guard modelRootNames.contains(name.lowercased()) else { return false }
+        let directory = path.lowercased().directoryPrefix
+        return modelRoots.contains { directory.hasSuffix($0) }
+    }
+
     private static let modelParents = Set(modelRoots.flatMap { root in
         let parts = root.split(separator: "/")
         return (1..<parts.count).map { "/" + parts.prefix($0).joined(separator: "/") + "/" }
     })
+    private static let locationPrefixes = locations.map { (path: $0.path.lowercased().directoryPrefix, kind: $0.kind) }
 
     static func kind(for file: CollectedFile) -> Kind? {
-        let data = "/System/Volumes/Data"
-        let path = file.path.hasPrefix(data + "/") ? String(file.path.dropFirst(data.count)) : file.path
-        let directory = path.lowercased().directoryPrefix
+        let data = "/system/volumes/data"
+        let path = file.path.lowercased()
+        let directory = (path.hasPrefix(data + "/") ? String(path.dropFirst(data.count)) : path).directoryPrefix
         if modelRoots.contains(where: { directory.contains($0) })
             || (file.isDirectory && modelParents.contains(where: { directory.hasSuffix($0) })) {
             return .model
         }
-        return locations.first {
-            path == $0.path || path.hasPrefix($0.path + "/")
-                || (file.isDirectory && $0.kind != .cache && $0.path.hasPrefix(path + "/"))
+        if !file.isDirectory, AIRule.standaloneModel(named: (file.path as NSString).lastPathComponent) != nil {
+            return .possibleModel
+        }
+        return locationPrefixes.first {
+            directory.hasPrefix($0.path)
+                || (file.isDirectory && $0.kind != .cache && $0.path.hasPrefix(directory))
         }?.kind
     }
 
     static func defaultSelection(in files: [CollectedFile]) -> Set<String> {
         Set(files.compactMap { file in
             switch kind(for: file) {
-            case .model, .download: nil
+            case .model, .possibleModel, .download: nil
             case .cache, nil: file.path
             }
         })

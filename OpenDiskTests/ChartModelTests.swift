@@ -49,6 +49,20 @@ struct ChartModelTests {
         #expect(root.children.map(\.name) == ["huge.bin"])
     }
 
+    @Test("wide directories preserve name order and proportions at the visibility threshold")
+    func wideDirectory() {
+        var tree = FileTree(rootName: "/r")
+        for i in 0..<9_970 {
+            tree.addNode(name: "tiny-\(i)", parent: FileTree.rootID, size: 1, isDirectory: false)
+        }
+        tree.addNode(name: "a", parent: FileTree.rootID, size: 15, isDirectory: false)
+        tree.addNode(name: "z", parent: FileTree.rootID, size: 15, isDirectory: false)
+        tree.rollUpDirectorySizes()
+        let root = ChartItem.build(from: tree, at: FileTree.rootID, name: "/r", path: "/r")
+        #expect(root.children.map(\.name) == ["a", "z"])
+        #expect(root.children.last?.fractionOfRoot == ChartItem.minVisibleFraction)
+    }
+
     @Test("rings layout: angles proportional and nested within parents")
     func ringsGeometry() {
         let tree = makeTree()

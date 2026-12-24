@@ -32,6 +32,9 @@ struct SearchResultsView: View {
                 Spacer()
                 ProgressView("Searching…")
                 Spacer()
+            } else if items.isEmpty && resultsArePartial {
+                ContentUnavailableView("No matches yet", systemImage: "magnifyingglass",
+                    description: Text("The scan is still running. New matches will appear here."))
             } else if items.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {

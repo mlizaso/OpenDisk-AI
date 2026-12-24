@@ -31,9 +31,14 @@ final class Collector {
         var currentName: String
         var completed: Int
         var total: Int
+        var stopping = false
     }
 
-    private struct Identity: Hashable {
+    func stopAfterCurrentItem() {
+        deletionProgress?.stopping = true
+    }
+
+    fileprivate struct Identity: Hashable {
         let device: dev_t
         let inode: ino_t
         let seconds: Int
@@ -48,12 +53,17 @@ final class Collector {
             path.hasPrefix("/etc/") ? "/private" + path : MacAIService.physicalPath(path)
         }
 
-        init?(_ file: CollectedFile) {
+        static func metadata(for file: CollectedFile) -> stat? {
             let path = Self.physicalPath(file.path)
             var info = stat()
             guard path.hasPrefix("/"), !ProtectedPaths.isProtected(path),
                   fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0,
                   (info.st_mode & S_IFMT) == (file.isDirectory ? S_IFDIR : S_IFREG) else { return nil }
+            return info
+        }
+
+        init?(_ file: CollectedFile) {
+            guard let info = Self.metadata(for: file) else { return nil }
             self.init(info)
         }
 
@@ -83,15 +93,57 @@ final class Collector {
 
     // Serialize background walks so collecting many folders cannot launch an
     // unbounded number of simultaneous scans. Undo keeps the original baseline.
-    private actor FolderChecks {
-        func capture(_ file: CollectedFile, at queued: timespec) -> Int? {
-            try? Collector.folderFingerprint(file, queued: queued)
+    fileprivate actor FolderChecks {
+        func capture(_ file: CollectedFile, at queued: timespec) -> FolderSummary? {
+            try? Collector.checkFolder(file, queued: queued).summary
         }
+    }
+
+    fileprivate struct FolderSummary {
+        var fingerprint = 0
+        var containsModel = false
+        var exclusiveBytes: Int64 = 0
+        var links: [Identity: (count: Int, bytes: Int64)] = [:]
+        var originalLinks: [Identity: Identity] = [:]
+
+        // Keep only this folder's descriptor-verified changes, even across
+        // multiple reviews. Never take a fresh baseline from a surviving path.
+        mutating func apply(_ updates: [Identity: Identity]) {
+            for (identity, usage) in links {
+                guard let next = updates[identity] else { continue }
+                links.removeValue(forKey: identity)
+                links[next] = usage
+                let original = originalLinks.removeValue(forKey: identity) ?? identity
+                originalLinks[next] = original
+            }
+        }
+    }
+
+    @MainActor
+    @Observable
+    fileprivate final class FolderCheck {
+        var summary: FolderSummary?
+        @ObservationIgnored private(set) var pending: Task<Void, Never>?
+
+        init(_ file: CollectedFile, at queued: timespec, checks: FolderChecks) {
+            pending = Task { [weak self] in
+                let summary = await checks.capture(file, at: queued)
+                self?.summary = summary
+                self?.pending = nil
+            }
+        }
+
+        deinit { pending?.cancel() }
     }
 
     private struct Record: Equatable {
         var identity: Identity
-        var folder: Task<Int?, Never>?
+        let linkedBytes: Int64?
+        var folder: FolderCheck?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.identity == rhs.identity && lhs.folder === rhs.folder
+        }
     }
 
     private let checks = FolderChecks()
@@ -99,15 +151,26 @@ final class Collector {
     private var undoStack: [(items: [CollectedFile], records: [String: Record])] = []
     private static let maxUndo = 50
 
-    // A child's content can change without touching the top folder. Include all
-    // entries (also hidden ones and links), without following links or mounts.
-    private nonisolated static func folderFingerprint(_ file: CollectedFile, queued: timespec? = nil) throws -> Int {
+    private struct CheckedEntry {
+        let path: String
+        let parent: Int?
+        var identity: Identity
+    }
+
+    // Only the final walk keeps a manifest. A child's content can change without
+    // touching the top folder, so include hidden entries and links, without
+    // following links or mounts.
+    private nonisolated static func checkFolder(_ file: CollectedFile, queued: timespec? = nil,
+                                                originalLinks: [Identity: Identity] = [:],
+                                                priorLinks: [Identity: Identity] = [:]) throws
+        -> (summary: FolderSummary, entries: [CheckedEntry]) {
         let root = try MacAIService.Entry.read(Identity.physicalPath(file.path))
         guard root.isDirectory else { throw POSIXError(.ENOTDIR) }
         var hash = Hasher()
-        var pending = [root]
-        var verification: [MacAIService.Entry] = []
-        while let entry = pending.popLast() {
+        var summary = FolderSummary()
+        var pending: [(MacAIService.Entry, Int?)] = [(root, nil)]
+        var entries: [CheckedEntry] = []
+        while let (entry, parent) = pending.popLast() {
             try Task.checkCancellation()
             guard entry.info.st_dev == root.info.st_dev else { throw POSIXError(.EXDEV) }
             // Fail closed if a writer changed anything before the queued
@@ -117,17 +180,47 @@ final class Collector {
                 (changed.tv_sec == queued.tv_sec && changed.tv_nsec > queued.tv_nsec) {
                 throw POSIXError(.ESTALE)
             }
+            let identity = Identity(entry.info)
             hash.combine(entry.path)
-            hash.combine(Identity(entry.info))
-            if entry.isDirectory {
-                pending += try entry.children().sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+            // A previously removed name in this batch can change a linked
+            // file's ctime and link count. Only substitute an exact match for
+            // the post-unlink identity read from the open file descriptor.
+            let beforeBatch = originalLinks[identity] ?? identity
+            hash.combine(priorLinks[beforeBatch] ?? beforeBatch)
+            let index = entries.count
+            if queued == nil {
+                entries.append(CheckedEntry(path: entry.path, parent: parent, identity: identity))
+            } else if entry.isFile {
+                if !summary.containsModel, AIRule.standaloneModel(named: entry.name) != nil {
+                    summary.containsModel = true
+                }
+                let bytes = entry.info.st_blocks * 512
+                if identity.linkCount > 1 {
+                    summary.links[identity, default: (0, bytes)].count += 1
+                } else {
+                    summary.exclusiveBytes += bytes
+                }
             }
-            if queued == nil { verification.append(entry) }
+            if entry.isDirectory {
+                // A manually queued ancestor can hide an entire model store,
+                // including extensionless Ollama blobs and Hugging Face files.
+                if queued != nil, !summary.containsModel,
+                   CleanableCacheCatalog.isModelRoot(entry.path, named: entry.name) {
+                    summary.containsModel = true
+                }
+                let children = try entry.children().sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+                for child in children { pending.append((child, index)) }
+            }
         }
         // Recheck the files and folders at the end of the removal walk, finishing
         // with the root. A missing or unreadable entry invalidates the whole tree.
-        for entry in verification.reversed() { try entry.verifyUnchanged() }
-        return hash.finalize()
+        for entry in entries.reversed() {
+            try Task.checkCancellation()
+            let current = try MacAIService.Entry.read(entry.path)
+            guard Identity(current.info) == entry.identity else { throw POSIXError(.ESTALE) }
+        }
+        summary.fingerprint = hash.finalize()
+        return (summary, entries)
     }
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -141,12 +234,24 @@ final class Collector {
     }
 
     private static func estimate(_ files: [CollectedFile], records: [String: Record]) -> Int64 {
-        var links: [Identity: (count: Int, bytes: Int64)] = [:]
+        var links: [Identity: (count: Int, bytes: Int64, measured: Bool)] = [:]
         var total: Int64 = 0
         for file in files {
-            if !file.isDirectory, let identity = records[file.path]?.identity, identity.linkCount > 1 {
-                let group = links[identity] ?? (0, 0)
-                links[identity] = (group.count + 1, max(group.bytes, file.size))
+            let record = records[file.path]
+            if let summary = record?.folder?.summary, !summary.links.isEmpty {
+                // The scanner credits one arbitrary name with each allocation.
+                // Split only affected folders using the existing baseline walk.
+                total += summary.exclusiveBytes
+                for (identity, usage) in summary.links {
+                    let count = links[identity]?.count ?? 0
+                    links[identity] = (count + usage.count, usage.bytes, true)
+                }
+            } else if let record, let allocated = record.linkedBytes {
+                let group = links[record.identity] ?? (0, 0, false)
+                // Only standalone names may report a matching logical size.
+                // A checked folder or a stale scan always uses allocated blocks.
+                let measured = group.measured || file.size == 0 || allocated == 0 || file.size != record.identity.size
+                links[record.identity] = (group.count + 1, measured ? allocated : file.size, measured)
             } else {
                 total += file.size
             }
@@ -159,35 +264,46 @@ final class Collector {
 
     var formattedTotal: String { ByteFormatter.formatFileSize(totalBytes) }
 
-    func add(_ files: [CollectedFile]) { recordingUndo { files.forEach(appendOne) } }
+    func add(_ file: CollectedFile) { add([file]) }
 
-    func add(_ file: CollectedFile) { recordingUndo { appendOne(file) } }
-
-    private func appendOne(_ file: CollectedFile) {
-        guard !file.path.hasPrefix("::"),
-              FileManager.default.fileExists(atPath: file.path),
-              !items.contains(where: { $0.path == file.path }) else { return }
-        if let reason = ProtectedPaths.reason(for: file.path) {
-            flagBlocked("“\(file.name)” \(reason)")
-            return
-        }
-        if items.contains(where: { $0.isDirectory && file.path.hasPrefix($0.path + "/") }) { return }
-        guard let identity = Identity(file) else {
-            flagBlocked("“\(file.name)” changed or is a link. Rescan to check it.")
-            return
-        }
-        var record = Record(identity: identity)
-        if file.isDirectory {
+    func add(_ files: [CollectedFile]) {
+        recordingUndo {
+            var folders = Set(items.lazy.filter(\.isDirectory).map(\.path))
+            let previousCount = folders.count
             var queued = timespec()
-            guard clock_gettime(CLOCK_REALTIME, &queued) == 0 else {
-                flagBlocked("Could not start checking “\(file.name)”.")
-                return
+            let timed = clock_gettime(CLOCK_REALTIME, &queued) == 0
+            for file in files {
+                guard !file.path.hasPrefix("::"), records[file.path] == nil,
+                      !folders.containsPathOrAncestor(of: file.path) else { continue }
+                if let reason = ProtectedPaths.reason(for: file.path) {
+                    flagBlocked("“\(file.name)” \(reason)")
+                    continue
+                }
+                guard let info = Identity.metadata(for: file) else {
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        flagBlocked("“\(file.name)” changed or is a link. Rescan to check it.")
+                    }
+                    continue
+                }
+                if file.isDirectory {
+                    guard timed else {
+                        flagBlocked("Could not start checking “\(file.name)”.")
+                        continue
+                    }
+                    folders.insert(file.path)
+                }
+                let linkedBytes: Int64? = !file.isDirectory && info.st_nlink > 1 ? info.st_blocks * 512 : nil
+                records[file.path] = Record(identity: Identity(info), linkedBytes: linkedBytes)
+                items.append(file)
             }
-            record.folder = Task { [checks, queued] in await checks.capture(file, at: queued) }
-            items.removeAll { $0.path.hasPrefix(file.path + "/") }
+            guard folders.count != previousCount else { return }
+            // A parent may arrive last in a large drop. Collapse once and only
+            // start background walks for the surviving folders.
+            items.removeAll { folders.containsPathOrAncestor(of: ($0.path as NSString).deletingLastPathComponent) }
+            for file in items where file.isDirectory && records[file.path]?.folder == nil {
+                records[file.path]?.folder = FolderCheck(file, at: queued, checks: checks)
+            }
         }
-        items.append(file)
-        records[file.path] = record
     }
 
     private func flagBlocked(_ message: String) {
@@ -259,7 +375,7 @@ final class Collector {
         records = previous.records
     }
 
-    func contains(path: String) -> Bool { items.contains { $0.path == path } }
+    func contains(path: String) -> Bool { records[path] != nil }
 
     var pathSet: Set<String> { Set(items.lazy.map(\.path)) }
 
@@ -269,11 +385,26 @@ final class Collector {
         let reviewed = records
         var failed = Set<String>()
         for file in files where file.isDirectory {
-            if await reviewed[file.path]?.folder?.value == nil || reviewed[file.path] != records[file.path] {
+            let folder = reviewed[file.path]?.folder
+            await folder?.pending?.value
+            if folder?.summary == nil || reviewed[file.path] != records[file.path] {
                 failed.insert(file.path)
             }
         }
         return failed
+    }
+
+    func folderReview(in files: [CollectedFile]) async
+        -> (selected: Set<String>, unavailable: Set<String>, modelFolders: Set<String>) {
+        let folders = files.filter(\.isDirectory)
+        let unavailable = await incompleteFolders(in: folders)
+        let modelFolders = Set(folders.compactMap { folder in
+            records[folder.path]?.folder?.summary?.containsModel == true ? folder.path : nil
+        })
+        var selected = CleanableCacheCatalog.defaultSelection(in: folders)
+        selected.subtract(unavailable)
+        selected.subtract(modelFolders)
+        return (selected, unavailable, modelFolders)
     }
 
     struct Failure: Sendable {
@@ -298,45 +429,104 @@ final class Collector {
         let deletedCount: Int
         let failures: [Failure]
         let volumes: [VolumeChange]
+        let skippedCount: Int
     }
 
     private enum Removal {
-        case deleted(remainingLink: Identity?)
+        case deleted(linkChanges: [Identity: Identity])
         case failed(Failure)
     }
 
-    private nonisolated static func remove(_ file: CollectedFile, expected: Identity?, folder: Int?) -> Removal {
+    // Never recursively remove a path after reviewing it. Bind each operation
+    // to its checked parent and let the kernel refuse any nonempty directory.
+    private nonisolated static func unlinkEntry(_ entry: CheckedEntry, expected: Identity, parent: Identity?) throws
+        -> (remainingLink: Identity?, parent: Identity?) {
+        let path = entry.path as NSString
+        let directory = open(path.deletingLastPathComponent, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard directory >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        var info = stat()
+        if let parent {
+            guard fstat(directory, &info) == 0, Identity(info) == parent else { throw POSIXError(.ESTALE) }
+        }
+
+        let name = path.lastPathComponent
+        let type = expected.mode & S_IFMT
+        let descriptor = type == S_IFREG && expected.linkCount > 1
+            ? openat(directory, name, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW) : -1
+        defer { if descriptor >= 0 { close(descriptor) } }
+        guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0, Identity(info) == expected else {
+            throw POSIXError(.ESTALE)
+        }
+        guard unlinkat(directory, name, type == S_IFDIR ? AT_REMOVEDIR : 0) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        // Removing a child changes the parent's metadata. Only trust updates
+        // sampled from the same open directory and hard-link descriptors.
+        let updatedParent = parent != nil && fstat(directory, &info) == 0 ? Identity(info) : nil
+        return (expected.afterUnlink(descriptor: descriptor), updatedParent)
+    }
+
+    private nonisolated static func remove(_ file: CollectedFile, expected: Identity?, folder: FolderSummary?,
+                                           originalLinks: [Identity: Identity],
+                                           beforeRemoval: @Sendable (String) throws -> Void) -> Removal {
         guard let expected, Identity(file) == expected else {
             return .failed(Failure(path: file.path, error: "The item changed or is no longer available.", needsReview: true))
         }
+        var entries: [CheckedEntry]
         if file.isDirectory {
-            guard let folder, (try? folderFingerprint(file)) == folder, Identity(file) == expected else {
+            guard let folder, let check = try? checkFolder(file, originalLinks: originalLinks, priorLinks: folder.originalLinks),
+                  check.summary.fingerprint == folder.fingerprint,
+                  check.entries.first?.identity == expected else {
                 return .failed(Failure(path: file.path,
                     error: "Folder contents changed or could not be fully checked.", needsReview: true))
             }
+            entries = check.entries
+        } else {
+            entries = [CheckedEntry(path: Identity.physicalPath(file.path), parent: nil, identity: expected)]
         }
-        let descriptor = !file.isDirectory && expected.linkCount > 1
-            ? open(file.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW) : -1
-        defer { if descriptor >= 0 { close(descriptor) } }
+        var updatedLinks: [Identity: Identity] = [:]
+        var partial = false
         do {
-            try FileManager.default.removeItem(atPath: file.path)
-            return .deleted(remainingLink: expected.afterUnlink(descriptor: descriptor))
+            for index in entries.indices.reversed() {
+                let entry = entries[index]
+                try beforeRemoval(entry.path)
+                try Task.checkCancellation()
+                let identity = updatedLinks[entry.identity] ?? entry.identity
+                let result = try unlinkEntry(entry, expected: identity, parent: entry.parent.map { entries[$0].identity })
+                if let parent = entry.parent {
+                    partial = true
+                    guard let updated = result.parent else { throw POSIXError(.ESTALE) }
+                    entries[parent].identity = updated
+                }
+                if let remaining = result.remainingLink { updatedLinks[entry.identity] = remaining }
+            }
+            return .deleted(linkChanges: updatedLinks)
         } catch {
-            return .failed(Failure(path: file.path, error: error.localizedDescription,
-                                   needsReview: Identity(file) != expected))
+            let changed = (error as? POSIXError)?.code == .ESTALE || Identity(file) != expected
+            var reason = changed ? "The item changed or is no longer available." : error.localizedDescription
+            if partial {
+                reason = "Some folder contents were already deleted. " + reason
+                if !updatedLinks.isEmpty {
+                    reason += " If other items share those hard links, remove them from the Collector and add them again after the rescan."
+                }
+            }
+            return .failed(Failure(path: file.path, error: reason, needsReview: partial || changed))
         }
     }
 
     @discardableResult
-    func deleteAll(includedPaths: Set<String>? = nil) async -> Result {
+    func deleteAll(includedPaths: Set<String>? = nil,
+                   beforeRemoval: @escaping @Sendable (String) throws -> Void = { _ in }) async -> Result {
         let targets = items.filter { includedPaths?.contains($0.path) ?? true }
         guard !targets.isEmpty, deletionProgress == nil else {
-            return Result(estimatedBytes: 0, deletedCount: 0, failures: [], volumes: [])
+            return Result(estimatedBytes: 0, deletedCount: 0, failures: [], volumes: [], skippedCount: 0)
         }
         let reviewed = records
         var deleted: [CollectedFile] = []
         var failures: [Failure] = []
         var updatedLinks: [Identity: Identity] = [:]
+        var originalLinks: [Identity: Identity] = [:]
         let freeSpace = self.freeSpace
         deletionResult = nil
         deletionProgress = DeletionProgress(currentName: "", completed: 0, total: targets.count)
@@ -353,18 +543,44 @@ final class Collector {
             return samples
         }.value
 
+        // The review sheet normally already awaited these checks. A direct
+        // subset removal may also affect pending, unchecked folders on this device.
+        var linkedDevices = Set<dev_t>()
+        for file in targets {
+            guard !Task.isCancelled, deletionProgress?.stopping == false else { break }
+            guard let record = reviewed[file.path] else { continue }
+            await record.folder?.pending?.value
+            if record.linkedBytes != nil || record.folder?.summary?.links.isEmpty == false {
+                linkedDevices.insert(record.identity.device)
+            }
+        }
+        if !linkedDevices.isEmpty {
+            for record in reviewed.values where linkedDevices.contains(record.identity.device) {
+                guard !Task.isCancelled, deletionProgress?.stopping == false else { break }
+                await record.folder?.pending?.value
+            }
+        }
+
+        // Once a folder is in progress, finish its checked entries. Stopping
+        // midway would leave a partially removed tree and invalidate its review.
         for (index, file) in targets.enumerated() {
+            guard !Task.isCancelled, deletionProgress?.stopping == false else { break }
             deletionProgress = DeletionProgress(currentName: file.name, completed: index, total: targets.count)
             let original = reviewed[file.path]?.identity
             let expected = original.map { updatedLinks[$0] ?? $0 }
-            let folder = await reviewed[file.path]?.folder?.value
-            let outcome = await Task.detached(priority: .userInitiated) {
-                Self.remove(file, expected: expected, folder: folder)
+            let folder = reviewed[file.path]?.folder?.summary
+            let outcome = await Task.detached(priority: .userInitiated) { [originalLinks] in
+                Self.remove(file, expected: expected, folder: folder, originalLinks: originalLinks,
+                            beforeRemoval: beforeRemoval)
             }.value
             switch outcome {
-            case .deleted(let remaining):
+            case .deleted(let changes):
                 deleted.append(file)
-                if let original, let remaining { updatedLinks[original] = remaining }
+                for (previous, current) in changes {
+                    let baseline = originalLinks.removeValue(forKey: previous) ?? previous
+                    updatedLinks[baseline] = current
+                    originalLinks[current] = baseline
+                }
             case .failed(let failure):
                 failures.append(failure)
             }
@@ -378,7 +594,7 @@ final class Collector {
             }
         }.value
         let result = Result(estimatedBytes: Self.estimate(deleted, records: reviewed), deletedCount: deleted.count,
-                            failures: failures, volumes: volumes)
+                            failures: failures, volumes: volumes, skippedCount: targets.count - deleted.count - failures.count)
 
         // Leave unchecked and newly collected items alone. Never rebind a stale path for retry.
         let removed = Set(deleted.map(\.path)).union(failures.filter(\.needsReview).map(\.path))
@@ -387,10 +603,13 @@ final class Collector {
         records = records.filter { retained.contains($0.key) }.mapValues { record in
             var next = record
             next.identity = updatedLinks[record.identity] ?? record.identity
+            if !updatedLinks.isEmpty, record.folder?.summary?.links.isEmpty == false {
+                record.folder?.summary?.apply(updatedLinks)
+            }
             return next
         }
         deletionProgress = nil
-        undoStack.removeAll()
+        if !deleted.isEmpty || !failures.isEmpty { undoStack.removeAll() }
         deletionResult = result
         return result
     }

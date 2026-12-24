@@ -85,7 +85,7 @@ struct DiskAnalysisView: View {
                                 maxWidth: .infinity, maxHeight: .infinity
                             )
 
-                        chartPane
+                        collectorDropArea(chartPane)
                             .frame(
                                 minWidth: 280,
                                 idealWidth: geometry.size.width * 0.4,
@@ -113,6 +113,7 @@ struct DiskAnalysisView: View {
                 Spacer()
                 emptyStateView
                 Spacer()
+                if !collector.isEmpty { collectorDropArea(collectorBar) }
             }
         }
         .frame(
@@ -189,7 +190,8 @@ struct DiskAnalysisView: View {
         }
         .onChange(of: collector.pathSet, initial: true) { _, paths in
             analyzer.updateSearchExclusions(paths)
-            selectedPaths.subtract(paths)
+            selectedPaths = selectedPaths.filter { !paths.containsPathOrAncestor(of: $0) }
+            if let anchor = selectionAnchor, paths.containsPathOrAncestor(of: anchor) { selectionAnchor = nil }
         }
         .onChange(of: currentPath) {
             if analyzer.revealedFilePath == nil { clearSelection() }
@@ -240,6 +242,8 @@ struct DiskAnalysisView: View {
         let items = isSearchActive ? analyzer.searchResults : analyzer.rootItems
         guard !collector.isEmpty else { return items }
         let collected = collector.pathSet
+        if isSearchActive { return items.filter { !collected.containsPathOrAncestor(of: $0.path) } }
+        if collected.containsPathOrAncestor(of: currentPath) { return [] }
         return items.filter { !collected.contains($0.path) }
     }
 
@@ -275,9 +279,12 @@ struct DiskAnalysisView: View {
                 VStack(spacing: 0) {
                     if !analyzer.cacheCandidates.isEmpty { cacheReview }
                     columnHeader
-                    if analyzer.isOrdering {
+                    if analyzer.isOrdering && analyzer.rootItems.isEmpty {
                         ProgressView("Sorting \(analyzer.folderItemCount.formatted()) items…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if items.isEmpty && !analyzer.rootItems.isEmpty {
+                        ContentUnavailableView("These items are in the Collector", systemImage: "tray",
+                            description: Text("Remove them from the Collector to see them here again."))
                     } else {
                         ScanResultsView(
                             items: items,
@@ -289,7 +296,9 @@ struct DiskAnalysisView: View {
                             onFolderTap: handleRowTap
                         )
                     }
-                    if analyzer.canShowMore || analyzer.pageStart > 0 {
+                    if analyzer.isOrdering && !analyzer.rootItems.isEmpty {
+                        ProgressView("Updating list…").controlSize(.small).padding(8)
+                    } else if analyzer.canShowMore || analyzer.pageStart > 0 {
                         pagingControls(visibleCount: items.count)
                     }
                 }
@@ -302,7 +311,8 @@ struct DiskAnalysisView: View {
     }
 
     private var cacheReview: some View {
-        let candidates = analyzer.cacheCandidates.filter { !collector.contains(path: $0.path) }
+        let collected = collector.pathSet
+        let candidates = analyzer.cacheCandidates.filter { !collected.containsPathOrAncestor(of: $0.path) }
         return Button {
             review = CollectorReview(files: candidates, isDeletion: false)
         } label: {
@@ -515,18 +525,26 @@ struct DiskAnalysisView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(8)
 
-            CollectorBar(collector: collector, isTargeted: isCollectorTargeted) {
-                review = CollectorReview(files: collector.items, isDeletion: true)
-            }
+            collectorBar
         }
-        .coordinateSpace(.collectorDrop)
-        .onDrop(
-            of: [.fileURL, .collectedFile],
-            delegate: InAppFileDropDelegate(
-                onTargetChange: { isCollectorTargeted = $0 },
-                perform: handleCollectorDrop
+    }
+
+    private func collectorDropArea(_ content: some View) -> some View {
+        content
+            .coordinateSpace(.collectorDrop)
+            .onDrop(
+                of: [.fileURL, .collectedFile],
+                delegate: InAppFileDropDelegate(
+                    onTargetChange: { isCollectorTargeted = $0 },
+                    perform: handleCollectorDrop
+                )
             )
-        )
+    }
+
+    private var collectorBar: some View {
+        CollectorBar(collector: collector, isTargeted: isCollectorTargeted) {
+            review = CollectorReview(files: collector.items, isDeletion: true)
+        }
     }
 
     private func handleCollectorDrop(_ files: [CollectedFile], at location: CGPoint) -> Bool {

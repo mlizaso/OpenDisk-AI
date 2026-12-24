@@ -157,6 +157,20 @@ struct FileTreeTests {
         #expect(base.size(of: FileTree.rootID) == 1_024)
     }
 
+    @Test("a partially read volume marks its mount point only while it is in the scan")
+    func unreadableMountPoint() {
+        var base = FileTree(rootName: "/")
+        let mount = base.addNode(name: "Volume", parent: FileTree.rootID, size: 0, isDirectory: true)
+        var partial = FileTree(rootName: "/Volume")
+        partial.markUnreadable(FileTree.rootID)
+        #expect(!partial.hasUnreadableSubfolders)
+        base.merge(partial, into: mount)
+        #expect(base.isUnreadable(mount) && base.hasUnreadableSubfolders)
+        base.removeChild(named: "Volume", of: FileTree.rootID)
+        base.rollUpDirectorySizes()
+        #expect(!base.hasUnreadableSubfolders)
+    }
+
     @Test("unlinked and mutually-cyclic nodes neither hang nor count")
     func malformedLinksDoNotLoop() {
         var tree = FileTree(rootName: "/")

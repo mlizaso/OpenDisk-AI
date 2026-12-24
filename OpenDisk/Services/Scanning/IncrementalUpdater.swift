@@ -12,6 +12,10 @@ enum IncrementalUpdater {
         metrics: ScanMetrics,
         isCancelled: @escaping @Sendable () -> Bool
     ) async -> Bool {
+        // The selected folder can be replaced on the same device while waiting
+        // for the journal. A rename of its parent may leave no events inside it.
+        guard let root = VolumeAttributes.directoryIdentity(ofPath: rootPath),
+              tree.withLock({ $0.identity(of: FileTree.rootID) }) == root.key else { return false }
         let reader = BulkDirectoryReader()
         let hardLinks = HardLinkPolicy(
             known: tree.withLock { $0.hardLinkKeys }, capturedAt: capturedAt
@@ -19,25 +23,27 @@ enum IncrementalUpdater {
 
         let changed = Set(changes.changedDirectories + changes.subtreesToRescan)
         let retry = tree.withLock { $0.takeUnreadablePaths(rootPath: rootPath) }.filter { !changed.contains($0) }
-        for directoryPath in changes.changedDirectories + retry {
+        let directories = (changes.changedDirectories + retry).map { ($0, false) }
+        let subtrees = changes.subtreesToRescan.map { ($0, true) }
+        var refreshed = Set<String>()
+        for (path, recursive) in directories + subtrees {
             if isCancelled() { return false }
-            let consistent = await updateDirectory(
-                at: directoryPath, rootPath: rootPath,
-                tree: tree, reader: reader, allowedDevices: allowedDevices,
-                hardLinks: hardLinks,
-                metrics: metrics, isCancelled: isCancelled
-            )
-            guard consistent else { return false }
-        }
-
-        for subtreePath in changes.subtreesToRescan {
-            if isCancelled() { return false }
-            let consistent = await rescanSubtree(
-                at: subtreePath, rootPath: rootPath,
-                tree: tree, allowedDevices: allowedDevices,
-                hardLinks: hardLinks,
-                metrics: metrics, isCancelled: isCancelled
-            )
+            guard let target = resolveTarget(at: path, rootPath: rootPath, in: tree) else { continue }
+            let consistent: Bool
+            if recursive && target.path == path {
+                tree.withLock { $0.removeAllChildren(of: target.node) }
+                consistent = await adoptScannedSubtree(
+                    ofPath: path, under: target.node, tree: tree, allowedDevices: allowedDevices,
+                    hardLinks: hardLinks, metrics: metrics, isCancelled: isCancelled
+                )
+            } else {
+                // A batch can contain thousands of paths under one deleted folder.
+                guard refreshed.insert(target.path).inserted else { continue }
+                consistent = await updateDirectory(
+                    at: target.path, node: target.node, tree: tree, reader: reader,
+                    allowedDevices: allowedDevices, hardLinks: hardLinks, metrics: metrics, isCancelled: isCancelled
+                )
+            }
             guard consistent else { return false }
         }
 
@@ -70,18 +76,37 @@ enum IncrementalUpdater {
 
     private static func resolveTarget(
         at path: String, rootPath: String, in tree: borrowing Mutex<FileTree>
-    ) -> FileTree.NodeID? {
-        guard path == rootPath || !VolumeAttributes.isVolumeRoot(path) else { return nil }
-        return tree.withLock { current in
-            guard let id = current.nodeID(forPath: path, rootPath: rootPath),
-                  current.isDirectory(id) else { return nil }
-            return id
+    ) -> (node: FileTree.NodeID, path: String)? {
+        let prefix = rootPath.directoryPrefix
+        guard path == rootPath || path.hasPrefix(prefix) else { return nil }
+        // The journal can mention a directory without its parent. If that
+        // directory is new or gone, refresh the nearest surviving parent so
+        // the cached listing gains or loses the entire branch.
+        var candidate = path
+        while candidate != rootPath && candidate.hasPrefix(prefix) {
+            let id = tree.withLock { current -> FileTree.NodeID? in
+                guard let id = current.nodeID(forPath: candidate, rootPath: rootPath),
+                      current.isDirectory(id) else { return nil }
+                return id
+            }
+            if let id {
+                guard !VolumeAttributes.isVolumeRoot(candidate) else { return nil }
+                var info = stat()
+                if lstat(candidate, &info) == 0 {
+                    if info.st_mode & S_IFMT == S_IFDIR { return (id, candidate) }
+                } else if errno != ENOENT && errno != ENOTDIR {
+                    // Let the reader report permission failures for retry.
+                    return (id, candidate)
+                }
+            }
+            candidate = (candidate as NSString).deletingLastPathComponent
         }
+        return (FileTree.rootID, rootPath)
     }
 
     private static func updateDirectory(
         at path: String,
-        rootPath: String,
+        node: FileTree.NodeID,
         tree: borrowing Mutex<FileTree>,
         reader: BulkDirectoryReader,
         allowedDevices: Set<dev_t>,
@@ -89,8 +114,6 @@ enum IncrementalUpdater {
         metrics: ScanMetrics,
         isCancelled: @escaping @Sendable () -> Bool
     ) async -> Bool {
-        guard let node = resolveTarget(at: path, rootPath: rootPath, in: tree) else { return true }
-
         let outcome = reader.read(directoryAt: path, allowedDevices: allowedDevices)
         if outcome.needsRetry {
             metrics.addUnreadable()
@@ -150,24 +173,6 @@ enum IncrementalUpdater {
             guard consistent else { return false }
         }
         return true
-    }
-
-    private static func rescanSubtree(
-        at path: String,
-        rootPath: String,
-        tree: borrowing Mutex<FileTree>,
-        allowedDevices: Set<dev_t>,
-        hardLinks: HardLinkPolicy,
-        metrics: ScanMetrics,
-        isCancelled: @escaping @Sendable () -> Bool
-    ) async -> Bool {
-        guard let node = resolveTarget(at: path, rootPath: rootPath, in: tree) else { return true }
-        tree.withLock { $0.removeAllChildren(of: node) }
-        return await adoptScannedSubtree(
-            ofPath: path, under: node, tree: tree,
-            allowedDevices: allowedDevices, hardLinks: hardLinks,
-            metrics: metrics, isCancelled: isCancelled
-        )
     }
 
     private static func adoptScannedSubtree(

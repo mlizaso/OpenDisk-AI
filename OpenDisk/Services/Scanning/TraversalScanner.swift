@@ -71,16 +71,16 @@ enum TraversalScanner {
         isCancelled: @escaping @Sendable () -> Bool,
         onPartialTreeAvailable: (@escaping PartialTreeProvider) -> Void = { _ in }
     ) async -> FileTree {
-        guard let rootDevice = VolumeAttributes.deviceID(ofPath: path) else {
+        guard let root = VolumeAttributes.directoryIdentity(ofPath: path) else {
             metrics.addUnreadable()
             var tree = FileTree(rootName: rootName)
             tree.markUnreadable(FileTree.rootID)
             return tree
         }
-        let devices = (allowedDevices ?? []).union([rootDevice])
+        let devices = (allowedDevices ?? []).union([root.device])
         let state = WorkState(maxWorkers: workerCount ?? subtreeWorkerCount)
 
-        let tree = Mutex(FileTree(rootName: rootName))
+        let tree = Mutex(FileTree(rootName: rootName, rootIdentity: root.key))
         onPartialTreeAvailable { tree.withLock { $0 } }
         let seenMultiLinkFiles = Mutex(Set<FileTree.HardLinkKey>())
 

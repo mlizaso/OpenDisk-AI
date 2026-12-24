@@ -15,14 +15,13 @@ struct DiskAnalysisView: View {
     @State private var currentPath: String
     @State private var breadcrumbs: [String] = []
     @State private var hasAccess: Bool?
-    @State private var searchText = ""
+    @State private var search = DiskSearch()
     @State private var searchPresented = false
     @State private var isShowingUnmountConfirmation = false
     @State private var selectedPaths = Set<String>()
     @State private var selectionAnchor: String?
     @State private var quickLookURL: URL?
     @State private var quickLookKeyMonitor: Any?
-    @State private var searchScope: SearchScope = .all
     @State private var review: CollectorReview?
     private let totalUsedDiskSpace: Int64
     @State private var volumeCapacity: VolumeCapacity?
@@ -68,11 +67,20 @@ struct DiskAnalysisView: View {
             )
 
             if analyzer.unreadableDirectories > 0 {
-                Label("Some folders couldn’t be fully read. Disk usage may be incomplete.",
-                      systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
+                HStack {
+                    Label("Some folders couldn’t be fully read. Disk usage may be incomplete.",
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                    if analyzer.hasUnreadableSubfolders {
+                        Button("Show Folders") {
+                            search = DiskSearch(scope: .incomplete, browse: true)
+                            clearSelection()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .font(.callout)
+                .padding(.vertical, 6)
             }
 
             if analyzer.showsResults {
@@ -144,6 +152,14 @@ struct DiskAnalysisView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
+                Button("Largest Files", systemImage: "doc.text.magnifyingglass") {
+                    search = DiskSearch(scope: .files, currentFolderOnly: analyzer.canSearchCurrentFolder, browse: true)
+                    clearSelection()
+                }
+                .help("Show the largest files in this folder and its subfolders")
+                .disabled(analyzer.needsFullDiskAccess)
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
                 .keyboardShortcut("r", modifiers: .command)
                 .help("Rescan the current folder")
@@ -175,18 +191,14 @@ struct DiskAnalysisView: View {
             }
         }
         .searchable(
-            text: $searchText,
+            text: $search.query,
             isPresented: $searchPresented,
             placement: .toolbar,
-            prompt: "Search scanned files and folders"
+            prompt: "Search by name or paste a path"
         )
-        .onChange(of: searchText) {
-            analyzer.updateSearch(query: searchText, scope: searchScope)
+        .onChange(of: search) {
+            analyzer.updateSearch(search)
             if isSearchActive || analyzer.revealedFilePath == nil { clearSelection() }
-        }
-        .onChange(of: searchScope) {
-            analyzer.updateSearch(query: searchText, scope: searchScope)
-            clearSelection()
         }
         .onChange(of: collector.pathSet, initial: true) { _, paths in
             analyzer.updateSearchExclusions(paths)
@@ -235,7 +247,12 @@ struct DiskAnalysisView: View {
     }
 
     private var isSearchActive: Bool {
-        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        search.isActive
+    }
+
+    private func closeSearch() {
+        searchPresented = false
+        search = DiskSearch()
     }
 
     private var visibleItems: [FolderItem] {
@@ -263,13 +280,15 @@ struct DiskAnalysisView: View {
         Group {
             if isSearchActive {
                 SearchResultsView(
-                    scope: $searchScope,
+                    search: $search,
+                    currentFolder: analyzer.canSearchCurrentFolder ? currentPath : nil,
+                    hasUnreadableSubfolders: analyzer.hasUnreadableSubfolders,
                     items: items,
                     resultsVersion: analyzer.searchResultsVersion,
                     totalMatches: analyzer.searchTotalMatches,
                     isRunning: analyzer.isSearchRunning,
                     resultsArePartial: analyzer.searchResultsArePartial,
-                    query: searchText,
+                    onClose: closeSearch,
                     selectedPaths: selectedPaths,
                     selectionFiles: selectionFiles(in: items),
                     onQuickLook: quickLook,
@@ -499,8 +518,7 @@ struct DiskAnalysisView: View {
             }
             currentPath = destination
         }
-        searchPresented = false
-        searchText = ""
+        closeSearch()
         if !item.isDirectory {
             selectedPaths = [item.path]
             selectionAnchor = item.path
@@ -652,6 +670,7 @@ struct DiskAnalysisView: View {
     }
 
     private func showContents(of path: String) -> Bool {
+        if search.isActive { closeSearch() }
         if analyzer.navigateToPath(path) { return true }
         guard !analyzer.isScanning, !path.hasPrefix("::") else { return false }
         Task { await analyzer.scanDirectory(path) }

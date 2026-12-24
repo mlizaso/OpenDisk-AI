@@ -13,13 +13,16 @@ enum ScanCache {
         let header: Header
     }
 
-    private static let formatVersion: UInt32 = 3
+    // Older trees lack the scan root's file ID. Skip journal replay for them.
+    private static let formatVersion: UInt32 = 4
 
     static func load(forRoot rootPath: String) -> Entry? {
         guard let url = cacheFileURL(forRoot: rootPath),
               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               let parsed = parseHeader(data, forRoot: rootPath),
-              let tree = FileTree(serializedData: data[parsed.treeStart...]) else {
+              let tree = FileTree(serializedData: data[parsed.treeStart...]),
+              let root = VolumeAttributes.directoryIdentity(ofPath: rootPath),
+              tree.identity(of: FileTree.rootID) == root.key else {
             return nil
         }
         return Entry(tree: tree, header: parsed.header)

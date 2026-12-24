@@ -27,4 +27,10 @@ enum VolumeAttributes {
         guard stat(path, &info) == 0 else { return nil }
         return info.st_dev
     }
+
+    static func directoryIdentity(ofPath path: String) -> (device: dev_t, key: FileTree.HardLinkKey)? {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return (info.st_dev, FileTree.HardLinkKey(device: info.st_dev, fileID: info.st_ino))
+    }
 }

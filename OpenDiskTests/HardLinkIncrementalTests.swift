@@ -145,6 +145,25 @@ struct HardLinkIncrementalTests {
         }
     }
 
+    @Test("a replaced scan root invalidates its cache even without journal events")
+    func replacementRoot() async throws {
+        try await withTemporaryTree { fixture in
+            let root = fixture.appendingPathComponent("root")
+            try makeDirectory(root)
+            try writeFile(root.appendingPathComponent("old.txt"), bytes: 4096)
+            let initial = await scan(root)
+            let cached = try #require(FileTree(serializedData: initial.serializedData()))
+            let unchanged = try await applyChanges(to: cached, root: root)
+            #expect(unchanged.applied)
+
+            try fileManager.moveItem(at: root, to: fixture.appendingPathComponent("previous"))
+            try makeDirectory(root)
+            try writeFile(root.appendingPathComponent("replacement.txt"), bytes: 8192)
+            let replaced = try await applyChanges(to: cached, root: root)
+            #expect(!replaced.applied)
+        }
+    }
+
     @Test("a parent-only refresh detects a replacement directory with the same name")
     func replacementDirectory() async throws {
         try await withTemporaryTree { fixture in
@@ -177,6 +196,36 @@ struct HardLinkIncrementalTests {
             let keptID = try #require(result.nodeID(forPath: sibling.path, rootPath: root.path))
             #expect(result.identity(of: keptID) == siblingKey)
             #expect(total(result) == total(full))
+        }
+    }
+
+    @Test("a journal event for only a new or removed child reconciles its missing branch",
+          arguments: [false, true])
+    func childOnlyEvent(subtree: Bool) async throws {
+        try await withTemporaryTree { root in
+            let parent = root.appendingPathComponent("kept")
+            try makeDirectory(parent)
+            try writeFile(parent.appendingPathComponent("keep.txt"), bytes: 4096)
+            let initial = await scan(root)
+            let branch = parent.appendingPathComponent("new")
+            let nested = branch.appendingPathComponent("nested")
+            try makeDirectory(nested)
+            let file = nested.appendingPathComponent("added.bin")
+            try writeFile(file, bytes: 8192)
+            let changed = subtree ? [] : [nested]
+            let subtrees = subtree ? [nested] : []
+            let added = try await applyChanges(changedDirectories: changed, subtreesToRescan: subtrees,
+                                               to: initial, root: root)
+            #expect(added.applied)
+            #expect(added.tree.nodeID(forPath: file.path, rootPath: root.path) != nil)
+            let full = await scan(root)
+            #expect(total(added.tree) == total(full))
+            try fileManager.removeItem(at: branch)
+            let removed = try await applyChanges(changedDirectories: changed, subtreesToRescan: subtrees,
+                                                 to: full, root: root)
+            #expect(removed.applied)
+            #expect(removed.tree.nodeID(forPath: branch.path, rootPath: root.path) == nil)
+            #expect(total(removed.tree) == total(initial))
         }
     }
 

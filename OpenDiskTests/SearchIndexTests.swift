@@ -59,6 +59,73 @@ struct SearchIndexTests {
         #expect(results.items.map(\.name) == ["report-old.PDF"])
     }
 
+    @Test("pasted paths with spaces resolve only inside the active scan and filters")
+    func pastedPaths() async {
+        let index = SearchIndex(tree: makeTree())
+        let docs = "/Volumes/T/Documents"
+        let report = docs + "/Report Final.pdf"
+        let result = await index.search(query: report, scope: .files, within: docs)
+        #expect(result.items.map(\.path) == [report])
+        let folder = await index.search(query: docs + "/", scope: .folders)
+        #expect(folder.items.map(\.path) == [docs])
+        for query in [docs, "/Volumes/T-old/Documents/Report Final.pdf", report + ".bak", "/Volumes/T"] {
+            #expect(await index.search(query: query, scope: .files).totalMatches == 0)
+        }
+        #expect(await index.search(query: report, scope: .all, excluding: [docs]).items.isEmpty)
+        #expect(await index.search(query: report, scope: .files, within: docs + "/drafts").items.isEmpty)
+        #expect(await index.search(query: report, scope: .files, minimumSize: 901).items.isEmpty)
+    }
+
+    @Test("largest files includes extensionless names and combines size, scope and name filters")
+    func browseLargest() async {
+        var tree = makeTree()
+        tree.addNode(name: "README", parent: FileTree.rootID, size: 1_500, isDirectory: false)
+        let index = SearchIndex(tree: tree)
+        let files = await index.search(query: "", scope: .files, minimumSize: 900, browse: true)
+        #expect(files.totalMatches == 3)
+        #expect(files.items.map(\.name) == ["movie.mov", "README", "Report Final.pdf"])
+        let folders = await index.search(query: "  ", scope: .folders, minimumSize: 301, browse: true)
+        #expect(folders.items.map(\.name) == ["Documents"])
+        let named = await index.search(query: "report pdf", scope: .files, minimumSize: 301, browse: true)
+        #expect(named.items.map(\.name) == ["Report Final.pdf"])
+        let blank = await index.search(query: "  ", scope: .files, minimumSize: 900)
+        #expect(blank.totalMatches == 0)
+    }
+
+    @Test("folder and Collector filters apply before limiting the largest results")
+    func browseWithinFolder() async {
+        let root = "/Volumes/Test"
+        var tree = FileTree(rootName: root)
+        let folder = tree.addNode(name: "Downloads", parent: FileTree.rootID, size: 0, isDirectory: true)
+        let queued = tree.addNode(name: "Queued", parent: folder, size: 0, isDirectory: true)
+        let kept = tree.addNode(name: "Kept", parent: folder, size: 0, isDirectory: true)
+        let sibling = tree.addNode(name: "Downloads-old", parent: FileTree.rootID, size: 0, isDirectory: true)
+        for i in 0...SearchIndex.resultLimit {
+            tree.addNode(name: "file-\(i)", parent: queued, size: 20_000, isDirectory: false)
+            tree.addNode(name: "file-\(i)", parent: sibling, size: 30_000, isDirectory: false)
+        }
+        tree.addNode(name: "file-root", parent: FileTree.rootID, size: 40_000, isDirectory: false)
+        tree.addNode(name: "file-small", parent: folder, size: 1_000, isDirectory: false)
+        tree.addNode(name: "file-large", parent: kept, size: 2_000, isDirectory: false)
+        tree.rollUpDirectorySizes()
+        let index = SearchIndex(tree: tree)
+        let path = root + "/Downloads"
+        let results = await index.search(query: "", scope: .all, excluding: [path + "/Queued"],
+                                         within: path, browse: true)
+        #expect(results.totalMatches == 3)
+        #expect(Set(results.items.map(\.name)) == ["Kept", "file-large", "file-small"])
+        let named = await index.search(query: "file", scope: .files, excluding: [path + "/Queued"],
+                                       within: path, minimumSize: 2_000)
+        #expect(named.items.map(\.path) == [path + "/Kept/file-large"])
+        let hidden = await index.search(query: "", scope: .files, excluding: [path],
+                                        within: path + "/Kept", browse: true)
+        #expect(hidden.totalMatches == 0)
+        for missing in [path + "/unknown", path + "/file-small", "/Volumes/Other"] {
+            let unavailable = await index.search(query: "file", scope: .files, within: missing)
+            #expect(unavailable.items.isEmpty)
+        }
+    }
+
     @Test("decomposed (NFD) names match precomposed (NFC) queries")
     func unicodeNormalization() async {
         var tree = FileTree(rootName: "/")

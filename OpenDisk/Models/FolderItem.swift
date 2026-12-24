@@ -9,6 +9,7 @@ struct FolderItem: Identifiable, Hashable, Sendable {
     let isDirectory: Bool
     let itemCount: Int
     var sizeIsKnown: Bool = true
+    var isIncomplete: Bool = false
 
     var formattedSize: String {
         ByteFormatter.formatFileSize(size)

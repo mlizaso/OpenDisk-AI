@@ -4,7 +4,20 @@ enum SearchScope: String, CaseIterable, Identifiable, Sendable {
     case all = "All"
     case folders = "Folders"
     case files = "Files"
+    case incomplete = "Incomplete"
     var id: String { rawValue }
+}
+
+struct DiskSearch: Equatable, Sendable {
+    var query = ""
+    var scope: SearchScope = .all
+    var minimumSize: Int64 = 0
+    var currentFolderOnly = false
+    var browse = false
+
+    var isActive: Bool {
+        browse || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 struct SearchIndex: Sendable {
@@ -115,29 +128,44 @@ struct SearchIndex: Sendable {
         let matched: Int
     }
 
-    func search(query: String, scope: SearchScope, excluding paths: Set<String> = []) async -> Results {
-        var tokens = Self.fold(query)
-            .split(whereSeparator: \.isWhitespace)
-            .map { Array($0.utf8) }
-        guard !tokens.isEmpty, tree.nodeCount > 1 else { return .empty }
-        tokens.sort { $0.count > $1.count }
-        let primary = tokens[0]
-        let secondary = Array(tokens.dropFirst())
-        // Refresh can move the scan root inside a previously collected folder.
-        let root = tree.name(of: FileTree.rootID).directoryPrefix
-        if paths.contains(where: { root.hasPrefix($0.directoryPrefix) }) { return .empty }
+    func search(query: String, scope: SearchScope, excluding paths: Set<String> = [],
+                within folder: String? = nil, minimumSize: Int64 = 0, browse: Bool = false) async -> Results {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard browse || !query.isEmpty, tree.nodeCount > 1, !query.utf8.contains(0) else { return .empty }
+        let root = tree.name(of: FileTree.rootID)
+        let searchPath = folder ?? root
+        let prefix = searchPath.directoryPrefix
+        guard let searchRoot = tree.nodeID(forPath: searchPath, rootPath: root), tree.isDirectory(searchRoot),
+              !paths.contains(where: { prefix.hasPrefix($0.directoryPrefix) }) else { return .empty }
         let excludedNames = Set(paths.map { ($0 as NSString).lastPathComponent })
         let excludedPaths = Set(paths.map(\.directoryPrefix))
 
-        let count = tree.nodeCount
+        let candidates: Range<Int>
+        let tokens: [[UInt8]]
+        if query.hasPrefix("/") || query.hasPrefix("~/") {
+            // Copy Path can include spaces. Resolve the exact name in this
+            // snapshot, then apply the same scope and Collector checks as usual.
+            let path = query.hasPrefix("~/") ? UserHome.path + query.dropFirst() : query
+            guard let id = tree.nodeID(forPath: path, rootPath: root) else { return .empty }
+            candidates = Int(id)..<(Int(id) + 1)
+            tokens = []
+        } else {
+            candidates = 0..<tree.nodeCount
+            tokens = Self.fold(query).split(whereSeparator: \.isWhitespace)
+                .map { Array($0.utf8) }.sorted { $0.count > $1.count }
+        }
+        let primary = tokens.first ?? []
+        let secondary = Array(tokens.dropFirst())
         let chunkSize = 262_144
-        let chunkCount = (count + chunkSize - 1) / chunkSize
+        let chunkCount = (candidates.count + chunkSize - 1) / chunkSize
 
         let (heap, total) = await withTaskGroup(of: ChunkResult?.self) { group in
             for chunk in 0..<chunkCount {
-                let names = (chunk * chunkSize)..<min(count, (chunk + 1) * chunkSize)
+                let start = candidates.lowerBound + chunk * chunkSize
+                let names = start..<min(candidates.upperBound, start + chunkSize)
                 group.addTask {
                     sweep(names: names, primary: primary, secondary: secondary, scope: scope,
+                          searchRoot: searchRoot, minimumSize: minimumSize,
                           excludedNames: excludedNames, excludedPaths: excludedPaths)
                 }
             }
@@ -165,7 +193,8 @@ struct SearchIndex: Sendable {
                 path: tree.path(of: entry.id),
                 size: entry.size,
                 isDirectory: tree.isDirectory(entry.id),
-                itemCount: tree.isDirectory(entry.id) ? tree.childCount(of: entry.id) : 0
+                itemCount: tree.isDirectory(entry.id) ? tree.childCount(of: entry.id) : 0,
+                isIncomplete: tree.isUnreadable(entry.id)
             )
         }
         return Results(items: items, totalMatches: total)
@@ -173,6 +202,7 @@ struct SearchIndex: Sendable {
 
     private func sweep(
         names: Range<Int>, primary: [UInt8], secondary: [[UInt8]], scope: SearchScope,
+        searchRoot: FileTree.NodeID, minimumSize: Int64,
         excludedNames: Set<String>, excludedPaths: Set<String>
     ) -> ChunkResult? {
         var heap = MinSizeHeap(capacity: Self.resultLimit)
@@ -181,7 +211,7 @@ struct SearchIndex: Sendable {
         // Siblings usually arrive together. Reuse their ancestor check and only
         // materialize paths for names that could be in the Collector.
         var lastParent = FileTree.rootID
-        var parentExcluded = false
+        var parentExcluded = searchRoot != FileTree.rootID
         func excluded(_ id: FileTree.NodeID) -> Bool {
             excludedNames.contains(tree.name(of: id)) && excludedPaths.contains(tree.path(of: id).directoryPrefix)
         }
@@ -192,8 +222,7 @@ struct SearchIndex: Sendable {
                     sizes.withUnsafeBufferPointer { size in
                         directoryFlags.withUnsafeBufferPointer { isDir in
                             primary.withUnsafeBufferPointer { needleBuffer in
-                        guard let base = blobBuffer.baseAddress,
-                              let needle = needleBuffer.baseAddress else { return }
+                        guard let base = blobBuffer.baseAddress else { return }
                         let needleLength = needleBuffer.count
                         var nameIndex = names.lowerBound
                         var cursor = offset[names.lowerBound]
@@ -203,12 +232,16 @@ struct SearchIndex: Sendable {
                         var heapMin = Int64.min
 
                         while cursor < end {
-                            guard let found = memmem(
-                                base + cursor, end - cursor, needle, needleLength
-                            ) else { break }
-                            let position = UnsafeRawPointer(found) - UnsafeRawPointer(base)
-                            while offset[nameIndex + 1] <= position { nameIndex += 1 }
+                            if needleLength > 0, let needle = needleBuffer.baseAddress {
+                                guard let found = memmem(
+                                    base + cursor, end - cursor, needle, needleLength
+                                ) else { break }
+                                let position = UnsafeRawPointer(found) - UnsafeRawPointer(base)
+                                while offset[nameIndex + 1] <= position { nameIndex += 1 }
+                            }
+                            let index = nameIndex
                             cursor = offset[nameIndex + 1]
+                            nameIndex += 1
 
                             hits += 1
                             if hits & 0x0FFF == 0 && Task.isCancelled {
@@ -216,8 +249,7 @@ struct SearchIndex: Sendable {
                                 return
                             }
 
-                            let index = nameIndex
-                            if index == 0 || !reach[index] { continue }
+                            if index == 0 || !reach[index] || size[index] < minimumSize { continue }
                             switch scope {
                             case .all:
                                 break
@@ -225,6 +257,8 @@ struct SearchIndex: Sendable {
                                 if !isDir[index] { continue }
                             case .files:
                                 if isDir[index] { continue }
+                            case .incomplete:
+                                if !isDir[index] || !tree.isUnreadable(FileTree.NodeID(index)) { continue }
                             }
                             if !secondary.isEmpty {
                                 let start = offset[index]
@@ -241,17 +275,18 @@ struct SearchIndex: Sendable {
                                 if !matchesAll { continue }
                             }
                             let id = FileTree.NodeID(index)
-                            if !excludedNames.isEmpty {
+                            if searchRoot != FileTree.rootID || !excludedNames.isEmpty {
                                 let parent = tree.parent(of: id)
                                 if parent != lastParent {
                                     lastParent = parent
                                     var ancestor = parent
                                     var remaining = tree.nodeCount
-                                    while ancestor > FileTree.rootID && remaining > 0 && !excluded(ancestor) {
+                                    while ancestor > FileTree.rootID && ancestor != searchRoot &&
+                                            remaining > 0 && !excluded(ancestor) {
                                         remaining -= 1
                                         ancestor = tree.parent(of: ancestor)
                                     }
-                                    parentExcluded = ancestor != FileTree.rootID
+                                    parentExcluded = ancestor != searchRoot
                                 }
                                 if parentExcluded || excluded(id) { continue }
                             }

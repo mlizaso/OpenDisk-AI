@@ -41,8 +41,11 @@ final class DiskAnalyzer {
     private(set) var searchResultsArePartial = false
 
     var showsResults: Bool {
-        isOrdering || !rootItems.isEmpty || (scanResult != nil && !searchQuery.isEmpty)
+        isOrdering || !rootItems.isEmpty || (scanResult != nil && search.isActive)
     }
+
+    var canSearchCurrentFolder: Bool { currentPath != scanRootPath }
+    var hasUnreadableSubfolders: Bool { scanResult?.tree.hasUnreadableSubfolders == true }
 
     var currentFolderIsIncomplete: Bool {
         guard let node = nodeID(forPath: currentPath) else { return false }
@@ -51,6 +54,7 @@ final class DiskAnalyzer {
 
     private let scanner: any DiskScanning
     private let hasFullDiskAccess: () -> Bool
+    private let preview: @Sendable (String) async -> [FolderItem]
     private var scanResult: ScanResult?
     private var resultIsPartial = false
     private var scanRootPath = ""
@@ -62,16 +66,17 @@ final class DiskAnalyzer {
     private var searchIndexIsPartial = false
     private var indexedPartialSequence = 0
     private var searchIndexBuildTask: Task<Void, Never>?
-    private var searchQuery = ""
-    private var searchScope: SearchScope = .all
+    private var search = DiskSearch()
     private var searchExclusions = Set<String>()
     private var searchSequence = 0
     private var searchTask: Task<Void, Never>?
 
     init(scanner: any DiskScanning = ScanEngine(),
-         hasFullDiskAccess: @escaping () -> Bool = { FullDiskAccess.isGranted }) {
+         hasFullDiskAccess: @escaping () -> Bool = { FullDiskAccess.isGranted },
+         preview: @escaping @Sendable (String) async -> [FolderItem] = DiskAnalyzer.skeletonItems) {
         self.scanner = scanner
         self.hasFullDiskAccess = hasFullDiskAccess
+        self.preview = preview
     }
 
     func scanDirectory(_ path: String) async {
@@ -114,7 +119,7 @@ final class DiskAnalyzer {
         searchResults = []
         searchResultsArePartial = false
         searchTotalMatches = 0
-        isSearchRunning = isScanning && !searchQuery.isEmpty
+        isSearchRunning = isScanning && search.isActive
         // A denial must also invalidate the last tree and any in-flight search.
         guard !needsFullDiskAccess else {
             scanStartDate = nil
@@ -123,8 +128,8 @@ final class DiskAnalyzer {
         let startDate = Date()
         scanStartDate = startDate
 
-        Task { [weak self] in
-            let items = await Self.skeletonItems(forRoot: path)
+        Task { [weak self, preview] in
+            let items = await preview(path)
             guard let self, self.generation == generation, self.isScanning,
                   self.scanResult == nil else { return }
             self.rootItems = items
@@ -213,7 +218,7 @@ final class DiskAnalyzer {
             scanResult = ScanResult(rootPath: scanRootPath, tree: partial.tree)
             resultIsPartial = true
             refreshDisplayedItems()
-            if !searchQuery.isEmpty { rebuildSearchIndex() }
+            if search.isActive { rebuildSearchIndex() }
         }
     }
 
@@ -397,22 +402,24 @@ final class DiskAnalyzer {
     }
 
     func updateSearch(query: String, scope: SearchScope) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed != searchQuery || scope != searchScope {
+        updateSearch(DiskSearch(query: query, scope: scope))
+    }
+
+    func updateSearch(_ request: DiskSearch) {
+        if request != search {
             searchResults = []
             searchTotalMatches = 0
             searchResultsArePartial = false
         }
-        if !trimmed.isEmpty { revealedFilePath = nil }
-        searchQuery = trimmed
-        searchScope = scope
+        if request.isActive { revealedFilePath = nil }
+        search = request
         runActiveSearch()
     }
 
     func updateSearchExclusions(_ paths: Set<String>) {
         guard searchExclusions != paths else { return }
         searchExclusions = paths
-        guard !searchQuery.isEmpty else { return }
+        guard search.isActive else { return }
         runActiveSearch()
     }
 
@@ -422,7 +429,7 @@ final class DiskAnalyzer {
         searchTask?.cancel()
         searchTask = nil
 
-        guard !needsFullDiskAccess, !searchQuery.isEmpty else {
+        guard !needsFullDiskAccess, search.isActive else {
             searchResults = []
             searchTotalMatches = 0
             searchResultsVersion += 1
@@ -438,12 +445,13 @@ final class DiskAnalyzer {
         }
 
         isSearchRunning = true
-        let query = searchQuery
-        let scope = searchScope
+        let request = search
+        let folder = request.currentFolderOnly ? currentPath : nil
         let exclusions = searchExclusions
         let fromPartial = searchIndexIsPartial
         searchTask = Task { [weak self] in
-            let results = await index.search(query: query, scope: scope, excluding: exclusions)
+            let results = await index.search(query: request.query, scope: request.scope, excluding: exclusions,
+                                             within: folder, minimumSize: request.minimumSize, browse: request.browse)
             guard let self, !Task.isCancelled, self.searchSequence == sequence else { return }
             self.searchResults = results.items
             self.searchTotalMatches = results.totalMatches
@@ -495,7 +503,8 @@ final class DiskAnalyzer {
             let name = tree.name(of: child)
             return FolderItem(
                 name: name, path: prefix + name, size: tree.size(of: child),
-                isDirectory: tree.isDirectory(child), itemCount: tree.childCount(of: child)
+                isDirectory: tree.isDirectory(child), itemCount: tree.childCount(of: child),
+                isIncomplete: tree.isUnreadable(child)
             )
         }
     }

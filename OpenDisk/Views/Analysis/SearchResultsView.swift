@@ -1,13 +1,15 @@
 import SwiftUI
 
 struct SearchResultsView: View {
-    @Binding var scope: SearchScope
+    @Binding var search: DiskSearch
+    let currentFolder: String?
+    let hasUnreadableSubfolders: Bool
     let items: [FolderItem]
     let resultsVersion: Int
     let totalMatches: Int
     let isRunning: Bool
     let resultsArePartial: Bool
-    let query: String
+    let onClose: () -> Void
     var selectedPaths: Set<String> = []
     var selectionFiles: [CollectedFile] = []
     var onQuickLook: ((FolderItem) -> Void)? = nil
@@ -15,14 +17,39 @@ struct SearchResultsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Search scope", selection: $scope) {
+            Picker("Search scope", selection: $search.scope) {
                 ForEach(SearchScope.allCases) { scope in
-                    Text(scope.rawValue).tag(scope)
+                    if scope != .incomplete || hasUnreadableSubfolders || search.scope == .incomplete {
+                        Text(scope.rawValue).tag(scope)
+                    }
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(8)
+            HStack(spacing: 8) {
+                if let currentFolder {
+                    Picker("Location", selection: $search.currentFolderOnly) {
+                        Text("Entire scan").tag(false)
+                        Text("This folder").tag(true)
+                    }
+                    .labelsHidden()
+                    .help("This folder includes all subfolders of \(currentFolder)")
+                }
+                Picker("Minimum size", selection: $search.minimumSize) {
+                    Text("Any size").tag(Int64(0))
+                    ForEach([10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000] as [Int64], id: \.self) { size in
+                        Text("\(ByteFormatter.formatFileSize(size))+").tag(size)
+                    }
+                }
+                .labelsHidden()
+                .help("Minimum size on disk")
+                Spacer(minLength: 0)
+                Button("Done", action: onClose)
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
             if !items.isEmpty {
                 header
                 Divider()
@@ -36,7 +63,8 @@ struct SearchResultsView: View {
                 ContentUnavailableView("No matches yet", systemImage: "magnifyingglass",
                     description: Text("The scan is still running. New matches will appear here."))
             } else if items.isEmpty {
-                ContentUnavailableView.search(text: query)
+                ContentUnavailableView("No matches", systemImage: "magnifyingglass",
+                    description: Text("Try a different name, size or location."))
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {

@@ -47,6 +47,12 @@ struct FolderRowView: View {
     private var row: some View {
         HStack(spacing: 10) {
             icon
+            if item.isIncomplete {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .help("This folder couldn’t be fully read. Its size may be incomplete.")
+                    .accessibilityLabel("Folder couldn’t be fully read")
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
@@ -80,7 +86,11 @@ struct FolderRowView: View {
             }
 
             Group {
-                if item.sizeIsKnown {
+                if item.isIncomplete {
+                    Text(item.size > 0 ? "≥ \(item.formattedSize)" : "Unknown")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else if item.sizeIsKnown {
                     Text(item.formattedSize)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)

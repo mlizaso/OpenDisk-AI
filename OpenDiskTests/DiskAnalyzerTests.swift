@@ -44,6 +44,12 @@ private final class GatedScanner: DiskScanning, Sendable {
 @Suite("DiskAnalyzer")
 @MainActor
 struct DiskAnalyzerTests {
+    // A synthetic scanner must not list the user's real home or mounted
+    // volumes while preparing its initial preview.
+    private func makeAnalyzer(scanner: any DiskScanning) -> DiskAnalyzer {
+        DiskAnalyzer(scanner: scanner, hasFullDiskAccess: { false }, preview: { _ in [] })
+    }
+
     @Test("A saved folder bookmark must resolve to the selected scan root")
     func savedFolderGrant() throws {
         let fm = FileManager.default
@@ -79,7 +85,7 @@ struct DiskAnalyzerTests {
 
     @Test("shows scan results sorted largest-first, hiding sub-1KB noise")
     func scanPopulatesSortedItems() async {
-        let analyzer = DiskAnalyzer(
+        let analyzer = makeAnalyzer(
             scanner: FakeScanner(result: Self.makeResult(rootPath: "/Volumes/Test"))
         )
         await analyzer.scanDirectory("/Volumes/Test")
@@ -109,7 +115,7 @@ struct DiskAnalyzerTests {
                          size: 2_000 + Int64(index), isDirectory: false)
         }
         tree.rollUpDirectorySizes()
-        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
         await analyzer.scanDirectory(root)
         #expect(analyzer.navigateToPath(root + "/Folder"))
         #expect(analyzer.rootItems.first?.name == "part-249")
@@ -145,7 +151,7 @@ struct DiskAnalyzerTests {
                          size: Int64(5_000 - index), isDirectory: false)
         }
         tree.rollUpDirectorySizes()
-        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
         await analyzer.scanDirectory(root)
         #expect(analyzer.folderItemCount == 5_001)
         #expect(analyzer.rootItems.count == 100)
@@ -180,7 +186,7 @@ struct DiskAnalyzerTests {
             return tree
         }
         let scanner = GatedScanner(partial: tree(250), final: ScanResult(rootPath: root, tree: tree(360)))
-        let analyzer = DiskAnalyzer(scanner: scanner)
+        let analyzer = makeAnalyzer(scanner: scanner)
         async let scan: Void = analyzer.scanDirectory(root)
         await waitUntil { analyzer.folderItemCount == 250 }
         analyzer.showMore()
@@ -206,7 +212,7 @@ struct DiskAnalyzerTests {
         }
         tree.addNode(name: "needle.txt", parent: folder, size: 0, isDirectory: false)
         tree.rollUpDirectorySizes()
-        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
         await analyzer.scanDirectory(root)
         analyzer.updateSearch(query: "needle", scope: .folders)
         await waitUntil { !analyzer.isSearchRunning }
@@ -240,7 +246,7 @@ struct DiskAnalyzerTests {
         let hub = tree.addNode(name: "hub", parent: models, size: 0, isDirectory: true)
         tree.addNode(name: "model", parent: hub, size: 42_000, isDirectory: false)
         tree.rollUpDirectorySizes()
-        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
         await analyzer.scanDirectory(root)
         #expect(analyzer.rootItems.map(\.name) == ["huggingface"])
         #expect(analyzer.folderItemCount == 1)
@@ -253,7 +259,7 @@ struct DiskAnalyzerTests {
 
     @Test("navigates into a directory and back from the completed tree")
     func navigationServesTreeSlices() async {
-        let analyzer = DiskAnalyzer(
+        let analyzer = makeAnalyzer(
             scanner: FakeScanner(result: Self.makeResult(rootPath: "/Volumes/Test"))
         )
         await analyzer.scanDirectory("/Volumes/Test")
@@ -271,7 +277,7 @@ struct DiskAnalyzerTests {
         let path = "/Volumes/Test"
         let scanner = GatedScanner(partial: Self.makeResult(rootPath: path).tree,
                                    final: Self.makeResult(rootPath: path))
-        let analyzer = DiskAnalyzer(scanner: scanner, hasFullDiskAccess: { false })
+        let analyzer = makeAnalyzer(scanner: scanner)
         async let first: Void = analyzer.scanDirectory(path)
         await waitUntil { !analyzer.rootItems.isEmpty }
         analyzer.updateSearch(query: "report", scope: .all)
@@ -300,9 +306,17 @@ struct DiskAnalyzerTests {
         let locked = tree.addNode(name: "Locked", parent: FileTree.rootID, size: 0, isDirectory: true)
         tree.markUnreadable(locked)
         let result = ScanResult(rootPath: path, tree: tree, unreadableDirectories: 1)
-        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: result))
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: result))
         await analyzer.scanDirectory(path)
         #expect(analyzer.showsResults && analyzer.unreadableDirectories == 1)
+        #expect(analyzer.hasUnreadableSubfolders)
+        analyzer.updateSearch(DiskSearch(scope: .incomplete, browse: true))
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.map(\.name) == ["Locked"])
+        #expect(analyzer.searchResults.first?.isIncomplete == true)
+        analyzer.updateSearch(DiskSearch())
+        analyzer.showAll()
+        #expect(analyzer.rootItems.filter(\.isIncomplete).map(\.name) == ["Locked"])
         #expect(analyzer.navigateToPath(path + "/Locked"))
         #expect(analyzer.currentFolderIsIncomplete)
         #expect(analyzer.navigateToPath(path + "/Empty"))
@@ -317,7 +331,7 @@ struct DiskAnalyzerTests {
 
     @Test("ignores navigation to paths outside the scanned tree")
     func navigationOutsideTreeIsIgnored() async {
-        let analyzer = DiskAnalyzer(
+        let analyzer = makeAnalyzer(
             scanner: FakeScanner(result: Self.makeResult(rootPath: "/Volumes/Test"))
         )
         await analyzer.scanDirectory("/Volumes/Test")
@@ -337,7 +351,7 @@ struct DiskAnalyzerTests {
         let scanner = GatedScanner(
             partial: partial, final: Self.makeResult(rootPath: "/Volumes/Test")
         )
-        let analyzer = DiskAnalyzer(scanner: scanner)
+        let analyzer = makeAnalyzer(scanner: scanner)
 
         async let scanCompleted: Void = analyzer.scanDirectory("/Volumes/Test")
         await waitUntil { !analyzer.rootItems.isEmpty }
@@ -386,7 +400,7 @@ struct DiskAnalyzerTests {
 
     @Test("search finds entries anywhere in the finished tree")
     func searchFindsNestedEntries() async {
-        let analyzer = DiskAnalyzer(
+        let analyzer = makeAnalyzer(
             scanner: FakeScanner(result: Self.makeResult(rootPath: "/Volumes/Test"))
         )
         await analyzer.scanDirectory("/Volumes/Test")
@@ -417,7 +431,7 @@ struct DiskAnalyzerTests {
         let scanner = GatedScanner(
             partial: partial, final: Self.makeResult(rootPath: "/Volumes/Test")
         )
-        let analyzer = DiskAnalyzer(scanner: scanner)
+        let analyzer = makeAnalyzer(scanner: scanner)
 
         async let scanCompleted: Void = analyzer.scanDirectory("/Volumes/Test")
         await waitUntil { !analyzer.rootItems.isEmpty }
@@ -439,6 +453,48 @@ struct DiskAnalyzerTests {
         #expect(analyzer.searchResultsArePartial == false)
     }
 
+    @Test("largest files stays scoped across partial scans, filters, collection and reveal")
+    func browseLargestFiles() async throws {
+        let root = "/Volumes/Test"
+        let documents = root + "/Documents"
+        var partial = FileTree(rootName: root)
+        let folder = partial.addNode(name: "Documents", parent: FileTree.rootID, size: 0, isDirectory: true)
+        partial.addNode(name: "draft", parent: folder, size: 8_000, isDirectory: false)
+        partial.addNode(name: "outside", parent: FileTree.rootID, size: 90_000, isDirectory: false)
+        partial.rollUpDirectorySizes()
+        let scanner = GatedScanner(partial: partial, final: Self.makeResult(rootPath: root))
+        let analyzer = makeAnalyzer(scanner: scanner)
+        async let scan: Void = analyzer.scanDirectory(root)
+        await waitUntil { !analyzer.rootItems.isEmpty }
+        #expect(!analyzer.canSearchCurrentFolder)
+        #expect(analyzer.navigateToPath(documents))
+        #expect(analyzer.canSearchCurrentFolder)
+        var search = DiskSearch(scope: .files, currentFolderOnly: true, browse: true)
+        analyzer.updateSearch(search)
+        await waitUntil { analyzer.searchResultsArePartial }
+        #expect(analyzer.searchResults.map(\.name) == ["draft"])
+
+        scanner.release()
+        await scan
+        await waitUntil { !analyzer.searchResultsArePartial && !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.map(\.name) == ["report.pdf"])
+        analyzer.updateSearchExclusions([documents])
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.isEmpty && analyzer.showsResults)
+        analyzer.updateSearchExclusions([])
+        search.currentFolderOnly = false
+        search.minimumSize = 50_001
+        analyzer.updateSearch(search)
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.map(\.name) == ["movie.mov"])
+        let result = try #require(analyzer.searchResults.first)
+        #expect(analyzer.openSearchResult(result))
+        analyzer.updateSearch(DiskSearch())
+        #expect(analyzer.currentPath == root && !analyzer.canSearchCurrentFolder)
+        #expect(analyzer.revealedFilePath == result.path)
+        #expect(!analyzer.isSearchRunning && analyzer.searchResults.isEmpty)
+    }
+
     @Test("active and reopened searches pick up newer partial snapshots before scan completion")
     func successivePartialSearches() async {
         let root = "/Volumes/Test"
@@ -449,7 +505,7 @@ struct DiskAnalyzerTests {
             return tree
         }
         let scanner = GatedScanner(partial: tree("other"), final: ScanResult(rootPath: root, tree: tree("final")))
-        let analyzer = DiskAnalyzer(scanner: scanner)
+        let analyzer = makeAnalyzer(scanner: scanner)
         async let scan: Void = analyzer.scanDirectory(root)
         await waitUntil { analyzer.rootItems.first?.name == "other" }
         analyzer.updateSearch(query: "hit", scope: .files)
@@ -473,7 +529,7 @@ struct DiskAnalyzerTests {
     @Test("An active search updates for collection, rescans and undo without retyping")
     func searchExclusions() async {
         let root = "/Volumes/Test"
-        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: Self.makeResult(rootPath: root)))
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: Self.makeResult(rootPath: root)))
         await analyzer.scanDirectory(root)
         analyzer.updateSearch(query: "report", scope: .files)
         await waitUntil { !analyzer.isSearchRunning }

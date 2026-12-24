@@ -40,12 +40,13 @@ struct FileTree: Sendable {
     private var checkedIdentities: [NodeID: HardLinkKey] = [:]
     private var unreadableDirectories = Set<NodeID>()
 
-    init(rootName: String) {
+    init(rootName: String, rootIdentity: HardLinkKey? = nil) {
         nodes = [Node(
             size: 0, parent: Self.noNode, firstChild: Self.noNode,
             nextSibling: Self.noNode, isDirectory: true
         )]
         names = [rootName]
+        if let rootIdentity, rootIdentity.fileID > 0 { checkedIdentities[Self.rootID] = rootIdentity }
     }
 
     mutating func reserveCapacity(_ count: Int) {
@@ -104,6 +105,10 @@ struct FileTree: Sendable {
 
     func isUnreadable(_ id: NodeID) -> Bool {
         unreadableDirectories.contains(id)
+    }
+
+    var hasUnreadableSubfolders: Bool {
+        unreadableDirectories.contains { $0 != Self.rootID }
     }
 
     // A permission change need not produce a directory event. Retry only
@@ -394,6 +399,10 @@ struct FileTree: Sendable {
                 nodes[Int(parent)].size += nodes[Int(id)].size
             }
         }
+        // Detached mount points aren't part of the displayed scan.
+        if !unreadableDirectories.isEmpty {
+            unreadableDirectories = unreadableDirectories.filter { visited[Int($0)] }
+        }
     }
 
     mutating func merge(_ other: FileTree, into directory: NodeID = FileTree.rootID) {
@@ -403,6 +412,7 @@ struct FileTree: Sendable {
     private mutating func mergeChildren(
         of directory: NodeID, from other: FileTree, otherDirectory: NodeID
     ) {
+        if other.isUnreadable(otherDirectory) { markUnreadable(directory) }
         for otherChild in other.children(of: otherDirectory) {
             let childName = other.name(of: otherChild)
             if other.isDirectory(otherChild), let existing = child(of: directory, named: childName) {
@@ -577,7 +587,7 @@ struct FileTree: Sendable {
                   raw.count - offset == Int(identityCount) * 20 else { return nil }
             identities.reserveCapacity(Int(identityCount))
             for _ in 0..<identityCount {
-                guard let id = read(NodeID.self), id > Self.rootID, id < bound,
+                guard let id = read(NodeID.self), id >= Self.rootID, id < bound,
                       identities[id] == nil, rebuiltHardLinks[id] == nil,
                       let device = read(UInt64.self), let fileID = read(UInt64.self), fileID > 0
                 else { return nil }

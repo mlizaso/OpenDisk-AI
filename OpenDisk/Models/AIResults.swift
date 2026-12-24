@@ -6,7 +6,8 @@ struct AIItemSearch {
     private var sources = [AIGroup.ID: [String]]()
 
     init(_ input: String) {
-        term = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Terminal and Finder paths may have trailing spaces in the name.
+        term = input.trimmingCharacters(in: input.hasPrefix("/") ? .newlines : .whitespacesAndNewlines)
         // A pasted absolute path can contain spaces. Preserve it as a single
         // substring so it cannot broaden a cleanup review unexpectedly.
         if term.count > 2, term.first == "\"", term.last == "\"" {
@@ -20,6 +21,14 @@ struct AIItemSearch {
 
     mutating func matches(_ item: AIItem, extra: (String) -> Bool = { _ in false }) -> Bool {
         guard !term.isEmpty else { return true }
+        if term.hasPrefix("/") {
+            if item.path.localizedCaseInsensitiveContains(term) { return true }
+            // A Docker image name can contain a path-like substring. A
+            // pasted path must match the item's own path, never its image.
+            guard item.target == .mac, term.hasPrefix("/private/"),
+                  item.path.hasPrefix("/tmp/") || item.path.hasPrefix("/var/") else { return false }
+            return MacAIService.physicalPath(item.path).localizedCaseInsensitiveContains(term)
+        }
         let id = AIGroup.ID(target: item.target, tool: item.tool, kind: item.kind)
         // Inferred project names are already part of the unmodified path.
         return remaining(for: id).allSatisfy { word in
@@ -129,6 +138,7 @@ enum AIResultSort: String, CaseIterable, Codable, Sendable {
 }
 
 enum AIResultFocus: Equatable, Sendable {
+    case folders
     case project(String?)
     case projectSource(String?, AIGroup.ID)
     case tool(String)
@@ -146,6 +156,7 @@ enum AIResultFocus: Equatable, Sendable {
 
     var title: String {
         switch self {
+        case .folders: "Added folders"
         case .project(let name): name ?? "Unassigned"
         case .projectSource(let name, let source): "\(name ?? "Unassigned") · \(source.tool) · \(source.kind.title)"
         case .tool(let name): name
@@ -157,6 +168,7 @@ enum AIResultFocus: Equatable, Sendable {
 
     func includes(_ item: AIItem) -> Bool {
         switch self {
+        case .folders: return item.target == .mac
         case .project(let name): return item.projectName == name
         case .projectSource(let name, let source):
             return item.target == source.target && item.kind == source.kind && item.tool == source.tool &&

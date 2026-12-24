@@ -30,7 +30,7 @@ struct AIMonitorSettings: View {
         Section("Storage monitoring") {
             Toggle("Show storage in the menu bar", isOn: $preferences.menuBar)
             Toggle("Rescan every hour while OpenDisk AI is running", isOn: $preferences.hourly)
-            Text("Hourly checks pause during cleanup, while viewing a deep scan or review panel, and when items are selected.")
+            Text("Hourly checks pause during cleanup, with items selected, and while viewing deep scans, folder-only scans or review panels.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Keep local size history for up to 30 days", isOn: $preferences.trackHistory)
             Text("Stores totals by tool and location. Turning this off clears the history.")
@@ -85,7 +85,7 @@ struct AIMonitorMenu: View {
             } else if let date = workspace.lastScan, !workspace.cancelled {
                 Text("\(ByteFormatter.formatFileSize(workspace.allItems.totalBytes)) in AI files")
                     .fontWeight(.medium)
-                Text("Last full pass \(date, style: .relative) ago").foregroundStyle(.secondary)
+                Text("\(workspace.scanMode.title) · \(date, style: .relative) ago").foregroundStyle(.secondary)
             } else {
                 Text(workspace.cancelled ? "Scan stopped" : "No scan yet")
             }
@@ -98,8 +98,12 @@ struct AIMonitorMenu: View {
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                Button("Rescan") { workspace.start() }
-                    .disabled(workspace.busy || !workspace.selection.isEmpty || workspace.panel != nil)
+                Button(workspace.scanMode == .folders ? "Rescan folders" : "Rescan") {
+                    if workspace.scanMode == .folders { workspace.scanFolders() }
+                    else { workspace.start(deep: workspace.scanMode == .deep) }
+                }
+                .disabled(workspace.busy || !workspace.selection.isEmpty || workspace.panel != nil ||
+                          (workspace.scanMode == .folders && !workspace.canScanFolders))
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.disabled(workspace.removalCount > 0)
             }

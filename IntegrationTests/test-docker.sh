@@ -17,7 +17,9 @@ swiftc -parse-as-library OpenDisk/Models/AIInventory.swift OpenDisk/Services/Doc
     IntegrationTests/DockerScan.swift -o "$work/check"
 container=$(docker --host "$host" run --pull=never --rm -d --network none \
     --workdir /app/team --tmpfs /app/team/mounted --tmpfs /workspaces/team/mounted \
-    --tmpfs /tmp/jobs/mounted --tmpfs /root/.codex/tmp/mounted \
+    --tmpfs /tmp/jobs/mounted --tmpfs /root/.codex/tmp/mounted --tmpfs /root/.codex/sessions/shared \
+    --tmpfs /app/team/repo/.claude/projects/shared \
+    --tmpfs /root/.openclaw/agents/shared \
     --env HF_HOME=/app --env TORCH_HOME=/opt/models/pt \
     --env OLLAMA_MODELS=/app/team/ --env HF_HUB_CACHE=/app/team --tmpfs /app/team/models--mounted \
     --env XDG_DATA_HOME=/opt/data ubuntu:22.04 sleep 120)
@@ -35,6 +37,7 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > "$cursor/globalStorage/rooveterinaryinc.roo-cline/tasks/task/chat.json"
     echo unrelated > "$cursor/globalStorage/other.json"
     echo fixture > /root/.copilot/history-session-state/session/events.jsonl
+    echo fixture > /root/.copilot/session-store.db-wal
     remote=/app/team/repo/.vscode-server-insiders/data/User/workspaceStorage/id
     mkdir -p "$remote/chatEditingSessions" /root/.codex/tmp/training/checkpoints /root/.codex/tmp/local
     echo fixture > /root/.codex/tmp/local/output
@@ -43,6 +46,17 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo unrelated > "$remote/state.vscdb"
     echo weights > /root/.codex/tmp/training/checkpoints/final.GGUF
     mkdir -p /root/.codex/sessions/run/checkpoints
+    echo fixture > /root/.codex/sessions/run/messages.jsonl
+    echo excluded > /root/.codex/sessions/shared/transcript.jsonl
+    echo excluded > /app/team/repo/.claude/projects/shared/transcript.jsonl
+    main=/root/.openclaw/agents/main
+    agent=/app/team/repo/.openclaw/agents/work
+    mkdir -p "$main/sessions" "$main/agent" "$agent/agent" /root/.openclaw/agents/shared/sessions
+    echo fixture > "$main/sessions/chat.jsonl"
+    echo fixture > "$main/agent/openclaw-agent.sqlite"
+    echo fixture > "$agent/agent/openclaw-agent.sqlite-wal"
+    echo excluded > "$agent/agent/unrelated.gguf"
+    echo excluded > /root/.openclaw/agents/shared/sessions/remote.jsonl
     echo weights > /root/.codex/sessions/run/checkpoints/trained.SAFETENSORS
     mkdir -p /workspaces/team/.repo/.codex/log /workspaces/team/mounted/.codex/log \
         "/workspaces/team/.bad-$invalid/.codex/log" \
@@ -91,6 +105,7 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > /src/assistant/file-history/restore/file
     echo fixture > /code/exports/opencode.db-journal
     echo unrelated > /code/exports/other.db
+    echo unrelated > /code/exports/session-store.db
     echo excluded > /app/team/mounted/.codex/log/run
     echo excluded > /app/team/node_modules/repo/.codex/log/run
     echo excluded > /app/team/node_modules/repo/hidden.gguf

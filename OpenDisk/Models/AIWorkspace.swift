@@ -1,6 +1,15 @@
 import Foundation
 import Observation
 
+private extension AIScanMode {
+    func scan(_ mac: MacAIService, roots: [String], progress: (@Sendable (Int) -> Void)? = nil) async -> AIReport {
+        switch self {
+        case .folders: await mac.scanFolders(roots, progress: progress)
+        case .quick, .deep: await mac.scan(deep: self == .deep, additionalRoots: roots, progress: progress)
+        }
+    }
+}
+
 enum AIScope: Hashable {
     case all, containers, target(AITarget)
 
@@ -115,7 +124,7 @@ final class AIWorkspace {
     private(set) var removalCount = 0
     private(set) var stoppingCleanup = false
     private(set) var scanning = false
-    private(set) var deepScan = false
+    private(set) var scanMode = AIScanMode.quick
     private(set) var foldersChecked = 0
     private var task: Task<Void, Never>?
     var scope = AIScope.all {
@@ -184,7 +193,7 @@ final class AIWorkspace {
         else { discovery = .notChecked }
         return AIShareReport(reports: Array(reports.values),
                              incomplete: busy || cancelled || reports.count != targets.count,
-                             deep: deepScan, dockerDiscovery: discovery)
+                             mode: scanMode, dockerDiscovery: discovery)
     }
 
     func protection(_ item: AIItem, at now: Date = .now) -> String? {
@@ -288,8 +297,23 @@ final class AIWorkspace {
     }
 
     func start(deep: Bool = false) {
+        start(mode: deep ? .deep : .quick)
+    }
+
+    var canScanFolders: Bool { !busy && selection.isEmpty && !preferences.scanRoots.isEmpty }
+
+    func scanFolders() {
+        guard canScanFolders else { return }
+        // Folder discoveries are read-only, so saved "Eligible" filters
+        // would hide the entire new inventory. Pause them without editing.
+        inspect(.folders, in: .target(.mac))
+        start(mode: .folders)
+    }
+
+    private func start(mode: AIScanMode) {
         guard !busy else { return }
-        deepScan = deep
+        if mode != .folders && scanMode == .folders { focus = nil }
+        scanMode = mode
         scanning = true
         clear()
         task = Task { await scan() }
@@ -300,7 +324,7 @@ final class AIWorkspace {
     }
 
     var canRefreshDocker: Bool {
-        !busy && preferences.includeDocker && completedTargets.contains(.mac)
+        !busy && scanMode != .folders && preferences.includeDocker && completedTargets.contains(.mac)
             && !selection.values.contains { $0.target != .mac }
     }
 
@@ -322,6 +346,7 @@ final class AIWorkspace {
     func canRetry(_ target: AITarget) -> Bool {
         guard !busy, targets.contains(target) else { return false }
         if target == .mac {
+            if scanMode == .folders { return canScanFolders }
             // A new Mac inventory invalidates verified duplicate groups. Preserve
             // pending Mac choices until the user explicitly reviews or clears them.
             return (lastScan != nil || cancelled) && !selection.values.contains { $0.target == .mac }
@@ -333,13 +358,13 @@ final class AIWorkspace {
         guard canRetry(target) else { return }
         retrying = target
         scanning = true
-        let roots = preferences.roots
+        let roots = preferences.scanRoots
         task = Task {
             let result: AIReport
             if target == .mac {
-                result = await mac.scan(deep: deepScan, additionalRoots: roots)
+                result = await scanMode.scan(mac, roots: roots)
             } else {
-                result = await docker.scan(target, deep: deepScan)
+                result = await docker.scan(target, deep: scanMode == .deep)
             }
             if !Task.isCancelled {
                 if target == .mac {
@@ -393,7 +418,7 @@ final class AIWorkspace {
 
     func historyKey(_ target: AITarget) -> String {
         let excluded = reports[target]?.coverage.compactMap { $0.state == .excluded ? $0.path : nil } ?? []
-        return AIHistory.key(for: target, deep: deepScan, roots: scanRoots, excluded: excluded,
+        return AIHistory.key(for: target, mode: scanMode, roots: scanRoots, excluded: excluded,
                              overrides: mac.historyOverrides)
     }
 
@@ -409,7 +434,7 @@ final class AIWorkspace {
     func pinScan() {
         let locations = comparisonLocations
         guard !locations.isEmpty else { return }
-        preferences.history.pinned = AIPinnedScan(deep: deepScan, locations: locations)
+        preferences.history.pinned = AIPinnedScan(mode: scanMode, locations: locations)
     }
 
     private func finishHistory(_ completed: [AITarget]) {
@@ -472,7 +497,7 @@ final class AIWorkspace {
             duplicateLimits = AIDuplicates.SelectionLimits()
             checkedAt = [:]
             indexed.removeAll(keepingCapacity: true)
-            scanRoots = preferences.roots
+            scanRoots = preferences.scanRoots
             foldersChecked = 0
         }
         revision += 1
@@ -480,20 +505,20 @@ final class AIWorkspace {
         checkedDockerAt = nil
         targets = [.mac]
         dockerError = nil
-        let includeDocker = dockerOnly || preferences.includeDocker
+        let includeDocker = scanMode != .folders && (dockerOnly || preferences.includeDocker)
         scannedWithDocker = includeDocker
         discovering = includeDocker
         cancelled = false
         let mac = self.mac
         let docker = self.docker
-        let deep = deepScan
+        let mode = scanMode
         let roots = scanRoots
         await withTaskGroup(of: ScanResult.self) { group in
             if !dockerOnly {
                 group.addTask {
-                    .report(await mac.scan(deep: deep, additionalRoots: roots) { count in
+                    .report(await mode.scan(mac, roots: roots) { count in
                         Task { @MainActor in
-                            if self.scanning && self.passID == pass && self.deepScan && self.reports[.mac] == nil {
+                            if self.scanning && self.passID == pass && self.reports[.mac] == nil {
                                 self.foldersChecked = max(count, self.foldersChecked)
                             }
                         }
@@ -539,7 +564,7 @@ final class AIWorkspace {
                 // Bound the number of Docker CLI processes even for a large Compose project.
                 while activeContainers < 4, let next = queued.popLast() {
                     activeContainers += 1
-                    group.addTask { .report(await docker.scan(next, deep: deep)) }
+                    group.addTask { .report(await docker.scan(next, deep: mode == .deep)) }
                 }
             }
         }

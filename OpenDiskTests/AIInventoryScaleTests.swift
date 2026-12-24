@@ -125,7 +125,7 @@ struct AIInventoryScaleTests {
         let old = AIPinnedScan.Location(target: .mac, scope: "logs", checked: date, items: logs(start: 0))
         let new = AIPinnedScan.Location(target: .mac, scope: "logs", checked: date.addingTimeInterval(60),
                                         items: logs(start: count / 2))
-        let pin = AIPinnedScan(deep: false, locations: [old])
+        let pin = AIPinnedScan(mode: .quick, locations: [old])
         let start = ContinuousClock.now
         let comparison = try await pin.compare(with: [new])
         let filtered = comparison.matching(.added, query: "Mac Codex logs demo")

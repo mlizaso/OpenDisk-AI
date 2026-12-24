@@ -71,7 +71,11 @@ struct AIRule: Hashable, Sendable {
         AIRule("Claude Code", .logs, ".claude/debug"),
         AIRule("Claude Code", .caches, ".claude/cache"),
         AIRule("Claude Code", .scratch, ".claude/shell-snapshots"),
-        AIRule("Gemini CLI", .sessions, ".gemini/tmp"),
+        // A Gemini project can include recovery checkpoints alongside transcripts.
+        AIRule("Gemini CLI", .sessions, ".gemini/tmp", reviewOnly: true),
+        AIRule("Antigravity", .sessions, ".gemini/antigravity/brain", reviewOnly: true),
+        AIRule("Antigravity CLI", .sessions, ".gemini/antigravity-cli/brain", reviewOnly: true),
+        AIRule("Antigravity IDE", .sessions, ".gemini/antigravity-ide/brain", reviewOnly: true),
         AIRule("Aider", .caches, ".aider/caches"),
         AIRule("Aider", .sessions, ".aider.chat.history.md", .file),
         AIRule("Aider", .sessions, ".aider.input.history", .file),
@@ -84,7 +88,9 @@ struct AIRule: Hashable, Sendable {
         AIRule("Windsurf", .logs, ".config/Windsurf/logs"),
         AIRule("Windsurf", .caches, ".config/Windsurf/Cache", .directory),
         AIRule("GitHub Copilot", .sessions, ".copilot/session-state"),
+        AIRule("GitHub Copilot", .sessions, ".copilot/command-history-state", .directory, reviewOnly: true),
         AIRule("GitHub Copilot", .logs, ".copilot/logs"),
+        AIRule("GitHub Copilot", .caches, ".cache/copilot", .directory, reviewOnly: true),
         AIRule("OpenCode", .logs, ".local/share/opencode/log"),
         AIRule("OpenCode", .caches, ".cache/opencode"),
         AIRule("Cursor", .logs, ".cursor-server/data/logs"),
@@ -100,6 +106,7 @@ struct AIRule: Hashable, Sendable {
     ] + database("Codex", .sessions, ".codex/state_5.sqlite")
       + database("Codex", .logs, ".codex/logs_2.sqlite")
       + database("OpenCode", .sessions, ".local/share/opencode/opencode.db")
+      + database("GitHub Copilot", .sessions, ".copilot/session-store.db")
       + ["Claude", "Cursor", "Windsurf"].flatMap { tool in
           ["Code Cache", "GPUCache"].map {
               AIRule(tool, .caches, ".config/\(tool)/\($0)", .directory, reviewOnly: true)
@@ -108,13 +115,25 @@ struct AIRule: Hashable, Sendable {
       + [AIRule("GitHub Copilot", .sessions, ".copilot/history-session-state", reviewOnly: true)]
       + servers.flatMap { editorData(tool: $0.tool, base: $0.path + "/globalStorage") }
 
+    // A generic session-store.db only identifies Copilot inside its home.
+    var recognizesLooseDatabase: Bool {
+        layout == .file && reviewOnly && (tool == "Codex" || tool == "OpenCode")
+    }
+
     // A removable workspace can contain a copy of a read-only store.
     static let protectedStoreNames = homeRules
         .filter { $0.reviewOnly && $0.layout == .file }
         .map { ($0.relativePath as NSString).lastPathComponent }
     static let protectedDirectoryPaths = (homeRules + projectRules)
         .filter { $0.reviewOnly && $0.layout != .file }
-        .map(\.relativePath) + projectInstructionDirectories
+        .map(\.relativePath) + projectInstructionDirectories + [openClawRoot]
+
+    // OpenClaw keeps independent stores inside each agent directory. The
+    // surrounding agent configuration is never itself an inventory item.
+    static let openClawRoot = ".openclaw/agents"
+    static let openClawStores = [
+        AIRule("OpenClaw", .sessions, "sessions", .directory, reviewOnly: true)
+    ] + database("OpenClaw", .sessions, "agent/openclaw-agent.sqlite")
 
     // A database's recent writes can still be in its journal. Match only
     // the named stores and keep every part out of cleanup.
@@ -167,6 +186,7 @@ struct AIRule: Hashable, Sendable {
     }
 
     static let macRules: [Self] = [
+        AIRule("GitHub Copilot", .caches, "Library/Caches/copilot", .directory, reviewOnly: true),
         AIRule("ChatGPT", .caches, "Library/Caches/com.openai.chat", .directory),
         AIRule("ChatGPT", .caches, "Library/Containers/com.openai.chat/Data/Library/Caches", .directory),
         AIRule("ChatGPT", .sessions, "Library/Containers/com.openai.chat/Data/Library/Application Support/com.openai.chat",

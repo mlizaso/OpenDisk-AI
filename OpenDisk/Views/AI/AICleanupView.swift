@@ -153,8 +153,8 @@ struct AICleanupView: View {
                         } else if workspace.refreshingDocker {
                             Text(workspace.discovering ? "Finding containers…" :
                                 "Checked \(workspace.reports.count - 1) of \(workspace.targets.count - 1) containers…")
-                        } else if workspace.deepScan && workspace.reports[.mac] == nil {
-                            Text("Deep scan · \(workspace.foldersChecked.formatted()) folders")
+                        } else if workspace.scanMode != .quick && workspace.reports[.mac] == nil {
+                            Text("\(workspace.scanMode.title) · \(workspace.foldersChecked.formatted()) folders")
                             if workspace.scannedWithDocker == true {
                                 Text("· \(workspace.reports.count) containers checked")
                             }
@@ -168,6 +168,8 @@ struct AICleanupView: View {
                         if case .target(let target) = workspace.scope, let image = target.image {
                             Text(verbatim: "\(image)  ·  \(target.id.prefix(12))")
                                 .textSelection(.enabled)
+                        } else if workspace.scanMode == .folders && workspace.scope != .containers {
+                            Text("Added folders only · Read-only")
                         } else if workspace.scope == .target(.mac) {
                             Text("Local storage")
                         } else {
@@ -219,9 +221,15 @@ struct AICleanupView: View {
                         .controlSize(.large).disabled(!workspace.canRetry(container))
                         .help("Keep other locations and recheck this container’s selection")
                 }
-                Button(workspace.lastScan == nil && !workspace.cancelled ? "Scan" : "Rescan",
+                if workspace.scanMode == .folders {
+                    Button("Rescan folders", systemImage: "folder", action: workspace.scanFolders)
+                        .keyboardShortcut("r")
+                        .controlSize(.large).disabled(!workspace.canScanFolders)
+                }
+                Button(workspace.scanMode == .folders ? "Regular scan" :
+                       (workspace.lastScan == nil && !workspace.cancelled ? "Scan" : "Rescan"),
                        systemImage: "arrow.clockwise") { rescan(deep: false) }
-                .keyboardShortcut("r")
+                .keyboardShortcut(workspace.scanMode == .folders ? nil : KeyboardShortcut("r"))
                 .controlSize(.large)
                 .disabled(workspace.busy)
                 .help(workspace.preferences.includeDocker ? "Scan known AI locations and running Docker containers" :
@@ -254,7 +262,7 @@ struct AICleanupView: View {
                                    description: Text("Choose Scan for known AI locations or Deep scan to look for relocated workspaces."))
         } else if workspace.scope == .containers && workspace.scannedWithDocker == false {
             ContentUnavailableView("Docker excluded", systemImage: "shippingbox",
-                                   description: Text("Include Docker in Scan coverage and rescan to check running containers."))
+                                   description: Text("Enable Docker in Scan coverage and start a regular or deep scan."))
         } else if workspace.scope == .containers && workspace.targets.count == 1 {
             ContentUnavailableView {
                 Label(workspace.dockerStatus, systemImage: "shippingbox")

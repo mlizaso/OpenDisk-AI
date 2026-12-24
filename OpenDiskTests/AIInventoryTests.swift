@@ -90,6 +90,24 @@ struct AIInventoryTests {
         }
     }
 
+    @Test("Copilot indexes, histories and platform caches are scoped and read-only")
+    func copilotStores() throws {
+        let rules = AIRule.homeRules + AIRule.macRules
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = ".copilot/session-store.db" + suffix
+            let rule = try #require(rules.first { $0.relativePath == path })
+            #expect(rule.tool == "GitHub Copilot" && rule.kind == .sessions)
+            #expect(rule.reviewOnly && rule.layout == .file && !rule.recognizesLooseDatabase)
+            #expect(AIRule.protectedStoreNames.contains("session-store.db" + suffix))
+        }
+        for path in [".copilot/command-history-state", ".cache/copilot", "Library/Caches/copilot"] {
+            let rule = try #require(rules.first { $0.relativePath == path })
+            #expect(rule.tool == "GitHub Copilot" && rule.reviewOnly && rule.layout == .directory)
+        }
+        #expect(!rules.contains { $0.relativePath == ".copilot/settings.json" || $0.relativePath == ".copilot" })
+        #expect(rules.contains { $0.relativePath == ".codex/state_5.sqlite-wal" && $0.recognizesLooseDatabase })
+    }
+
     @Test func sessionsExcludeProjectMemoryAndCredentials() throws {
         let rule = try #require(AIRule.homeRules.first { $0.relativePath == ".claude/projects" })
         #expect(rule.layout == .files)

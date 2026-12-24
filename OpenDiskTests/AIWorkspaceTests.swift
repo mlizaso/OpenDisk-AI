@@ -84,6 +84,77 @@ struct AIWorkspaceTests {
         #expect(workspace.dockerStatus == "Docker excluded")
     }
 
+    @Test("Folder-only discovery skips home, temporary locations and Docker while retaining saved preferences")
+    func addedFoldersOnly() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        for path in ["home/.codex/log/home", "tmp/codex/temp", "drive/team/.codex/log/one", "drive/weights.gguf"] {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("demo".utf8).write(to: url)
+            try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-7200)], ofItemAtPath: url.path)
+        }
+        let cli = root.appendingPathComponent("fixture")
+        let marker = root.appendingPathComponent("called")
+        try Data("#!/bin/sh\ntouch \"${0%/*}/called\"\nexit 1\n".utf8).write(to: cli)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let mac = MacAIService(home: root.appendingPathComponent("home").path,
+                               temporaryDirectories: [root.appendingPathComponent("tmp").path],
+                               deepRoots: [root.path]) { _ in Issue.record("Unexpected cleanup") }
+        let workspace = AIWorkspace(mac: mac, docker: DockerAIService(executable: cli))
+        workspace.preferences.plan.status = .eligible
+        workspace.scanFolders()
+        #expect(!workspace.busy)
+        let drive = root.appendingPathComponent("drive")
+        let other = root.appendingPathComponent("other")
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data("demo".utf8).write(to: other.appendingPathComponent("snapshot.gguf"))
+        workspace.preferences.roots = [drive.path, other.path]
+        workspace.preferences.includeRoot(other.path, enabled: false)
+        workspace.scanFolders()
+        try await wait(workspace)
+        #expect(workspace.scanMode == .folders && workspace.focus == .folders)
+        #expect(workspace.shareReport.mode == .folders && workspace.shareReport.dockerDiscovery == .excluded)
+        #expect(workspace.shareReport.complete)
+        #expect(workspace.preferences.includeDocker && !workspace.canRefreshDocker)
+        #expect(workspace.preferences.plan.status == .eligible)
+        #expect(Set(workspace.allItems.map(\.path)) == [drive.path + "/team/.codex/log/one", drive.path + "/weights.gguf"])
+        #expect(workspace.allItems.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        let shown = await AIResults.prepare(items: workspace.visibleItems, request: .init(workspace))
+        #expect(shown.visibleIDs.count == 2 && shown.eligibleIDs.isEmpty)
+        workspace.select(workspace.allItems, enabled: true)
+        #expect(workspace.chosen.isEmpty)
+        let baseline = workspace.historyKey(.mac)
+        workspace.refreshDocker()
+        #expect(!workspace.busy)
+        try Data("new".utf8).write(to: drive.appendingPathComponent("more.safetensors"))
+        workspace.retry(.mac)
+        try await wait(workspace)
+        #expect(!fm.fileExists(atPath: marker.path))
+        #expect(workspace.allItems.count == 3 && workspace.historyKey(.mac) == baseline)
+        workspace.preferences.includeRoot(drive.path, enabled: false)
+        #expect(!workspace.canRetry(.mac) && !workspace.canScanFolders)
+        #expect(workspace.scanRoots == [drive.path] && workspace.historyKey(.mac) == baseline)
+        workspace.preferences.includeRoot(other.path, enabled: true)
+        workspace.retry(.mac)
+        try await wait(workspace)
+        #expect(workspace.allItems.map(\.path) == [other.path + "/snapshot.gguf"])
+        #expect(workspace.historyKey(.mac) != baseline)
+        #expect(!fm.fileExists(atPath: marker.path))
+        workspace.start()
+        try await wait(workspace)
+        #expect(fm.fileExists(atPath: marker.path))
+        #expect(workspace.historyKey(.mac) != baseline && workspace.scanMode == .quick)
+        #expect(workspace.scanRoots == [other.path])
+        #expect(!workspace.allItems.contains { $0.path.hasPrefix(drive.path + "/") })
+        #expect(workspace.focus == nil)
+        let local = try #require(workspace.allItems.first { $0.path.hasSuffix("/log/home") })
+        workspace.select([local], enabled: true)
+        workspace.scanFolders()
+        #expect(!workspace.busy && workspace.chosen == [local])
+    }
+
     @Test("A Mac-only retry can complete a stopped pass, but cannot replace cancelled Docker discovery")
     func retryAfterStop() async throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
@@ -379,6 +450,32 @@ struct AIWorkspaceTests {
         #expect(summary.completed.localCount == 1 && summary.completed.localBytes == local.bytes)
         #expect(summary.completed.dockerCount == 0)
         #expect(summary.failures == 1 && summary.skipped == 1)
+    }
+
+    @Test("Review can keep a whole category across locations without undoing other exclusions")
+    func excludeCategory() {
+        let remote = AITarget(id: "remote", name: "lab", image: "demo")
+        func row(_ name: String, _ kind: AIKind, _ target: AITarget = .mac) -> AIItem {
+            AIItem(target: target, tool: "Codex", kind: kind, path: "/" + name, bytes: 4096,
+                   modified: .distantPast, fingerprint: name, protection: nil)
+        }
+        let ignored = row("already-kept", .scratch)
+        let logs = row("log", .logs)
+        let generated = row("image", .generated, remote)
+        let original = [ignored, row("history", .sessions), logs, row("history", .sessions, remote), generated]
+        var review = AIReview(original: original, excluded: [ignored.id])
+        #expect(review.matches("Mac").hiddenSelected == 2)
+        #expect(review.counts == [.sessions: 2, .logs: 1, .generated: 1])
+        review.exclude(.sessions)
+        #expect(review.selected == [logs, generated])
+        #expect(review.matches("Mac").hiddenSelected == 1 && review.totals.bytes == 8192)
+        review.exclude(.generated)
+        #expect(review.totals.dockerCount == 0 && review.kinds == [.logs])
+        #expect(review.matches("Mac").hiddenSelected == 0 && review.selected == [logs])
+        review.exclude(.logs)
+        #expect(review.selected.isEmpty && review.original == original)
+        review.include(true, ids: [logs.id])
+        #expect(review.selected == [logs] && review.excluded.contains(ignored.id))
     }
 
     @Test("Stopping cleanup lets an in-flight move finish, skips later items and refreshes the inventory")

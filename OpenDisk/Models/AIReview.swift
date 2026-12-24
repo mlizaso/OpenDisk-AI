@@ -29,7 +29,8 @@ struct AIReview {
     let excluded: Set<String>
     let selected: [AIItem]
     let totals: AIPlatformTotals
-    let kinds: [AIKind]
+    let counts: [AIKind: Int]
+    var kinds: [AIKind] { AIKind.allCases.filter { counts[$0] != nil } }
 
     // Changing a search must never change the cleanup or repeat allocation
     // accounting for a large selection. Only explicit exclusions update it.
@@ -38,13 +39,17 @@ struct AIReview {
         self.excluded = excluded
         selected = excluded.isEmpty ? original : original.filter { !excluded.contains($0.id) }
         totals = AIPlatformTotals(selected)
-        let present = Set(selected.map(\.kind))
-        kinds = AIKind.allCases.filter(present.contains)
+        counts = selected.reduce(into: [:]) { $0[$1.kind, default: 0] += 1 }
     }
 
     mutating func include(_ enabled: Bool, ids: Set<String>) {
         let next = enabled ? excluded.subtracting(ids) : excluded.union(ids)
         self = AIReview(original: original, excluded: next)
+    }
+
+    mutating func exclude(_ kind: AIKind) {
+        guard counts[kind] != nil else { return }
+        include(false, ids: Set(selected.lazy.filter { $0.kind == kind }.map(\.id)))
     }
 
     func matches(_ query: String) -> Matches {

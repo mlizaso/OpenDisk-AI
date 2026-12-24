@@ -12,7 +12,7 @@ struct AIFileChangesView: View {
             HStack {
                 Label("Pinned \(pin.pinnedAt.formatted())", systemImage: "pin.fill")
                     .fontWeight(.medium)
-                Text(pin.deep ? "Deep scan" : "Regular scan").foregroundStyle(.secondary)
+                Text(pin.mode.title).foregroundStyle(.secondary)
                 Spacer()
                 Button("Unpin") {
                     workspace.preferences.history.pinned = nil
@@ -65,6 +65,17 @@ struct AIFileChangesView: View {
         } else {
             let rows = result.matching(filter, query: query)
             HStack {
+                Text("All compared locations").fontWeight(.medium)
+                Text(ByteFormatter.formatFileSize(result.beforeBytes))
+                Image(systemName: "arrow.right").accessibilityLabel("Now")
+                Text(ByteFormatter.formatFileSize(result.afterBytes))
+                Spacer()
+                Text(result.netBytes == 0 ? "No net change" :
+                     (result.netBytes > 0 ? "+" : "") + ByteFormatter.formatFileSize(result.netBytes))
+                    .monospacedDigit().fontWeight(.semibold)
+                    .foregroundStyle(result.netBytes > 0 ? Color.orange : .secondary)
+            }.font(.callout)
+            HStack {
                 Picker("Changes", selection: $filter) {
                     Text("All changes").tag(AIPinnedScan.Change?.none)
                     ForEach(AIPinnedScan.Change.allCases, id: \.self) { change in
@@ -104,12 +115,18 @@ struct AIFileChangesView: View {
                                 .textSelection(.enabled).help(row.item.path)
                         }.lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Text((row.delta > 0 ? "+" : "") + ByteFormatter.formatFileSize(row.delta))
-                            .monospacedDigit().foregroundStyle(row.delta > 0 ? Color.orange : .secondary)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text((row.delta > 0 ? "+" : "") + ByteFormatter.formatFileSize(row.delta))
+                                .monospacedDigit().foregroundStyle(row.delta > 0 ? Color.orange : .secondary)
+                            if row.current, let before = row.before {
+                                Text("\(ByteFormatter.formatFileSize(before)) → \(ByteFormatter.formatFileSize(row.item.bytes))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.fixedSize()
                     }
                 }.listStyle(.inset)
             }
-            Text("Sizes are per path. Hard links can share storage. A renamed path appears under both New and No longer listed.")
+            Text("Totals include all compared paths and count hard links once. A renamed path appears under both New and No longer listed.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

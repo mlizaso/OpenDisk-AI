@@ -27,15 +27,20 @@ struct AIPinnedScanTests {
             item("/existing", bytes: 24), item("/smaller", bytes: 5), item("/new", bytes: 0),
             item("/alias", bytes: 42, link: "link"), item("/a", bytes: 42, link: "link")
         ]
-        let pin = AIPinnedScan(deep: false, locations: [location(original, later: false)])
+        let pin = AIPinnedScan(mode: .quick, locations: [location(original, later: false)])
         let changes = try await pin.compare(with: [location(current)])
         #expect(changes.compared == 1 && changes.waiting == 0)
+        #expect(changes.beforeBytes == 77 && changes.afterBytes == 71 && changes.netBytes == -6)
         #expect(changes.rows.map(\.delta) == [42, -20, 16, -2, 0, 0])
         #expect(!changes.rows.contains { $0.item.path == "/alias" })
         #expect(changes.matching(.added, query: "CodeX").count == 2)
         #expect(changes.matching(.missing, query: "lost").map(\.delta) == [-2])
         #expect(changes.matching(.larger, query: "").first?.item.path == "/existing")
         #expect(changes.matching(.smaller, query: "SMALLER").first?.delta == -20)
+        #expect(changes.matching(.smaller, query: "").first?.before == 25)
+        #expect(changes.matching(.larger, query: "").first?.before == 8)
+        #expect(changes.matching(.missing, query: "lost").first?.before == 2)
+        #expect(changes.matching(.added, query: "").allSatisfy { $0.before == nil })
         let focus = AIResultFocus.changes(Set(changes.rows.filter(\.current).map(\.id)))
         #expect(current.filter(focus.includes).count == 4)
         #expect(!focus.includes(original[2]))
@@ -44,7 +49,7 @@ struct AIPinnedScanTests {
     @Test("Only a later matching location can count as empty or changed")
     func scope() async throws {
         let old = location([item("/data", bytes: 12, target: container)], target: container, later: false)
-        let pin = AIPinnedScan(deep: true, locations: [old])
+        let pin = AIPinnedScan(mode: .deep, locations: [old])
         let replacement = AITarget(id: "different-id", name: container.name, image: container.image)
         for current in [[], [location([], target: replacement)], [location([], target: container, scope: "other")]] {
             let result = try await pin.compare(with: current)
@@ -54,13 +59,30 @@ struct AIPinnedScanTests {
         #expect(same.waiting == 1 && same.compared == 0 && same.unavailable.isEmpty)
         let empty = try await pin.compare(with: [location([], target: container)])
         #expect(empty.compared == 1 && empty.rows.map(\.change) == [.missing])
+        #expect(empty.netBytes == -12)
+    }
+
+    @Test("Net totals skip offline and unrefreshed targets and saturate across locations")
+    func netTotals() async throws {
+        let mac = location([item("/mac", bytes: 40)], later: false)
+        let remote = location([item("/data", bytes: 12, target: container)], target: container, later: false)
+        let pin = AIPinnedScan(mode: .quick, locations: [mac, remote])
+        let updated = location([item("/mac", bytes: 50)])
+        for current in [[updated], [remote, updated]] {
+            let changes = try await pin.compare(with: current)
+            #expect(changes.compared == 1 && changes.beforeBytes == 40 && changes.afterBytes == 50)
+            #expect(changes.netBytes == 10)
+        }
+        let large = location([item("/data", bytes: .max, target: container)], target: container)
+        let full = try await pin.compare(with: [updated, large])
+        #expect(full.compared == 2 && full.beforeBytes == 52 && full.afterBytes == Int64.max)
     }
 
     @Test("Renamed containers retain identity, while distinct Linux spellings stay separate")
     func distinctBytes() async throws {
         let renamed = AITarget(id: container.id, name: "new-name", image: container.image)
         let old = location([item("/caf\u{e9}", bytes: 1, target: container)], target: container, later: false)
-        let pin = AIPinnedScan(deep: true, locations: [old])
+        let pin = AIPinnedScan(mode: .deep, locations: [old])
         let latest = location([item("/cafe\u{301}", bytes: 1, target: renamed)], target: renamed)
         let results = try await pin.compare(with: [latest])
         #expect(results.compared == 1)

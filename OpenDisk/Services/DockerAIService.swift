@@ -22,9 +22,17 @@ struct DockerAIService: Sendable {
     private static let storeMarkers = (AIRule.protectedStoreNames + protectedDirectories.map { $0 + "/" } + instructionFiles
         + [".claude/projects/*/tool-results/"]).joined(separator: ":")
     private static let projectMarkers = Set((homeRules + AIRule.linuxEditorStorage).map { String($0.relativePath.prefix { $0 != "/" }) })
-        .union(projectInstructions.map { String($0.prefix { $0 != "/" }) }).union(["scratch"]).sorted().joined(separator: ":")
-    private static let codexDatabases = AIRule.homeRules.filter {
-        $0.layout == .file && $0.reviewOnly && $0.relativePath.hasPrefix(".codex/")
+        .union(projectInstructions.map { String($0.prefix { $0 != "/" }) })
+        .union(["scratch", String(AIRule.openClawRoot.prefix { $0 != "/" })]).sorted().joined(separator: ":")
+    private static let agentStores = AIRule.openClawStores.map {
+        $0.relativePath + ($0.layout == .directory ? "/" : "")
+    }.joined(separator: ":")
+    private static let looseDatabases = AIRule.homeRules.filter(\.recognizesLooseDatabase)
+    private static let databaseMarkers = looseDatabases.map {
+        ($0.relativePath as NSString).lastPathComponent
+    }.joined(separator: ":")
+    private static let codexDatabases = looseDatabases.filter {
+        $0.relativePath.hasPrefix(".codex/")
     }.map { ($0.relativePath as NSString).lastPathComponent }.joined(separator: ":")
 
     private static func directoryNames(in prefix: String) -> String {
@@ -160,7 +168,7 @@ struct DockerAIService: Sendable {
 
     private static func arguments(_ target: AITarget, host: String, inspection: Inspection,
                                   item: AIItem? = nil, deep: Bool = false) -> [String] {
-        let markers = projectMarkers + (deep ? ":" + AIRule.protectedStoreNames.joined(separator: ":") : "")
+        let markers = projectMarkers + (deep ? ":" + databaseMarkers : "")
         var args = ["--host", host, "exec", target.id, "/bin/sh", "-c", Self.script, "opendisk",
                     host, target.id, item?.path ?? "", item?.fingerprint ?? "", Self.storeMarkers,
                     inspection.excludedPaths, inspection.workingDirectory, markers,
@@ -168,7 +176,7 @@ struct DockerAIService: Sendable {
                     AIRule.editorChatFolders.joined(separator: ":"),
                     AIRule.copilotChatFolders.keys.sorted().joined(separator: ":"), Self.modelRoots,
                     Self.codexDatabases, directoryNames(in: ".codex"), directoryNames(in: ".claude"),
-                    directoryNames(in: ".cache/huggingface")]
+                    directoryNames(in: ".cache/huggingface"), agentStores]
         for (index, rule) in Self.rules.enumerated() {
             if item != nil && rule.reviewOnly { continue }
             let scope: String
@@ -180,7 +188,7 @@ struct DockerAIService: Sendable {
             // Keep the original index for attribution. Only deep project scans
             // receive the additional read-only matches for relocated data.
             if item == nil && deep && scope == "home" {
-                if rule.layout == .file && rule.reviewOnly {
+                if rule.recognizesLooseDatabase {
                     args += ["r\(index)", "database", (rule.relativePath as NSString).lastPathComponent, "file"]
                 } else if rule.relativePath.hasPrefix(".codex/") || rule.relativePath.hasPrefix(".claude/") {
                     args += ["r\(index)", "profile", rule.relativePath, rule.layout.rawValue]
@@ -188,10 +196,11 @@ struct DockerAIService: Sendable {
             }
         }
         if item == nil {
-            // Editor storage is a search root, never a numeric removal rule.
+            // Search roots never receive a numeric removal rule.
             for root in AIRule.linuxEditorStorage {
                 args += ["editor", "home", root.relativePath, "editor"]
             }
+            args += ["openclaw", "home", AIRule.openClawRoot, "openclaw"]
         }
         return args
     }
@@ -339,7 +348,8 @@ struct DockerAIService: Sendable {
                 guard let text = String(data: field, encoding: .utf8) else {
                     // Linux directory names can contain arbitrary bytes. Discard only
                     // standalone coverage paths, never counts, framing or metadata.
-                    guard ["checked", "models", "skip", "denied", "editor-limit"].contains(tag) else { throw Failure.invalid }
+                    guard ["checked", "models", "skip", "denied", "editor-limit", "agent-limit", "store-limit"].contains(tag)
+                    else { throw Failure.invalid }
                     unsupportedName()
                     self.tag = nil
                     return
@@ -356,6 +366,10 @@ struct DockerAIService: Sendable {
                 case "editor-limit":
                     // A nested chat search can end before its enclosing project walk.
                     note(text, .limited, "The editor search reached its workspace limit.")
+                case "agent-limit":
+                    note(text, .limited, "The OpenClaw search reached its agent limit.")
+                case "store-limit":
+                    note(text, .limited, "The search beside mounted storage reached its 4,096-entry limit.")
                 case "quick", "deep", "limit":
                     // A missing completion must never turn a partial inventory into eligible items.
                     guard workspace?.utf8.elementsEqual(text.utf8) == true || (tag == "limit" && workspace == nil)
@@ -399,6 +413,7 @@ struct DockerAIService: Sendable {
             let relocated = source.hasPrefix("r")
             let index = Int(source.dropFirst(uncertain || project || splitStore || relocated ? 1 : 0))
             let rule: AIRule
+            var agent: (id: String, project: String?)?
             if tag == "model" {
                 guard deep, count == 1, let workspace else { throw Failure.invalid }
                 guard let path = paths[0] else { unsupportedName(); return }
@@ -406,24 +421,37 @@ struct DockerAIService: Sendable {
                       let file = AIRule.standaloneModel(named: String(path.split(separator: "/").last ?? ""))
                 else { throw Failure.invalid }
                 rule = file
-            } else if tag == "editor" {
+            } else if tag == "editor" || tag == "openclaw" {
                 guard count == 1 else { throw Failure.invalid }
                 guard let path = paths[0] else { unsupportedName(); return }
                 if let workspace {
-                    guard deep, path.utf8.starts(with: (workspace + "/").utf8) else { throw Failure.invalid }
+                    guard deep || tag == "openclaw", path.utf8.starts(with: (workspace + "/").utf8)
+                    else { throw Failure.invalid }
                 }
-                guard let chat = AIRule.editorChatRule(at: path, storage: AIRule.linuxEditorStorage)
-                else { throw Failure.invalid }
-                rule = chat
+                if tag == "openclaw" {
+                    guard let root = path.range(of: "/\(AIRule.openClawRoot)/", options: .backwards)
+                    else { throw Failure.invalid }
+                    let parts = path[root.upperBound...].split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+                    guard parts.count == 2, !parts[0].isEmpty,
+                          let store = AIRule.openClawStores.first(where: { $0.reviewOnly && $0.relativePath == parts[1] })
+                    else { throw Failure.invalid }
+                    let owner = path[..<root.lowerBound].split(separator: "/").last.map(String.init)
+                    agent = (String(parts[0]), workspace == nil ? nil : owner)
+                    rule = store
+                } else {
+                    guard let chat = AIRule.editorChatRule(at: path, storage: AIRule.linuxEditorStorage)
+                    else { throw Failure.invalid }
+                    rule = chat
+                }
             } else {
                 guard let index, rules.indices.contains(index),
-                      !splitStore || rules[index].layout == .children,
+                      !splitStore || [.children, .files].contains(rules[index].layout),
                       !directModel || rules[index].kind == .models,
                       !results || rules[index].relativePath == ".claude/projects" else { throw Failure.invalid }
                 rule = rules[index]
                 if relocated {
                     guard deep, workspace != nil, !directModel,
-                          (rule.layout == .file && rule.reviewOnly) || rule.relativePath.hasPrefix(".codex/") ||
+                          rule.recognizesLooseDatabase || rule.relativePath.hasPrefix(".codex/") ||
                             rule.relativePath.hasPrefix(".claude/") else { throw Failure.invalid }
                 }
             }
@@ -438,7 +466,8 @@ struct DockerAIService: Sendable {
                 records.removeLast()
                 if records.isEmpty { return }
             }
-            guard metadata.hasSuffix("\n"), !records.isEmpty, tag != "model" || records.count == 1,
+            let singleFile = tag == "model" || (agent != nil && layout == .file)
+            guard metadata.hasSuffix("\n"), !records.isEmpty, !singleFile || records.count == 1,
                   layout == .files ? records.count == count : count == 1 else { throw Failure.invalid }
             var batch: [AIItem] = []
             items: for (offset, path) in paths.enumerated() {
@@ -481,6 +510,10 @@ struct DockerAIService: Sendable {
                         }
                     }
                 }
+                if let agent {
+                    discovery = "OpenClaw agent \(agent.id) · \(rule.relativePath)"
+                    projectName = agent.project
+                }
                 if project {
                     protection = "Review only. Inside a project workspace."
                     discovery = "Project workspace · \(rule.relativePath)"
@@ -490,7 +523,7 @@ struct DockerAIService: Sendable {
                     }
                 }
                 if relocated {
-                    let database = rule.reviewOnly && rule.layout == .file
+                    let database = rule.recognizesLooseDatabase
                     let name = (rule.relativePath as NSString).lastPathComponent
                     protection = "Review only. Possible copy of \(rule.tool) data."
                     discovery = database ? "Deep scan · database filename" : "Recognized \(rule.tool) home · \(name)"
@@ -547,6 +580,10 @@ struct DockerAIService: Sendable {
                         note(path, .limited, "Skipped a chat folder that was no longer a directory.")
                         continue items
                     }
+                    if agent != nil, !measured, type != (layout == .directory ? 0x4000 : 0x8000) {
+                        note(path, .limited, "Skipped an OpenClaw store whose file type changed.")
+                        continue items
+                    }
                     measured = true
                     if standalone, type != 0x8000 {
                         note(path, .limited, "Skipped a model path that was no longer a regular file.")
@@ -569,7 +606,7 @@ struct DockerAIService: Sendable {
                     latest = max(latest, modified)
                     if protection == nil { hash.update(data: Data("\(line)\n".utf8)) }
                 }
-                guard (!standalone && tag != "editor") || measured else { throw Failure.invalid }
+                guard (!standalone && tag != "editor" && agent == nil) || measured else { throw Failure.invalid }
                 if rule.relativePath == "apptec-agent" && path.hasSuffix("/worktrees") {
                     protection = "Reserved for Git worktrees"
                 }
@@ -616,7 +653,8 @@ struct DockerAIService: Sendable {
     shift 9
     scan_mode=$1 chat_folders=$2 copilot_folders=$3 model_roots=:$4:
     codex_databases=$5 codex_folders=:$6: claude_folders=:$7: hf_folders=:$8:
-    shift 8
+    agent_stores=$9
+    shift 9
     gguf= safetensors=
     if [ "$scan_mode" = deep ]; then gguf='?*.gguf' safetensors='?*.safetensors'; fi
     fmt='%d %i %f %h %b %s %Y %Z'
@@ -677,6 +715,7 @@ struct DockerAIService: Sendable {
         while [ -n "$parent_path" ]; do
             if [ -d "$parent_path" ]; then
                 if [ ! -x "$parent_path" ]; then denied "$parent_path"; return 1; fi
+                if [ "$nested_mounts" = yes ] && ! unmounted "$parent_path/.git" parent; then return 1; fi
                 [ ! -e "$parent_path/.git" ] && [ ! -L "$parent_path/.git" ] || return 1
             fi
             parent_path=${parent_path%/*}
@@ -866,8 +905,8 @@ struct DockerAIService: Sendable {
         done
         printf 'models\0%s\0' "$home"
     }
-    # A mount inside one chat must not hide another chat in the same workspace.
-    editor_directory() {
+    # A mounted child only excludes that store, leaving its siblings visible.
+    storage_directory() {
         if [ "$nested_mounts" = yes ] && ! unmounted "$1" "$2"; then skipped "$1"; return 1; fi
         if [ -L "$1" ]; then skipped "$1"; return 1; fi
         [ -d "$1" ] || return 1
@@ -886,7 +925,7 @@ struct DockerAIService: Sendable {
         while [ -n "$chat_names" ]; do
             chat=$1/${chat_names%%:*}
             chat_names=${chat_names#*:}
-            editor_directory "$chat" leaf || continue
+            storage_directory "$chat" leaf || continue
             inspect_item "$chat"
         done
         return 0
@@ -895,11 +934,50 @@ struct DockerAIService: Sendable {
         editor_remaining=4096
         for workspace in "$base"/* "$base"/.[!.]* "$base"/..?*; do
             [ "${workspace##*/}" != .git ] || continue
-            editor_directory "$workspace" parent || continue
+            storage_directory "$workspace" parent || continue
             editor_chats "$workspace" "$chat_folders" || return
             for extension in "$workspace"/[gG][iI][tT][hH][uU][bB].[cC][oO][pP][iI][lL][oO][tT]-[cC][hH][aA][tT]; do
-                editor_directory "$extension" parent || continue
+                storage_directory "$extension" parent || continue
                 editor_chats "$extension" "$copilot_folders" || return
+            done
+        done
+    }
+    # Single-file discoveries never need a recursive walk, even if the
+    # filename is replaced by a directory between detection and stat.
+    inspect_file() {
+        printf '%s\0%s\0%s\0' "$1" 1 "$2"
+        stat -c "$fmt" "$2" 2>/dev/null || echo incomplete
+        printf '\0'
+    }
+    openclaw_agents() {
+        agent_remaining=4096
+        for agent in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+            [ "${agent##*/}" != .git ] || continue
+            storage_directory "$agent" parent || continue
+            if [ "$agent_remaining" -le 0 ]; then printf 'agent-limit\0%s\0' "$base"; return; fi
+            agent_remaining=$((agent_remaining - 1))
+            # Never enumerate the agent's configuration or database folder.
+            agent_paths=$agent_stores: agent_parent=
+            while [ -n "$agent_paths" ]; do
+                store=${agent_paths%%:*}
+                agent_paths=${agent_paths#*:}
+                path=$agent/${store%/}
+                case "$store" in
+                    */)
+                        storage_directory "$path" leaf || continue
+                        inspect_item "$path"
+                        continue ;;
+                esac
+                if [ "${path%/*}" != "$agent_parent" ]; then
+                    agent_parent=${path%/*} accessible=no
+                    if storage_directory "$agent_parent" parent && physical "$agent_parent"; then accessible=yes; fi
+                fi
+                [ "$accessible" = yes ] || continue
+                if [ "$nested_mounts" = yes ] && ! unmounted "$path"; then skipped "$path"; continue; fi
+                if [ -L "$path" ]; then skipped "$path"; continue; fi
+                [ -f "$path" ] || continue
+                if [ "$nested_mounts" = no ] && ! unmounted "$path"; then skipped "$path"; continue; fi
+                inspect_file openclaw "$path"
             done
         done
     }
@@ -908,6 +986,37 @@ struct DockerAIService: Sendable {
         workspace=${workspace%%/*}
         case "${workspace%-*}" in apptec-agent|claude|codex) ;; *) return 1 ;; esac
         case "${workspace##*-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+    }
+    # Mixed stores have a local root, but some direct branches cross mounts.
+    # Reject the entire branch before checking even its type or existence.
+    local_entry() {
+        if ! unmounted "$1" || [ -L "$1" ]; then skipped "$1"; return 1; fi
+        [ -e "$1" ] || return 1
+        split_remaining=$((split_remaining - 1))
+        if [ "$split_remaining" -lt 0 ]; then printf 'store-limit\0%s\0' "$base"; return 1; fi
+        return 0
+    }
+    session_find() {
+        if [ "$split_store" = no ]; then find "$base" "$@"; return; fi
+        # Starting below the root must not bypass find's Git boundary.
+        if ! unmounted "$base/.git" parent || [ -L "$base/.git" ] || [ -e "$base/.git" ]; then
+            skipped
+            return
+        fi
+        # Prepend bounded groups of absolute paths to the same find expression.
+        session_count=0 session_complete=yes
+        for entry in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+            if ! local_entry "$entry"; then [ "$split_remaining" -ge 0 ] || break; continue; fi
+            set -- "$entry" "$@"
+            session_count=$((session_count + 1))
+            if [ "$session_count" -eq 16 ]; then
+                find "$@" || session_complete=no
+                shift "$session_count"
+                session_count=0
+            fi
+        done
+        if [ "$session_count" -gt 0 ]; then find "$@" || session_complete=no; fi
+        [ "$session_complete" = yes ]
     }
     visit() {
         area=$1 home=$2
@@ -986,7 +1095,7 @@ struct DockerAIService: Sendable {
                     else
                         [ "$scope" = home ] || continue
                     fi
-                    # Editor and relocated batches have their own read-only tags.
+                    # Specialized inventory batches keep their own read-only tags.
                     case "$index" in [0-9]*) index=!$index ;; esac ;;
                 *) [ "$scope" = "$area" ] || continue ;;
             esac
@@ -997,17 +1106,19 @@ struct DockerAIService: Sendable {
                 # A renamed group is a search root, never a measured or removable item.
                 if [ "$area" = scratch ]; then
                     if ! unmounted "$base/.git" parent; then skipped; continue; fi
-                elif [ "$layout" = editor ]; then
+                elif [ "$layout" = editor ] || [ "$layout" = openclaw ]; then
                     if ! unmounted "$base" parent; then skipped; continue; fi
                 elif ! unmounted "$base"; then
                     # A local child beside a mount is useful for inventory. Removal
                     # continues to require the entire catalog location to be clear.
-                    if [ -z "$wanted" ] && [ "$layout" = children ] && unmounted "$base" parent; then
-                        split_store=yes
+                    if [ -z "$wanted" ] && { [ "$layout" = children ] || [ "$layout" = files ]; } &&
+                        unmounted "$base" parent; then
+                        split_store=yes split_remaining=4096
                         case "$index" in [0-9]*) index=^$index ;; esac
                     else skipped; continue; fi
                 fi
             fi
+            if [ "$layout" = openclaw ] && [ -L "$home/${relative%%/*}" ]; then skipped; continue; fi
             [ -e "$base" ] || [ -L "$base" ] || continue
             if [ "$nested_mounts" = no ] && ! unmounted "$base"; then skipped; continue; fi
             # If this is a tool home, do not offer its children as generic scratch.
@@ -1048,7 +1159,7 @@ struct DockerAIService: Sendable {
             fi
             if [ "$area" != project ]; then
                 if ! eligible_root; then skipped; continue; fi
-            elif [ "$layout" = editor ]; then
+            elif [ "$layout" = editor ] || [ "$layout" = openclaw ]; then
                 # Revisit an overlapping home only when the home pass skipped a Git checkout.
                 case "$home" in
                     "$HOME") eligible_root && continue ;;
@@ -1078,10 +1189,14 @@ struct DockerAIService: Sendable {
             fi
             case "$layout" in
                 editor) editor_workspaces ;;
+                openclaw) openclaw_agents ;;
                 directory|file) inspect_item "$base" ;;
                 children)
                     for entry in "$base"/* "$base"/.[!.]* "$base"/..?*; do
-                        if [ "$split_store" = yes ] && ! unmounted "$entry"; then skipped "$entry"; continue; fi
+                        if [ "$split_store" = yes ] && ! local_entry "$entry"; then
+                            [ "$split_remaining" -ge 0 ] || break
+                            continue
+                        fi
                         if [ "$relative" = apptec-agent ] && physical "$entry" && [ -d "$entry/worktrees" ]; then
                             if [ ! -e "$entry/.git" ] && [ ! -L "$entry/.git" ] && [ -d "$entry/scratch" ]; then
                                 inspect_item "$entry/scratch"
@@ -1097,7 +1212,7 @@ struct DockerAIService: Sendable {
                     fi
                     outputs=
                     if [ "${relative%%/*}" = .claude ]; then outputs="~$index"; fi
-                    find "$base" -xdev -type d -exec /bin/sh -c '
+                    session_find -xdev -type d -exec /bin/sh -c '
                             folder=$1 root=$2 outputs=$3
                             shift 3
                             skip() { printf "skip\0%s\0" "$folder"; exit 0; }
@@ -1313,9 +1428,7 @@ struct DockerAIService: Sendable {
                 if [ "$models_remaining" -le 0 ]; then limited=yes; continue; fi
                 if ! unmounted "$child"; then skipped "$child"; continue; fi
                 models_remaining=$((models_remaining - 1))
-                printf 'model\0%s\0%s\0' 1 "$child"
-                stat -c "$fmt" "$child" 2>/dev/null || echo incomplete
-                printf '\0'
+                inspect_file model "$child"
                 continue
             fi
             if [ "$depth" -ge 6 ] || [ "$remaining" -le 0 ]; then

@@ -12,7 +12,7 @@ struct AIPinnedScan: Sendable {
 
     let id = UUID()
     let pinnedAt = Date()
-    let deep: Bool
+    let mode: AIScanMode
     let locations: [Location]
 
     enum Change: String, CaseIterable, Sendable {
@@ -28,6 +28,13 @@ struct AIPinnedScan: Sendable {
         let delta: Int64
         var id: String { item.id }
         var current: Bool { change != .missing }
+        var before: Int64? {
+            switch change {
+            case .added: nil
+            case .missing: item.bytes
+            case .larger, .smaller: item.bytes - delta
+            }
+        }
     }
 
     struct Result: Sendable {
@@ -35,6 +42,9 @@ struct AIPinnedScan: Sendable {
         var waiting = 0
         var unavailable: [String] = []
         var rows: [Row] = []
+        var beforeBytes: Int64 = 0
+        var afterBytes: Int64 = 0
+        var netBytes: Int64 { afterBytes - beforeBytes }
 
         func matching(_ change: Change?, query: String) -> [Row] {
             var search = AIItemSearch(query)
@@ -45,11 +55,12 @@ struct AIPinnedScan: Sendable {
 
     func compare(with current: [Location]) async throws -> Result {
         var result = Result()
+        let byID = Dictionary(current.map { ($0.target.id, $0) }, uniquingKeysWith: { first, _ in first })
         for old in locations {
             try Task.checkCancellation()
             // A container can be renamed. A reused name never identifies the
             // original container, and an offline target is not an empty tree.
-            guard let latest = current.first(where: { $0.target.id == old.target.id && $0.scope == old.scope }) else {
+            guard let latest = byID[old.target.id], latest.scope == old.scope else {
                 result.unavailable.append(old.target.name)
                 continue
             }
@@ -58,6 +69,10 @@ struct AIPinnedScan: Sendable {
                 continue
             }
             result.compared += 1
+            // Compare whole locations. Summing path deltas would count a
+            // second link to a previously measured file as new disk usage.
+            result.beforeBytes += min(Int64.max - result.beforeBytes, old.items.totalBytes)
+            result.afterBytes += min(Int64.max - result.afterBytes, latest.items.totalBytes)
             var previous = [String: Int]()
             previous.reserveCapacity(old.items.count)
             for (index, item) in old.items.enumerated() {

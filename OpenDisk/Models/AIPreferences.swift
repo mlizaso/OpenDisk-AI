@@ -8,7 +8,14 @@ final class AIPreferences {
     var plan: AIPlan { didSet { save(plan, "plan") } }
     private(set) var presets: [String: AIPlan] { didSet { save(presets, "presets") } }
     var sort: AIResultSort { didSet { save(sort, "sort") } }
-    var roots: [String] { didSet { save(roots, "roots") } }
+    var roots: [String] {
+        didSet {
+            save(roots, "roots")
+            pausedRoots.formIntersection(roots)
+        }
+    }
+    private(set) var pausedRoots: Set<String> { didSet { save(pausedRoots, "pausedRoots") } }
+    var scanRoots: [String] { roots.filter { !pausedRoots.contains($0) } }
     private(set) var keepIndex: AIKeepRules.Index
     private(set) var keep: AIKeepRules {
         didSet {
@@ -40,7 +47,9 @@ final class AIPreferences {
         plan = read("plan", AIPlan())
         presets = read("presets", [:])
         sort = read("sort", AIResultSort.largest)
-        roots = read("roots", [])
+        let savedRoots = read("roots", [String]())
+        roots = savedRoots
+        pausedRoots = read("pausedRoots", Set<String>()).intersection(savedRoots)
         let decoded = defaults?.object(forKey: "ai.keep") == nil ? AIKeepRules() : read("keep", .unreadable)
         let rules = decoded.valid ? decoded : AIKeepRules.unreadable
         keep = rules
@@ -60,6 +69,12 @@ final class AIPreferences {
     }
 
     func setKeep(_ rules: AIKeepRules) { keep = rules }
+
+    func includeRoot(_ path: String, enabled: Bool) {
+        guard roots.contains(path) else { return }
+        if enabled { pausedRoots.remove(path) }
+        else { pausedRoots.insert(path) }
+    }
 
     func presetName(_ input: String) -> String? {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,6 +1,18 @@
 import CryptoKit
 import Foundation
 
+enum AIScanMode: String, Encodable, Sendable {
+    case quick, deep, folders
+
+    var title: String {
+        switch self {
+        case .quick: "Regular scan"
+        case .deep: "Deep scan"
+        case .folders: "Added folders only"
+        }
+    }
+}
+
 struct AIHistory: Codable, Sendable {
     struct Sample: Codable, Sendable {
         let key: String
@@ -35,9 +47,9 @@ struct AIHistory: Codable, Sendable {
         try container.encode(samples, forKey: .samples)
     }
 
-    static func key(for target: AITarget, deep: Bool, roots: [String], excluded: [String] = [],
+    static func key(for target: AITarget, mode: AIScanMode, roots: [String], excluded: [String] = [],
                     overrides: [String] = []) -> String {
-        let scope = target == .mac ? [deep ? "deep" : "quick"] + roots.sorted() : (deep ? ["deep"] : [])
+        let scope = [mode.rawValue] + (target == .mac ? roots.sorted() : [])
         // Change only when discovery coverage changes. New catalog matches
         // can predate the upgrade and must not trigger a growth notification.
         let input = (["inventory-v3", target.id] + scope).joined(separator: "\0")
@@ -129,7 +141,6 @@ struct AIHistory: Codable, Sendable {
 
 // Deliberately whitelist aggregates. Even warnings and tool names can contain user-provided strings.
 struct AIShareReport: Encodable {
-    enum Mode: String, Encodable { case quick, deep }
     enum DockerDiscovery: String, Encodable { case excluded, listed, unavailable, notChecked }
 
     struct Coverage: Encodable {
@@ -162,13 +173,13 @@ struct AIShareReport: Encodable {
     }
     let complete: Bool
     let checkedTargets: Int
-    let mode: Mode
+    let mode: AIScanMode
     let dockerDiscovery: DockerDiscovery
     let coverage: Coverage
     let summaries: [Summary]
 
-    init(reports: [AIReport], incomplete: Bool, deep: Bool, dockerDiscovery: DockerDiscovery) {
-        mode = deep ? .deep : .quick
+    init(reports: [AIReport], incomplete: Bool, mode: AIScanMode, dockerDiscovery: DockerDiscovery) {
+        self.mode = mode
         self.dockerDiscovery = dockerDiscovery
         coverage = Coverage(reports)
         let accountedFor = dockerDiscovery == .excluded || dockerDiscovery == .listed

@@ -303,6 +303,57 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("OpenClaw counts each agent's sessions and named database stores without walking configuration")
+    func openClaw() async throws {
+        try await withFixture { root, service in
+            let agents = root.appendingPathComponent(".openclaw/agents")
+            let main = agents.appendingPathComponent("main")
+            let sessions = try write(main, "sessions/first.jsonl").deletingLastPathComponent()
+            try write(sessions, "other/session.jsonl")
+            let db = "agent/openclaw-agent.sqlite"
+            let files = try ["", "-wal", "-shm", "-journal"].map { try write(main, db + $0).path }
+            let second = try write(agents, "other/sessions/second.jsonl").deletingLastPathComponent()
+            let copy = root.appendingPathComponent("copy/.openclaw/agents/mirror")
+            let copied = try write(copy, db)
+            for path in ["sessions.jsonl", "agent/auth.json", "agent/openclaw-agent.sqlite.old",
+                         "agent/unrelated.sqlite", "configuration/private.gguf", ".codex/history.jsonl"] {
+                try write(main, path)
+            }
+            try write(copy, "config/rollout-extra.jsonl")
+            try write(root, "ordinary/" + db)
+            try write(root, "misnamed/agents/test/" + db)
+            try write(agents, "wrong/sessions")
+            try write(agents, "wrong/" + db + "/not-a-file")
+            try FileManager.default.createSymbolicLink(at: agents.appendingPathComponent("alias"), withDestinationURL: main)
+            let link = agents.appendingPathComponent("linked")
+            try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: link.appendingPathComponent("agent"),
+                                                       withDestinationURL: main.appendingPathComponent("agent"))
+            let quick = await service.scan()
+            let expected = files + [sessions.path, second.path]
+            #expect(quick.warnings.isEmpty && quick.items.count == expected.count)
+            #expect(Set(quick.items.map(\.path)) == Set(expected))
+            #expect(quick.items.totalBytes == 7 * 4096)
+            let roots = [agents.path, main.path, copy.path, copied.deletingLastPathComponent().path]
+            let deep = await service.scan(deep: true, additionalRoots: roots)
+            let added = await service.scan(additionalRoots: roots)
+            let selected = await service.scanFolders(roots)
+            for report in [deep, added, selected] {
+                #expect(report.items.count == 7 && report.items.totalBytes == 8 * 4096)
+                #expect(Set(report.items.map(\.path)) == Set(expected + [copied.path]))
+                #expect(report.items.allSatisfy { $0.tool == "OpenClaw" && $0.kind == .sessions && $0.protection != nil })
+                #expect(report.items.first { $0.path == copied.path }?.discovery?.contains("mirror") == true)
+            }
+            let agent = await service.scanFolders([main.path])
+            #expect(Set(agent.items.map(\.path)) == Set(files + [sessions.path]))
+            let dbOnly = await service.scanFolders([main.path + "/agent"])
+            #expect(Set(dbOnly.items.map(\.path)) == Set(files))
+            let sessionsOnly = await service.scanFolders([sessions.path])
+            #expect(sessionsOnly.items.map(\.path) == [sessions.path])
+            #expect(selected.items.allSatisfy { $0.fingerprint.isEmpty })
+        }
+    }
+
     @Test("Ollama tags count actual allocated blobs once and expose partial downloads and missing layers")
     func ollamaModels() async throws {
         try await withFixture { root, service in
@@ -549,7 +600,10 @@ struct MacAIServiceTests {
                 "archived/.copilot/history-session-state/old/events.jsonl",
                 "outputs/.claude/projects/team/\(UUID().uuidString)/tool-results/answer.txt",
                 "copilot/.github/copilot-instructions.md", "claude/.claude/rules/project.md",
-                "shared/.cache/huggingface/hub/blobs/ab/weights", "locks/.cache/huggingface/hub/.locks/models--demo/lease"
+                "shared/.cache/huggingface/hub/blobs/ab/weights", "locks/.cache/huggingface/hub/.locks/models--demo/lease",
+                "agent/.openclaw/agents/main/agent/openclaw-agent.sqlite",
+                "copied/.config/Code/User/globalStorage/kilocode.kilo-code/tasks/session",
+                "recovery/.gemini/tmp/project/checkpoint", "brain/.gemini/antigravity/brain/job/data"
             ]
             var protected = Set<String>()
             for store in stores {
@@ -1130,6 +1184,228 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("A folder-only scan measures selected stores without running the home, temporary or deep scans")
+    func selectedFoldersOnly() async throws {
+        try await withFixture { root, service in
+            let chosen = root.appendingPathComponent(".codex")
+            let session = try write(chosen, "sessions/year/record.jsonl")
+            let history = try write(chosen, "history.jsonl")
+            let log = try write(chosen, "log/latest")
+            let scratch = try write(chosen, "tmp/job/notes").deletingLastPathComponent()
+            try write(scratch, ".git/ignored.gguf")
+            try write(scratch, ".Trash/ignored.jsonl")
+            try write(chosen, "sessions/.Trashes/ignored.jsonl")
+            try write(chosen, "auth.json")
+            try write(root, ".claude/history.jsonl")
+            try write(root, "apptec-agent/outside/file")
+            let outside = try write(root, "outside/.codex/history.jsonl")
+            try FileManager.default.createSymbolicLink(at: chosen.appendingPathComponent("alias"),
+                                                       withDestinationURL: outside.deletingLastPathComponent())
+            let paths = [chosen.path, chosen.path + "/sessions", chosen.path + "/tmp/job", chosen.path + "/"]
+            let report = await service.scanFolders(paths)
+            #expect(report.warnings.isEmpty)
+            #expect(report.items.count == 4 && report.items.totalBytes == 4 * 4096)
+            #expect(Set(report.items.map(\.path)) == [session.path, history.path, log.path, scratch.path])
+            #expect(report.coverage.contains { $0.path == chosen.path && $0.state == .checked })
+            #expect(report.coverage.allSatisfy { $0.path.hasPrefix(chosen.path) })
+            for item in report.items {
+                #expect(item.protection != nil && item.fingerprint.isEmpty)
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+            let empty = await service.scanFolders([])
+            #expect(empty.items.isEmpty && empty.coverage.isEmpty)
+        }
+    }
+
+    @Test("Folder-only discovery recognizes configured stores inside the selection and ignores their neighbors")
+    func selectedOverrides() async throws {
+        try await withFixture { root, _ in
+            let drive = root.appendingPathComponent("selected")
+            let custom = drive.appendingPathComponent("agent")
+            let transcripts = try write(custom, "sessions/team/record.jsonl")
+            let history = try write(custom, "history.jsonl")
+            let temporary = try write(drive, "T/codex/run/debug").deletingLastPathComponent()
+            let cache = try write(drive, "shared/models--team--demo/weights.gguf").deletingLastPathComponent()
+            let neighbor = try write(drive, "shared/repo/.codex/history.jsonl")
+            let backup = try write(drive, "agent/sessions/nested/projects/team/record.jsonl")
+            for path in ["agent/sessions/nested/private.jsonl", "agent/auth.json", "T/other/data", "shared/other/file"] {
+                try write(drive, path)
+            }
+            try write(root, "outside/whisper/model")
+            let environment = [
+                "CODEX_HOME": custom.path, "CLAUDE_CONFIG_DIR": custom.path + "/sessions/nested",
+                "HF_HUB_CACHE": drive.path + "/shared", "XDG_CACHE_HOME": root.path + "/outside"
+            ]
+            let service = MacAIService(home: root.path, temporaryDirectories: [drive.path + "/T"],
+                                       deepRoots: [root.path], environment: environment) { _ in
+                Issue.record("Selected locations must be read-only.")
+            }
+            let report = await service.scanFolders([drive.path, custom.path, drive.path + "/shared"])
+            let expected = [transcripts, history, temporary, cache, neighbor, backup]
+            #expect(report.items.count == expected.count && report.items.totalBytes == 6 * 4096)
+            #expect(Set(report.items.map(\.path)) == Set(expected.map(\.path)))
+            #expect(report.items.first { $0.path == cache.path }?.tool == "Hugging Face")
+            #expect(report.items.first { $0.path == backup.path }?.tool == "Claude Code")
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+            #expect(report.coverage.allSatisfy { $0.path.hasPrefix(drive.path) })
+        }
+    }
+
+    @Test("Selecting one project, transcript year or editor task never includes siblings from its parent store")
+    func addedStoreSubfolders() async throws {
+        try await withFixture { root, service in
+            let copy = root.appendingPathComponent("backup")
+            let id = UUID().uuidString
+            let project = copy.appendingPathComponent(".claude/projects/demo")
+            let session = try write(project, "record.jsonl")
+            let output = try write(project, "\(id)/tool-results/output.txt").deletingLastPathComponent()
+            try write(output, "reply.jsonl")
+            let year = try write(copy, ".codex/sessions/2025/chat.jsonl")
+            let task = "Library/Application Support/Code/User/globalStorage/kilocode.kilo-code/tasks"
+            let run = try write(copy, "\(task)/selected/data").deletingLastPathComponent()
+            let cursor = try write(copy, ".cursor/projects/repo/session").deletingLastPathComponent()
+            for path in [".claude/projects/other/record.jsonl", ".claude/projects/demo/memory/private.md",
+                         ".codex/sessions/2024/other.jsonl", "\(task)/sibling/data", ".cursor/projects/neighbor/old"] {
+                try write(copy, path)
+            }
+            let unrelated = try write(copy, "other/sessions/2025/private.jsonl").deletingLastPathComponent()
+            let wrongType = try write(copy, ".codex/history.jsonl/example/private.jsonl").deletingLastPathComponent()
+            let paths = [project, year.deletingLastPathComponent(), run, cursor, unrelated, wrongType, output].map(\.path)
+            let selected = await service.scanFolders(paths)
+            let added = await service.scan(additionalRoots: paths)
+            for report in [selected, added] {
+                #expect(report.items.count == 5 && report.items.totalBytes == 6 * 4096)
+                #expect(Set(report.items.map(\.path)) == [session.path, output.path, year.path, run.path, cursor.path])
+                #expect(report.items.allSatisfy { $0.protection != nil })
+                #expect(report.items.first { $0.path == output.path }?.project == "demo")
+                #expect(report.items.first { $0.path == cursor.path }?.project == "repo")
+                #expect(report.items.first { $0.path == run.path }?.tool == "Kilo Code")
+            }
+            let outputs = await service.scanFolders([output.path])
+            #expect(outputs.items.map(\.path) == [output.path])
+            #expect(outputs.items.first?.project == "demo" && outputs.items.totalBytes == 8192)
+        }
+    }
+
+    @Test("A folder-only scan separates configured homes inside aggregates without counting unrelated files")
+    func selectedAggregateOverrides() async throws {
+        try await withFixture { root, _ in
+            let selected = root.appendingPathComponent("selected")
+            let job = selected.appendingPathComponent(".codex/cache/job")
+            let custom = job.appendingPathComponent("state")
+            let session = try write(custom, "history.jsonl")
+            try write(custom, "credentials.json")
+            try write(custom, "other.jsonl")
+            try write(job, "data")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["CODEX_HOME": custom.path]) { _ in
+                Issue.record("Nested configured homes must stay protected.")
+            }
+            for paths in [[selected.path], [job.path], [custom.path, job.path, selected.path]] {
+                let report = await service.scanFolders(paths)
+                #expect(report.items.count == 2 && report.items.totalBytes == 8192)
+                #expect(Set(report.items.map(\.path)) == [job.path, session.path])
+                #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+            }
+        }
+    }
+
+    @Test("Folder-only scans distinguish configured aliases from independent case-sensitive folders")
+    func selectedCaseVariants() async throws {
+        try await withFixture { root, _ in
+            let chosen = root.appendingPathComponent("chosen")
+            let upper = chosen.appendingPathComponent("Tool")
+            let lower = chosen.appendingPathComponent("tool")
+            try write(upper, "history.jsonl")
+            try write(upper, "shared/models--demo/weights.bin")
+            let distinct = !FileManager.default.fileExists(atPath: lower.path)
+            if distinct {
+                try write(lower, "history.jsonl")
+                try write(lower, "shared/models--demo/weights.bin")
+            }
+            let service = MacAIService(home: root.path, temporaryDirectories: [],
+                                       environment: ["CODEX_HOME": lower.path, "HF_HUB_CACHE": lower.path + "/shared"]) {
+                _ in Issue.record("A selected store must be read-only.")
+            }
+            let actual = distinct ? lower : upper
+            let report = await service.scanFolders([chosen.path])
+            #expect(report.items.count == 2 && report.items.totalBytes == 8192)
+            #expect(Set(report.items.map(\.path)) == [actual.path + "/history.jsonl", actual.path + "/shared/models--demo"])
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        }
+    }
+
+    @Test("Folder scans reject links, excluded paths and cancellation before visiting any other location")
+    func scopedExclusions() async throws {
+        // Test startup-root rejection without ever asking the scanner to open it.
+        for raw in ["/", "////", "/.", "/tmp/..", "/.Git", "/.Trashes", "/bad\0path"] {
+            #expect(MacAIService.normalizedFolder(raw, allowRoot: false) == nil)
+        }
+        try await withFixture { root, service in
+            try write(root, ".codex/history.jsonl")
+            let folder = root.appendingPathComponent("scope")
+            try write(folder, ".git/hidden/.codex/history.jsonl")
+            try write(folder, ".Trashes/hidden/demo.gguf")
+            let alias = folder.appendingPathComponent("alias")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+            let report = await service.scanFolders([folder.path, folder.path + "/.git/hidden", alias.path,
+                                                    alias.path + "/.codex", folder.path + "/../.codex",
+                                                    folder.path + "/.Trashes", "relative"])
+            #expect(report.items.isEmpty)
+            #expect(report.coverage.filter { $0.state == .checked }.map(\.path) == [folder.path])
+            let cancelled = await Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await service.scanFolders([root.path])
+            }.value
+            #expect(cancelled.items.isEmpty && cancelled.coverage.isEmpty)
+        }
+    }
+
+    @Test("A copied OpenClaw agent inside a transcript folder exposes only the dedicated stores")
+    func nestedAgent() async throws {
+        try await withFixture { root, service in
+            let selected = root.appendingPathComponent(".codex/sessions")
+            let agent = selected.appendingPathComponent("archive/.openclaw/agents/demo")
+            let sessions = try write(agent, "sessions/conversation.jsonl").deletingLastPathComponent()
+            let database = try write(agent, "agent/openclaw-agent.sqlite")
+            try write(agent, "sessions/summary.txt")
+            try write(agent, "metadata/private.jsonl")
+            let quick = await service.scan()
+            let deep = await service.scan(deep: true)
+            let scoped = await service.scanFolders([selected.path])
+            for report in [quick, deep, scoped] {
+                #expect(report.items.count == 2 && report.items.totalBytes == 3 * 4096)
+                #expect(Set(report.items.map(\.path)) == [sessions.path, database.path])
+                #expect(report.items.allSatisfy { $0.protection != nil && $0.tool == "OpenClaw" })
+            }
+        }
+    }
+
+    @Test("Mac discovery recognizes copied Linux editor chat and task locations only under the exact layout")
+    func copiedEditorData() async throws {
+        try await withFixture { root, service in
+            let copy = root.appendingPathComponent("copy/.config")
+            let chat = try write(copy, "Cursor/User/workspaceStorage/id/chatSessions/data").deletingLastPathComponent()
+            let task = try write(copy, "Code/User/globalStorage/kilocode.kilo-code/tasks/run/data").deletingLastPathComponent()
+            let logs = try write(copy, "Windsurf/User/workspaceStorage/id/GitHub.copilot-chat/debug-logs/log")
+                .deletingLastPathComponent()
+            try write(copy, "Code/User/globalStorage/kilocode.kilo-code/settings.json")
+            try write(copy, "Unrelated/User/workspaceStorage/id/chatSessions/data")
+            try write(copy, "Cursor/User/workspaceStorage/id/other/chatSessions/data")
+            let quick = await service.scan()
+            #expect(quick.items.isEmpty)
+            let selected = await service.scanFolders([copy.path, chat.path])
+            let added = await service.scan(additionalRoots: [copy.path, task.path])
+            let deep = await service.scan(deep: true, additionalRoots: [copy.path, logs.path])
+            for report in [selected, added, deep] {
+                #expect(report.items.count == 3 && report.items.totalBytes == 3 * 4096)
+                #expect(Set(report.items.map(\.path)) == [chat.path, task.path, logs.path])
+                #expect(Set(report.items.map(\.tool)) == ["Cursor", "GitHub Copilot", "Kilo Code"])
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+        }
+    }
+
     @Test("Added roots work in both modes and do not duplicate nested, known or already measured items")
     func addedRoots() async throws {
         try await withFixture { root, _ in
@@ -1377,7 +1653,8 @@ struct MacAIServiceTests {
             let companion = try write(root, "elsewhere/logs_2.sqlite-journal")
             for path in ["offline/auth.json", "offline/sessions/notes.md", "copy/projects/memory.md",
                          "other/history.jsonl", "other/projects/data.jsonl", "other/sessions/data.jsonl",
-                         "other/cache/file", "other/opencode.db.old", "other/unrelated.sqlite-wal"] {
+                         "other/cache/file", "other/opencode.db.old", "other/unrelated.sqlite-wal",
+                         "other/session-store.db", "other/session-store.db-wal", "other/session-store.db-journal"] {
                 try write(root, path)
             }
             let normal = await service.scan()
@@ -1724,7 +2001,7 @@ struct MacAIServiceTests {
             var history = AIHistory()
             history.record(report, key: "test")
             #expect(history.samples.first?.bytes == 4096)
-            let summary = AIShareReport(reports: [report], incomplete: false, deep: false, dockerDiscovery: .excluded)
+            let summary = AIShareReport(reports: [report], incomplete: false, mode: .quick, dockerDiscovery: .excluded)
             #expect(summary.summaries.map(\.allocatedBytes).reduce(0, +) == 4096)
         }
     }

@@ -21,8 +21,11 @@ struct DockerScan {
                 "/root/.vscode-server/data/User/workspaceStorage/abc/GitHub.copilot-chat/transcripts",
                 "/root/.cursor-server/data/User/workspaceStorage/abc/chatSessions",
                 "/root/.cursor-server/data/User/globalStorage/rooveterinaryinc.roo-cline/tasks/task",
-                "/root/.copilot/history-session-state/session",
+                "/root/.copilot/history-session-state/session", "/root/.copilot/session-store.db-wal",
                 "/root/.codex/tmp/training", "/root/.codex/tmp/local",
+                "/root/.codex/sessions/run/messages.jsonl",
+                "/root/.openclaw/agents/main/sessions", "/root/.openclaw/agents/main/agent/openclaw-agent.sqlite",
+                "/app/team/repo/.openclaw/agents/work/agent/openclaw-agent.sqlite-wal",
             ]
             if deep {
                 expected.insert("/workspaces/team/.repo/.codex/log/example")
@@ -54,10 +57,14 @@ struct DockerScan {
                   report.items.allSatisfy({ $0.protection != nil && $0.fingerprint.isEmpty }),
                   report.items.contains(where: { $0.path == "/app/team/blobs" && $0.tool == "Ollama" }),
                   report.items.contains(where: { $0.path == "/app/team/models--demo" && $0.tool == "Hugging Face" }),
+                  report.items.filter({ $0.tool == "OpenClaw" && $0.bytes > 0 }).count == 3,
                   coveredOnce("/workspaces/team/mounted", .excluded), coveredOnce("/app/team/mounted", .excluded),
                   coveredOnce("/app/team/models--mounted", .excluded),
                   coveredOnce("/tmp/jobs/mounted", .excluded),
                   coveredOnce("/root/.codex/tmp/mounted", .excluded),
+                  coveredOnce("/root/.codex/sessions/shared", .excluded),
+                  coveredOnce("/app/team/repo/.claude/projects/shared", .excluded),
+                  coveredOnce("/root/.openclaw/agents/shared", .excluded),
                   coveredOnce("/app/team", .checked), coveredOnce("/app/team/repo", .checked),
                   coveredOnce("/app/team/alias", .excluded),
                   let first = links.first, first.bytes > 0, AIAllocation(links).total(links) == first.bytes else {

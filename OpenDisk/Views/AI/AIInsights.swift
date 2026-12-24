@@ -47,7 +47,7 @@ private struct AICoverageView: View {
             if workspace.scanning {
                 ProgressView().controlSize(.small)
                 Button("Stop scan", action: workspace.stop)
-            } else if preferences.includeDocker {
+            } else if preferences.includeDocker && workspace.scanMode != .folders {
                 Button("Refresh Docker", systemImage: "arrow.clockwise", action: workspace.refreshDocker)
                     .disabled(!workspace.canRefreshDocker)
                     .help("Find running containers again and keep the Mac results. Review or clear Docker selections first.")
@@ -63,11 +63,18 @@ private struct AICoverageView: View {
             if !query.isEmpty { Button("Clear") { query = "" }.buttonStyle(.link) }
         }
         List {
-            if let included = workspace.scannedWithDocker, included != preferences.includeDocker {
+            if workspace.scanMode == .folders {
+                Text("Only added folders are included. Start a regular or deep scan to check the usual Mac locations and optional containers.")
+                    .foregroundStyle(.secondary)
+            } else if let included = workspace.scannedWithDocker, included != preferences.includeDocker {
                 Label("Rescan to apply the Docker setting. Current results and selections are unchanged.",
                       systemImage: "info.circle").foregroundStyle(.secondary)
             }
             if filter == .all && query.isEmpty { extraLocations }
+            if !workspace.busy, workspace.reports[.mac] != nil, workspace.scanRoots != preferences.scanRoots {
+                Label("Rescan to apply your folder changes. The current Mac results are unchanged.",
+                      systemImage: "info.circle").foregroundStyle(.secondary)
+            }
             if !workspace.busy && preferences.includeDocker && workspace.selection.values.contains(where: { $0.target != .mac }) {
                 Text("Review or clear Docker selections before refreshing the container list.").foregroundStyle(.secondary)
             }
@@ -120,7 +127,7 @@ private struct AICoverageView: View {
                         Text(verbatim: target.name)
                         Spacer()
                         if let date = workspace.checkedAt[target] { Text(date, style: .time) }
-                        Button(target == .mac ? "Rescan Mac" : "Rescan") { workspace.retry(target) }
+                        Button(target == .mac ? (workspace.scanMode == .folders ? "Rescan folders" : "Rescan Mac") : "Rescan") { workspace.retry(target) }
                             .disabled(!workspace.canRetry(target))
                             .help(target == .mac ? "Refresh this Mac after clearing any Mac selections. Docker results stay in place." :
                                     "Refresh this container and recheck its selected items.")
@@ -143,10 +150,28 @@ private struct AICoverageView: View {
         Section("Extra Mac locations · checked on the next scan") {
             if workspace.preferences.roots.isEmpty {
                 Text("Choose a project folder or external drive for read-only discovery.").foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Button("Scan added folders only", systemImage: "folder.badge.magnifyingglass") {
+                        workspace.scanFolders()
+                        dismiss()
+                    }.disabled(!workspace.canScanFolders)
+                    Text(workspace.preferences.scanRoots.isEmpty ? "Check at least one folder to scan." :
+                        workspace.selection.isEmpty ? "Read-only. Skips other Mac locations and Docker." :
+                            "Review or clear your selection first.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Uncheck a folder to pause it. Its files can still appear through another location or a deep scan.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(workspace.preferences.roots, id: \.self) { path in
                 HStack {
-                    Text(verbatim: path).truncationMode(.middle)
+                    Toggle(isOn: Binding(
+                        get: { !workspace.preferences.pausedRoots.contains(path) },
+                        set: { workspace.preferences.includeRoot(path, enabled: $0) }
+                    )) {
+                        Text(verbatim: path).lineLimit(1).truncationMode(.middle).help(path)
+                    }.toggleStyle(.checkbox).disabled(workspace.busy)
                     Spacer()
                     Button("Forget") { workspace.preferences.roots.removeAll { $0 == path } }
                         .disabled(workspace.busy)
@@ -160,6 +185,7 @@ private struct AICoverageView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
+        panel.showsHiddenFiles = true
         panel.prompt = "Add to scans"
         panel.message = "OpenDisk AI will look for recognizable AI data in these folders on future scans."
         guard panel.runModal() == .OK else { return }

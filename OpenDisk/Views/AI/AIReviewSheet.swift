@@ -19,7 +19,17 @@ struct AIReviewSheet: View {
         let action = totals.dockerCount == 0 ? "Move to Trash" :
             totals.localCount == 0 ? "Delete permanently" : "Move to Trash and delete"
         VStack(alignment: .leading, spacing: 14) {
-            Text("Review selection").font(.title2.bold())
+            HStack {
+                Text("Review selection").font(.title2.bold())
+                Spacer()
+                Menu("Exclude category") {
+                    ForEach(review.kinds, id: \.self) { kind in
+                        Button("\(kind.title) (\(review.counts[kind, default: 0]))") { review.exclude(kind) }
+                    }
+                }
+                .fixedSize().disabled(items.isEmpty)
+                .help("Exclude every selected item in this category, including those outside your search")
+            }
             HStack {
                 Text("\(items.count) selected · \(ByteFormatter.formatFileSize(totals.bytes))")
                 Spacer()

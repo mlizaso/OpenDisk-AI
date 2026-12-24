@@ -63,7 +63,7 @@ struct OpenDiskApp: App {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(3600)) } catch { return }
                 guard workspace.preferences.hourly, !workspace.busy, workspace.selection.isEmpty,
-                      workspace.panel == nil, !workspace.deepScan else { continue }
+                      workspace.panel == nil, workspace.scanMode == .quick else { continue }
                 workspace.start()
             }
         }

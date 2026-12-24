@@ -214,6 +214,127 @@ struct DockerAIServiceTests {
         #expect(!AIHistory.complete(report))
     }
 
+    @Test("OpenClaw scans each session folder once and only the dedicated database files")
+    func openClawStores() async throws {
+        let fixture = try Fixture()
+        let root = "custom user/.openclaw/agents/main"
+        let database = "\(root)/agent/openclaw-agent.sqlite"
+        let sessions = try fixture.write("\(root)/sessions/chat.jsonl").deletingLastPathComponent()
+        let files = try ["", "-wal", "-shm", "-journal"].map { try fixture.write(database + $0).path }
+        let repo = "workspaces/repo/.openclaw/agents/research"
+        let project = try fixture.write("\(repo)/sessions/session.jsonl").deletingLastPathComponent()
+        let journal = try fixture.write("\(repo)/agent/openclaw-agent.sqlite-wal")
+        let deep = try fixture.write("app/team/.copy/.openclaw/agents/work/sessions/chat").deletingLastPathComponent()
+        try fixture.write("workspaces/repo/.git/config")
+        try fixture.write("\(repo)/sessions/embedded.gguf")
+        try fixture.write("\(repo)/agent/unrelated.safetensors")
+        try fixture.write("\(repo)/agent/auth-profiles.json")
+        try fixture.write("\(repo)/config/.codex/history.jsonl")
+        try fixture.write("\(root)/openclaw-agent.sqlite")
+        try fixture.write(database + "-backup")
+        try fixture.write("\(root)/other/sessions/chat")
+        try fixture.write("root/.openclaw/agents/.git/sessions/ignored")
+        try fixture.write("projects/unrelated/agent/openclaw-agent.sqlite")
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("custom user"))
+        try fixture.age()
+        var expected = Set(files + [sessions.path, project.path, journal.path])
+        for extended in [false, true] {
+            if extended { expected.insert(deep.path) }
+            let watched = try fixture.write("find-roots", "")
+            let report = await fixture.service.scan(target, deep: extended)
+            #expect(report.warnings.isEmpty && report.items.count == expected.count)
+            #expect(Set(report.items.map(\.path)) == expected)
+            #expect(report.items.allSatisfy {
+                $0.tool == "OpenClaw" && $0.kind == .sessions && $0.bytes > 0 &&
+                    $0.protection != nil && $0.fingerprint.isEmpty
+            })
+            let entry = try #require(report.items.first { $0.path == journal.path })
+            #expect(entry.project == "repo" && entry.discovery?.contains("research") == true)
+            let probes = try String(contentsOf: watched, encoding: .utf8).split(separator: "\n").map(String.init)
+            let folders = [sessions.path, project.path] + (extended ? [deep.path] : [])
+            #expect(probes.sorted() == folders.sorted())
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(entry) }
+        }
+    }
+
+    @Test("OpenClaw excludes mounted and linked stores without hiding an agent's local siblings")
+    func openClawBoundaries() async throws {
+        let fixture = try Fixture()
+        let root = "root/.openclaw/agents"
+        let first = "\(root)/first"
+        let name = "agent/openclaw-agent.sqlite"
+        let live = try fixture.write("\(first)/sessions/mounted/remote").deletingLastPathComponent()
+        let local = try fixture.write("\(first)/\(name)")
+        let bound = try fixture.write("\(first)/\(name)-wal")
+        let journal = try fixture.write("\(first)/\(name)-journal")
+        try fixture.link("\(first)/\(name)-shm", to: journal)
+        let second = try fixture.write("\(root)/second/sessions/data").deletingLastPathComponent()
+        let config = try fixture.write("\(root)/second/\(name)").deletingLastPathComponent()
+        let volume = try fixture.write("\(root)/third/sessions/data").deletingLastPathComponent().deletingLastPathComponent()
+        try fixture.link("\(root)/alias", to: second.deletingLastPathComponent())
+        try fixture.link("\(root)/links/agent", to: local.deletingLastPathComponent())
+        try fixture.link("\(root)/links/sessions", to: second)
+        try fixture.link("home/sam/.openclaw", to: fixture.root.appendingPathComponent("root/.openclaw"))
+        try fixture.write("\(root)/wrong/sessions")
+        try fixture.write("\(root)/wrong/\(name)/data")
+        try fixture.mount(live)
+        try fixture.inspect(workingDirectory: second, mounts: [
+            ["bind", bound.path, ""], ["tmpfs", config.path, ""], ["volume", volume.path, "external"]
+        ])
+        let watched = try fixture.write("find-roots", "")
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.warnings.isEmpty && Set(report.items.map(\.path)) == [local.path, journal.path, second.path])
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        for excluded in [live.deletingLastPathComponent(), bound, config, volume, second] {
+            #expect(report.coverage.filter { $0.state == .excluded && $0.path == excluded.path }.count == 1)
+        }
+        let roots = try String(contentsOf: watched, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(roots == [second.path])
+    }
+
+    @Test("Agent limits and changed database types preserve other project measurements")
+    func openClawLimits() async throws {
+        let fixture = try Fixture()
+        try fixture.write("agent-limit")
+        let root = "workspaces/a/.openclaw/agents"
+        let first = try fixture.write("\(root)/a/sessions/chat").deletingLastPathComponent()
+        try fixture.write("\(root)/b/sessions/ignored")
+        let model = try fixture.write("workspaces/z.gguf")
+        let changed = try fixture.write("root/.openclaw/agents/main/agent/openclaw-agent.sqlite")
+        let local = try fixture.write("root/.openclaw/agents/main/sessions/chat").deletingLastPathComponent()
+        try fixture.script("bin/stat", #"""
+            case "$3" in */agent/openclaw-agent.sqlite) echo '1 2 a1ff 1 8 42 1600000000 1600000000'; exit 0 ;; esac
+            shift 2
+            exec /usr/bin/stat -f '%d %i %Xp %l %b %z %m %c' "$@"
+            """#)
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(!AIHistory.complete(report))
+        #expect(Set(report.items.map(\.path)) == [first.path, model.path, local.path])
+        #expect(report.coverage.contains { $0.path == changed.path && $0.state == .limited })
+        #expect(report.coverage.contains { $0.path.hasSuffix("/" + root) && $0.state == .limited })
+        #expect(report.coverage.contains { $0.path.hasSuffix("/workspaces") && $0.state == .checked })
+    }
+
+    @Test("Nested OpenClaw agents protect scratch and transcripts without classifying unrelated folders")
+    func openClawProtection() async throws {
+        let fixture = try Fixture()
+        let job = try fixture.write("tmp/codex/job/output").deletingLastPathComponent()
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        let stale = try #require(before.items.first)
+        #expect(stale.blockedReason == nil)
+        let store = try fixture.write("tmp/codex/job/.openclaw/agents/main/agent/openclaw-agent.sqlite")
+        let chat = try fixture.write("root/.codex/sessions/saved/.openclaw/agents/local/sessions/chat.jsonl")
+        try fixture.write("tmp/codex/other/agents/main/data")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        let protected = report.items.filter { $0.protection != nil && $0.fingerprint.isEmpty }
+        #expect(Set(protected.map(\.path)) == [job.path, chat.path])
+        #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [fixture.root.path + "/tmp/codex/other"])
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(stale) }
+        #expect(FileManager.default.fileExists(atPath: store.path))
+    }
+
     @Test("Discovery pins local sockets and returns full running IDs")
     func discovery() async throws {
         let fixture = try Fixture()
@@ -389,6 +510,87 @@ struct DockerAIServiceTests {
         #expect(FileManager.default.fileExists(atPath: scratch.path))
     }
 
+    @Test("Mounted transcripts exclude the entire overlapping branch without hiding local sessions")
+    func mountedSessionSiblings() async throws {
+        let fixture = try Fixture()
+        let sessions = "root/.codex/sessions"
+        let projects = "app/repo/.claude/projects"
+        let outputs = "\(projects)/local/01234567-89ab-cdef-0123-456789abcdef/tool-results"
+        let checkout = "projects/repo/.codex/archived_sessions"
+        let chat = try fixture.write("\(sessions)/year/chat.jsonl")
+        let weights = try fixture.write("\(sessions)/year/weights.gguf")
+        let mounted = try fixture.write("\(sessions)/other/mounted/private.jsonl").deletingLastPathComponent()
+        let direct = try fixture.write("\(sessions)/mounted.jsonl")
+        try fixture.write("\(sessions)/other/same-branch.jsonl")
+        try fixture.write("\(sessions)/versioned/.git/config")
+        try fixture.write("\(sessions)/versioned/ignored.jsonl")
+        try fixture.link("\(sessions)/alias", to: mounted)
+        let transcript = try fixture.write("\(projects)/local/session.jsonl")
+        let result = try fixture.write("\(outputs)/response.jsonl").deletingLastPathComponent()
+        let remote = try fixture.write("\(projects)/shared/private.jsonl").deletingLastPathComponent()
+        let shared = try fixture.write("\(checkout)/shared/private.jsonl").deletingLastPathComponent()
+        try fixture.write("\(checkout)/.git/config")
+        try fixture.write("\(checkout)/versioned.jsonl")
+        // Exercise multiple find batches and the hidden-name pass.
+        var expected = Set([chat.path, transcript.path, result.path])
+        for index in 0...16 { expected.insert(try fixture.write("\(sessions)/\(index).jsonl").path) }
+        expected.insert(try fixture.write("\(sessions)/.hidden.jsonl").path)
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        let original = try #require(before.items.first { $0.path == chat.path })
+        #expect(original.blockedReason == nil)
+        try fixture.mount(mounted)
+        try fixture.inspect(mounts: [["volume", remote.path, "sessions"], ["bind", direct.path, ""],
+                                     ["tmpfs", shared.path, ""]])
+        let watched = try fixture.write("find-roots", "")
+        for deep in [false, true] {
+            if deep { expected.insert(weights.path) }
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty && report.items.count == expected.count)
+            #expect(Set(report.items.map(\.path)) == expected)
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+            for skipped in [mounted.deletingLastPathComponent(), direct, remote, shared] {
+                #expect(report.coverage.filter { $0.path == skipped.path && $0.state == .excluded }.count == 1)
+            }
+        }
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(original) }
+        #expect(FileManager.default.fileExists(atPath: chat.path))
+        let probes = try String(contentsOf: watched, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(probes.contains(chat.deletingLastPathComponent().path))
+        for root in [sessions, projects, checkout] {
+            #expect(!probes.contains(fixture.root.appendingPathComponent(root).path))
+        }
+        for branch in [mounted.deletingLastPathComponent(), direct, remote, shared,
+                       fixture.root.appendingPathComponent("\(sessions)/alias")] {
+            #expect(!probes.contains { $0 == branch.path || $0.hasPrefix(branch.path + "/") })
+        }
+    }
+
+    @Test("A mixed store entry limit preserves completed measurements and the enclosing workspace")
+    func mixedStoreLimit() async throws {
+        let fixture = try Fixture()
+        try fixture.write("store-limit")
+        let files = "app/repo/.codex/sessions"
+        let logs = "app/repo/.codex/log"
+        var expected = Set<String>()
+        var mounts: [[String]] = []
+        for base in [files, logs] {
+            expected.insert(try fixture.write("\(base)/a.jsonl").path)
+            try fixture.write("\(base)/b.jsonl")
+            let shared = try fixture.write("\(base)/mounted/file").deletingLastPathComponent()
+            mounts.append(["bind", shared.path, ""])
+        }
+        try fixture.inspect(mounts: mounts)
+        expected.insert(try fixture.write("app/z.gguf").path)
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(Set(report.items.map(\.path)) == expected)
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        let limited = report.coverage.filter { $0.state == .limited }
+        #expect(Set(limited.map(\.path)) == [fixture.root.path + "/" + files, fixture.root.path + "/" + logs])
+        #expect(report.warnings.count == 1 && !AIHistory.complete(report))
+        #expect(report.coverage.contains { $0.path.hasSuffix("/app") && $0.state == .checked })
+    }
+
     @Test("Project roots match only known artifacts and never authorize removal")
     func projectWorkspaces() async throws {
         let fixture = try Fixture()
@@ -490,6 +692,8 @@ struct DockerAIServiceTests {
         try fixture.write("\(codex)/auth.json")
         try fixture.write("\(claude)/settings.json")
         try fixture.write("src/export/other.db")
+        try fixture.write("src/export/session-store.db")
+        try fixture.write("src/export/session-store.db-wal")
         try fixture.write("src/export/opencode.db-backup")
         try fixture.write("code/client/history.jsonl")
         try fixture.write("code/client/log/unrelated")
@@ -1661,6 +1865,8 @@ struct DockerAIServiceTests {
         let stores = try [
             fixture.write("tmp/apptec-agent/state/.codex/state_5.sqlite"),
             fixture.write("tmp/apptec-agent/journal/.local/share/opencode/opencode.db-wal"),
+            fixture.write("tmp/apptec-agent/copied/session-store.db"),
+            fixture.write("tmp/apptec-agent/gemini/.gemini/tmp/project/checkpoint"),
             fixture.write("tmp/apptec-agent/recovery/.claude/file-history/recovery"),
         ]
         let ordinary = try fixture.write("tmp/apptec-agent/ordinary/db-backups/copy")
@@ -1938,6 +2144,12 @@ struct DockerAIServiceTests {
                 ./*) case "$PWD" in "$fixture"/*) ;; *) exit 7 ;; esac ;;
                 *) exit 7 ;;
             esac
+            if [ -f "$fixture/find-roots" ]; then
+                for path do
+                    [ "$path" != -xdev ] || break
+                    printf '%s\n' "$path" >> "$fixture/find-roots"
+                done
+            fi
             if [ -f "$fixture/guard-mounts" ]; then
                 case "$1" in
                     "$fixture/root/.codex"/*|"$fixture/custom user/.claude"/*|"$fixture/root/.ollama"/*)
@@ -2027,8 +2239,14 @@ struct DockerAIServiceTests {
             if [ -f "$fixture/project-limit" ]; then
                 body=$(printf '%s' "$body" | sed 's/|| remaining=4096/|| remaining=2/')
             fi
+            if [ -f "$fixture/store-limit" ]; then
+                body=$(printf '%s' "$body" | sed 's/split_remaining=4096/split_remaining=1/')
+            fi
             if [ -f "$fixture/editor-limit" ]; then
                 body=$(printf '%s' "$body" | sed 's/editor_remaining=4096/editor_remaining=1/')
+            fi
+            if [ -f "$fixture/agent-limit" ]; then
+                body=$(printf '%s' "$body" | sed 's/agent_remaining=4096/agent_remaining=1/')
             fi
             shift
             exec /bin/sh -c "$body" "$@"

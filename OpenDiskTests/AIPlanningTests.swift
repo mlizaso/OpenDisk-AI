@@ -146,6 +146,24 @@ struct AIPlanningTests {
         #expect(matches.hiddenSelected == 2)
     }
 
+    @Test("Pasted paths preserve trailing spaces, ignore image names and recognize Mac aliases only on Mac")
+    func pastedPaths() {
+        let remote = AITarget(id: "id", name: "test", image: "registry/other/tool:1")
+        let local = sample("/tmp/demo ")
+        let similar = sample("/tmp/demo")
+        let container = sample("/tmp/demo ", target: remote)
+        let rows = [local, similar, container]
+        for (term, expected) in [
+            ("/tmp/demo \n", [local, container]), ("/private/tmp/demo ", [local]),
+            ("/other/tool", []), ("registry/other/tool", [container])
+        ] {
+            var search = AIItemSearch(term)
+            #expect(rows.filter { search.matches($0) } == expected)
+        }
+        let review = AIReview(original: rows).matches("/private/tmp/demo ")
+        #expect(review.shownSelectedIDs == [local.id] && review.hiddenSelected == 2)
+    }
+
     @Test("Project search and inspection keep a source tied to its project, target and category")
     @MainActor
     func projectSources() async throws {
@@ -234,6 +252,28 @@ struct AIPlanningTests {
         let updated = await AIResults.prepare(items: items, request: query, now: visible.ageEligibleAt)
         #expect(updated.visibleIDs == [visible.id])
         #expect(updated.nextRefresh == nil && updated.eligibleBytes == 10)
+    }
+
+    @Test("Added roots default to active, remember pauses and drop paused paths when forgotten")
+    @MainActor
+    func pausedRoots() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roots = ["/Volumes/Offline", "/Users/fixture/projects"]
+        defaults.set(try JSONEncoder().encode(roots), forKey: "ai.roots")
+        let first = AIPreferences(defaults: defaults)
+        #expect(first.scanRoots == roots)
+        first.includeRoot(roots[0], enabled: false)
+        first.includeRoot("/unknown", enabled: false)
+        let second = AIPreferences(defaults: defaults)
+        #expect(second.roots == roots && second.scanRoots == [roots[1]])
+        #expect(second.pausedRoots == [roots[0]])
+        second.roots.removeFirst()
+        let third = AIPreferences(defaults: defaults)
+        #expect(third.pausedRoots.isEmpty)
+        third.roots = roots
+        #expect(third.scanRoots == roots)
     }
 
     @Test("Settings survive relaunch, and keep rules include surrounding folders but not siblings")
@@ -428,9 +468,9 @@ struct AIPlanningTests {
     @Test("History separates deep scans, custom roots and unavailable targets")
     func history() throws {
         var history = AIHistory()
-        let quick = AIHistory.key(for: .mac, deep: false, roots: [])
-        let deep = AIHistory.key(for: .mac, deep: true, roots: [])
-        let custom = AIHistory.key(for: .mac, deep: false, roots: ["/a"])
+        let quick = AIHistory.key(for: .mac, mode: .quick, roots: [])
+        let deep = AIHistory.key(for: .mac, mode: .deep, roots: [])
+        let custom = AIHistory.key(for: .mac, mode: .quick, roots: ["/a"])
         #expect(Set([quick, deep, custom]).count == 3)
         let now = Date.now
         let original = AIReport(target: .mac, items: [sample()])
@@ -515,13 +555,13 @@ struct AIPlanningTests {
 
     @Test("A different exclusion set or Docker scan depth starts a fresh comparison")
     func coverageChanges() throws {
-        let quick = AIHistory.key(for: docker, deep: false, roots: [])
-        #expect(quick != AIHistory.key(for: docker, deep: true, roots: []))
-        let changed = AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/mount", "/cache"])
-        #expect(changed == AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/cache", "/mount", "/cache"]))
+        let quick = AIHistory.key(for: docker, mode: .quick, roots: [])
+        #expect(quick != AIHistory.key(for: docker, mode: .deep, roots: []))
+        let changed = AIHistory.key(for: docker, mode: .quick, roots: [], excluded: ["/mount", "/cache"])
+        #expect(changed == AIHistory.key(for: docker, mode: .quick, roots: [], excluded: ["/cache", "/mount", "/cache"]))
         #expect(changed != quick)
-        #expect(AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/café"]) !=
-                AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/cafe\u{301}"]))
+        #expect(AIHistory.key(for: docker, mode: .quick, roots: [], excluded: ["/café"]) !=
+                AIHistory.key(for: docker, mode: .quick, roots: [], excluded: ["/cafe\u{301}"]))
         var history = AIHistory()
         history.record(AIReport(target: docker, items: [sample(target: docker)]), key: quick,
                        time: .now.addingTimeInterval(-60))
@@ -577,9 +617,10 @@ struct AIPlanningTests {
             (docker, false, [], docker.id),
             (docker, true, [], docker.id + "\0deep")
         ]
-        for (target, deep, roots, original) in cases {
+        let previousCatalog = cases.map { ($0.0, $0.1, $0.2, "inventory-v2\0" + $0.3) }
+        for (target, deep, roots, original) in cases + previousCatalog {
             let oldKey = Data(SHA256.hash(data: Data(original.utf8))).base64EncodedString()
-            let newKey = AIHistory.key(for: target, deep: deep, roots: roots)
+            let newKey = AIHistory.key(for: target, mode: deep ? .deep : .quick, roots: roots)
             let saved = """
             {"samples":[{"key":"\(oldKey)","time":\(oldTime.timeIntervalSinceReferenceDate),"tools":{"Codex":1024}}]}
             """
@@ -622,7 +663,7 @@ struct AIPlanningTests {
         #expect(AICoverageSection(target: docker, report: nil, filter: .issues, query: "") != nil)
         #expect(AICoverageSection(target: docker, report: nil, filter: .excluded, query: "") == nil)
         #expect(!AIHistory.complete(report))
-        let export = AIShareReport(reports: [report], incomplete: false, deep: true, dockerDiscovery: .listed)
+        let export = AIShareReport(reports: [report], incomplete: false, mode: .deep, dockerDiscovery: .listed)
         #expect(!export.complete)
         #expect(export.coverage.checked == 1 && export.coverage.excluded == 1)
         #expect(export.coverage.limited == 1 && export.coverage.denied == 1 && export.coverage.unavailable == 1)
@@ -649,7 +690,7 @@ struct AIPlanningTests {
     func export() throws {
         let report = AIReport(target: docker, items: [sample(target: docker)], warnings: ["sensitive-warning"],
                               coverage: [.init(path: "/private/source", state: .excluded, detail: "secret mount")])
-        let export = AIShareReport(reports: [report], incomplete: false, deep: true, dockerDiscovery: .listed)
+        let export = AIShareReport(reports: [report], incomplete: false, mode: .deep, dockerDiscovery: .listed)
         let payload = String(decoding: try JSONEncoder().encode(export), as: UTF8.self)
         for secret in ["private", "secret", "container-id", "session.jsonl", "sensitive-warning", "Codex"] {
             #expect(!payload.contains(secret))

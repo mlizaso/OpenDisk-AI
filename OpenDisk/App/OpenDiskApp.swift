@@ -3,7 +3,9 @@ import SwiftUI
 import Sparkle
 #endif
 
+#if !SWIFT_PACKAGE
 @main
+#endif
 struct OpenDiskApp: App {
     @NSApplicationDelegateAdaptor(LaunchDelegate.self) private var launchDelegate
     @AppStorage("fda_show_prompt_at_startup") private var showPromptAtStartup = false

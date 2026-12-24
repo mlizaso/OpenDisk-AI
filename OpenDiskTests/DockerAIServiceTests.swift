@@ -3,7 +3,9 @@ import Foundation
 import Testing
 @testable import OpenDisk
 
-@Suite("Docker AI cleanup")
+// Each fixture can launch many shell utilities. Run these fixtures one at
+// a time so independent scan and cancellation tests can meet their deadlines.
+@Suite("Docker AI cleanup", .serialized)
 struct DockerAIServiceTests {
     private static let id = String(repeating: "a", count: 64)
     private let target = AITarget(id: Self.id, name: "sample", image: "linux")

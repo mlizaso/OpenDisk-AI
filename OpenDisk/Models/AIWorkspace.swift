@@ -266,10 +266,13 @@ final class AIWorkspace {
 
     // An open menu may still refer to the previous search or scan. Only
     // apply the batch that produced the displayed eligibility estimate.
-    func selectVisible(_ result: AIResults, enabled: Bool) {
+    func selectVisible(_ result: AIResults, group: AIGroup.ID? = nil, enabled: Bool) {
         guard !busy, result.request == AIResults.Request(self, wakeRevision: result.request.wakeRevision) else { return }
         if let refresh = result.nextRefresh, refresh <= Date.now { return }
-        if enabled {
+        if let group {
+            guard let available = result.eligible[group] else { return }
+            select(available, enabled: enabled)
+        } else if enabled {
             select(result.eligibleIDs.compactMap { indexed[$0] }, enabled: true)
         } else {
             selection = selection.filter { !result.visibleIDs.contains($0.key) }

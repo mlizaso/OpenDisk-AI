@@ -155,6 +155,7 @@ struct AIPlanningTests {
         let rows = [local, similar, container]
         for (term, expected) in [
             ("/tmp/demo \n", [local, container]), ("/private/tmp/demo ", [local]),
+            ("\"/private/tmp/demo \"", [local]), ("\"/other/tool\"", []),
             ("/other/tool", []), ("registry/other/tool", [container])
         ] {
             var search = AIItemSearch(term)

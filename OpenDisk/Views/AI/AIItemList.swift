@@ -129,6 +129,9 @@ struct AIItemList: View {
         let available = results?.eligible[key] ?? []
         let selected = workspace.selection.isEmpty ? 0 : available.lazy.filter { workspace.selection[$0.id] != nil }.count
         let open = expanded.contains(key)
+        func selectGroup(_ enabled: Bool) {
+            if let results { workspace.selectVisible(results, group: key, enabled: enabled) }
+        }
         return HStack(spacing: 10) {
             if available.isEmpty {
                 Image(systemName: "lock.fill")
@@ -136,7 +139,7 @@ struct AIItemList: View {
                     .help("All items in this group are protected. Expand to see why.")
             } else if selected > 0 && selected < available.count {
                 Button {
-                    workspace.select(available, enabled: true)
+                    selectGroup(true)
                 } label: {
                     Image(systemName: "minus.square.fill").foregroundStyle(.indigo).font(.system(size: 15))
                 }
@@ -144,12 +147,12 @@ struct AIItemList: View {
                 .buttonStyle(.plain).frame(width: 16).disabled(workspace.busy)
                 .help("Select remaining items. Control-click to clear this group.")
                 .contextMenu {
-                    Button("Clear visible group") { workspace.select(available, enabled: false) }
+                    Button("Clear visible group") { selectGroup(false) }
                 }
             } else {
                 Toggle("Select eligible \(key.tool) \(key.kind.title)", isOn: Binding(
                     get: { selected == available.count },
-                    set: { workspace.select(available, enabled: $0) }
+                    set: { selectGroup($0) }
                 ))
                 .toggleStyle(.checkbox).labelsHidden()
                 .accessibilityIdentifier("select-group-\(key.kind.rawValue)")

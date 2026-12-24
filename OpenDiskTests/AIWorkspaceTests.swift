@@ -443,6 +443,15 @@ struct AIWorkspaceTests {
         #expect(workspace.chosen == [hidden])
         let result = await AIResults.prepare(items: workspace.visibleItems, request: .init(workspace))
         #expect(result.groups.count == 2 && result.eligibleIDs.count == 2)
+        let logs = try #require(result.groups.first { $0.id.kind == .logs }?.id)
+        workspace.selectVisible(result, group: logs, enabled: true)
+        #expect(workspace.selection.count == 2 && workspace.selection[kept.id] == nil)
+        workspace.search = "another tool"
+        workspace.selectVisible(result, group: logs, enabled: false)
+        #expect(workspace.selection.count == 2)
+        workspace.search = "Codex"
+        workspace.selectVisible(result, group: logs, enabled: false)
+        #expect(workspace.chosen == [hidden])
         workspace.selectVisible(result, enabled: true)
         #expect(workspace.selection.count == 3 && workspace.selection[kept.id] == nil)
         #expect(workspace.selectionBytes == result.eligibleBytes + hidden.bytes)
@@ -452,6 +461,33 @@ struct AIWorkspaceTests {
         try await wait(workspace)
         workspace.selectVisible(result, enabled: true)
         #expect(workspace.selection.isEmpty && workspace.receipts.isEmpty)
+    }
+
+    @Test("Recent activity expiring while a menu is open invalidates the group and footer actions")
+    func expiredGroup() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let log = root.appendingPathComponent(".codex/log/entry")
+        try fm.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("entry".utf8).write(to: log)
+        let now = Date.now
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-25 * 3600)], ofItemAtPath: log.path)
+        let mac = MacAIService(home: root.path, temporaryDirectories: []) { _ in Issue.record("Unexpected cleanup") }
+        let workspace = AIWorkspace(mac: mac)
+        workspace.preferences.includeDocker = false
+        workspace.preferences.plan = AIPlan(profile: .recent, recentPeriod: .day)
+        workspace.start()
+        try await wait(workspace)
+        let result = await AIResults.prepare(items: workspace.visibleItems, request: .init(workspace),
+                                             now: now.addingTimeInterval(-2 * 3600))
+        let group = try #require(result.groups.first?.id)
+        #expect(result.eligible[group]?.count == 1 && result.eligibleIDs.count == 1)
+        let expires = try #require(result.nextRefresh)
+        #expect(expires < now)
+        workspace.selectVisible(result, group: group, enabled: true)
+        workspace.selectVisible(result, enabled: true)
+        #expect(workspace.selection.isEmpty)
     }
 
     @Test("A completed path recreated by a writer is visible after cleanup with no automatic selection")

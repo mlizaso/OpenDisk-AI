@@ -7,7 +7,9 @@ struct AIItemSearch {
 
     init(_ input: String) {
         // Terminal and Finder paths may have trailing spaces in the name.
-        term = input.trimmingCharacters(in: input.hasPrefix("/") ? .newlines : .whitespacesAndNewlines)
+        let trimmed = input.trimmingCharacters(in: input.hasPrefix("/") ? .newlines : .whitespacesAndNewlines)
+        // Quoting a path with spaces must still restrict it to file paths.
+        term = trimmed.hasPrefix("\"/") && trimmed.hasSuffix("\"") ? String(trimmed.dropFirst().dropLast()) : trimmed
         // A pasted absolute path can contain spaces. Preserve it as a single
         // substring so it cannot broaden a cleanup review unexpectedly.
         if term.count > 2, term.first == "\"", term.last == "\"" {

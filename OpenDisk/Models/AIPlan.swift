@@ -13,19 +13,34 @@ struct AIPlan: Codable, Equatable, Sendable {
     var tool: String?
     var eligibleOnly = false
 
-    func matches(_ item: AIItem, now: Date = .now) -> Bool {
-        let age = now.timeIntervalSince(item.modified) / 86_400
+    // Use the same boundary for filtering and for scheduling the next refresh.
+    func matchingDate(for item: AIItem) -> Date? {
+        let minimumDays: Int
         switch profile {
-        case .all: return true
-        case .conservative: return [.logs, .caches].contains(item.kind) && age >= 30
+        case .all: return .distantPast
+        case .conservative:
+            guard [.logs, .caches].contains(item.kind) else { return nil }
+            minimumDays = 30
         case .balanced:
-            return ([.logs, .caches].contains(item.kind) && age >= 7)
-                || ([.scratch, .sessions].contains(item.kind) && age >= 30)
-        case .inactive: return [.scratch, .sessions].contains(item.kind) && age >= 30
+            switch item.kind {
+            case .logs, .caches: minimumDays = 7
+            case .scratch, .sessions: minimumDays = 30
+            default: return nil
+            }
+        case .inactive:
+            guard [.scratch, .sessions].contains(item.kind) else { return nil }
+            minimumDays = 30
         case .custom:
-            return (days <= 0 || age >= Double(days)) && item.bytes / 1_000_000 >= Int64(megabytes)
-                && categories.contains(item.kind) && (tool == nil || item.tool == tool)
+            guard item.bytes / 1_000_000 >= Int64(megabytes), categories.contains(item.kind),
+                  tool == nil || item.tool == tool else { return nil }
+            minimumDays = days
         }
+        return minimumDays > 0 ? item.modified.addingTimeInterval(Double(minimumDays) * 86_400) : .distantPast
+    }
+
+    func matches(_ item: AIItem, now: Date = .now) -> Bool {
+        guard let date = matchingDate(for: item) else { return false }
+        return now >= date
     }
 }
 
@@ -42,12 +57,28 @@ struct AIKeepRules: Codable, Equatable, Sendable {
         }
     }
 
-    var projects = Set<String>()
+    var projects = Set<String>() {
+        didSet {
+            for removed in oldValue.subtracting(projects) { scratchPaths?[removed] = nil }
+        }
+    }
     var locations = Set<Location>()
+    // Older saved rules contain only projects and locations.
+    private(set) var scratchPaths: [String: Set<Location>]?
+
+    mutating func rememberScratch(in items: [AIItem]) {
+        guard !projects.isEmpty else { return }
+        for item in items where item.kind == .scratch {
+            guard let project = item.projectName, projects.contains(project) else { continue }
+            // A second worktree can erase the project hint on a later scan.
+            if scratchPaths == nil { scratchPaths = [:] }
+            scratchPaths?[project, default: []].insert(Location(item))
+        }
+    }
 
     func protects(_ item: AIItem) -> Bool {
         if !projects.isEmpty, let project = item.projectName, projects.contains(project) { return true }
-        guard !locations.isEmpty else { return false }
+        guard !locations.isEmpty || scratchPaths?.isEmpty == false else { return false }
         // A larger item may subsume a previously listed path after a scan rule changes.
         func normalized(_ path: String) -> String {
             guard item.target == .mac else { return path }
@@ -55,11 +86,14 @@ struct AIKeepRules: Codable, Equatable, Sendable {
             return lower.hasPrefix("/tmp/") || lower.hasPrefix("/var/") ? "/private" + lower : lower
         }
         let candidate = normalized(item.path)
-        return locations.contains { location in
+        func overlaps(_ location: Location) -> Bool {
             guard location.targetID == item.target.id else { return false }
             let kept = normalized(location.path)
             return candidate == kept || candidate.hasPrefix(kept + "/") || kept.hasPrefix(candidate + "/")
         }
+        return locations.contains(where: overlaps) || scratchPaths?.values.contains {
+            $0.contains(where: overlaps)
+        } == true
     }
 }
 
@@ -106,9 +140,10 @@ struct AIProject: Identifiable {
     let latest: Date
 
     static func make(from items: [AIItem]) -> [Self] {
-        Dictionary(grouping: items, by: \.projectName).map { name, rows in
-            Self(id: name, groups: AIGroup.make(from: rows, query: "", kind: nil),
-                 bytes: rows.totalBytes, latest: rows.map(\.modified).max() ?? .distantPast)
+        let sizes = AIAllocation(items)
+        return Dictionary(grouping: items, by: \.projectName).map { name, rows in
+            Self(id: name, groups: AIGroup.make(from: rows, query: "", kind: nil, allocation: sizes),
+                 bytes: sizes.total(rows), latest: rows.map(\.modified).max() ?? .distantPast)
         }.sorted { $0.bytes > $1.bytes }
     }
 }

@@ -410,4 +410,24 @@ struct DiskAnalyzerTests {
         #expect(analyzer.searchResults.map(\.name) == ["report.pdf"])
         #expect(analyzer.searchResultsArePartial == false)
     }
+
+    @Test("An active search updates for collection, rescans and undo without retyping")
+    func searchExclusions() async {
+        let root = "/Volumes/Test"
+        let analyzer = DiskAnalyzer(scanner: FakeScanner(result: Self.makeResult(rootPath: root)))
+        await analyzer.scanDirectory(root)
+        analyzer.updateSearch(query: "report", scope: .files)
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchTotalMatches == 1)
+        analyzer.updateSearchExclusions([root + "/Documents/report.pdf"])
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.isEmpty && analyzer.searchTotalMatches == 0)
+        await analyzer.scanDirectory(root)
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.isEmpty && analyzer.searchTotalMatches == 0)
+        analyzer.updateSearchExclusions([])
+        await waitUntil { !analyzer.isSearchRunning }
+        #expect(analyzer.searchResults.map(\.name) == ["report.pdf"])
+        #expect(analyzer.searchTotalMatches == 1)
+    }
 }

@@ -84,20 +84,22 @@ enum AIModelService {
         for (relative, entry) in entries {
             try Task.checkCancellation()
             if entry.isFile, entry.info.st_nlink > 1 { linked.insert(entry.identity) }
-            if entry.isFile, isIncomplete(entry.name) {
+            let parts = relative.split(separator: "/")
+            // An Ollama tag may itself end in ".part" or contain "-partial-".
+            // Only blob downloads use these names as transfer markers.
+            if entry.isFile, item.tool != "Ollama" || parts.first == "blobs", isIncomplete(entry.name) {
                 if partial.insert(entry.identity).inserted { store.incompleteBytes += entry.info.st_blocks * 512 }
                 continue
             }
-            let parts = relative.split(separator: "/")
             switch item.tool {
             case "Ollama":
                 guard item.path.hasSuffix("/.ollama/models"), parts.first == "manifests",
-                      parts.count == 5, !entry.isDirectory else { continue }
-                let name = "\(parts[1])/\(parts[2])/\(parts[3]):\(parts[4])"
-                guard let manifest = try? readManifest(entry, budget: &budget) else {
+                      !entry.isDirectory else { continue }
+                guard parts.count == 5, let manifest = try? readManifest(entry, budget: &budget) else {
                     store.warning = "Some manifests could not be verified. Shared sizes may be incomplete."
                     continue
                 }
+                let name = "\(parts[1])/\(parts[2])/\(parts[3]):\(parts[4])"
                 versions[name] = []
                 for blob in [manifest.config] + manifest.layers {
                     let digest = blob.digest.dropFirst(7)

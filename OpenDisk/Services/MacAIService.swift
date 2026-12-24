@@ -91,7 +91,7 @@ struct MacAIService: Sendable {
         inventory(deep: deep, additionalRoots: additionalRoots, progress: progress)
     }
 
-    func remove(_ item: AIItem) async throws {
+    func remove(_ item: AIItem, beforeTrash: @Sendable () throws -> Void = {}) async throws {
         guard item.target == .mac, item.blockedReason == nil,
               let current = inventory(deep: true, only: item.path).items.first,
               current == item, current.blockedReason == nil,
@@ -101,8 +101,11 @@ struct MacAIService: Sendable {
             ])
         }
         try Task.checkCancellation()
+        try beforeTrash()
         try trash(URL(filePath: current.path, directoryHint: .inferFromPath))
     }
+
+    private enum Skip: Error { case repository }
 
     // Reuse discovery for deletion, following only the selected branch of the inventory.
     private func inventory(deep: Bool, only selected: String? = nil, additionalRoots: [String] = [],
@@ -121,12 +124,12 @@ struct MacAIService: Sendable {
                     var parents: [Entry] = []
                     for part in rule.relativePath.split(separator: "/") {
                         var marker = stat()
-                        guard fstatat(AT_FDCWD, Self.physicalPath(root) + "/.git", &marker,
-                                      AT_SYMLINK_NOFOLLOW_ANY) != 0, errno == ENOENT else {
-                            throw CocoaError(.fileReadNoPermission)
-                        }
+                        if fstatat(AT_FDCWD, Self.physicalPath(root) + "/.git", &marker,
+                                   AT_SYMLINK_NOFOLLOW_ANY) == 0 { throw Skip.repository }
+                        guard errno == ENOENT else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
                         root += "/" + part
                         let entry = try Entry.read(root)
+                        if entry.info.st_mode & S_IFMT == S_IFLNK { throw POSIXError(.ELOOP) }
                         let file = root == path && rule.layout == .file
                         guard entry.info.st_dev == device, entry.isOwned,
                               file ? entry.isFile : entry.isDirectory else {
@@ -142,6 +145,10 @@ struct MacAIService: Sendable {
                     return report
                 } catch POSIXError.ENOENT {
                     // Most users only have a few of the supported tools installed.
+                } catch Skip.repository {
+                    report.coverage.append(AICoverage(path: path, state: .excluded, detail: "Inside a Git repository"))
+                } catch POSIXError.ELOOP {
+                    report.coverage.append(AICoverage(path: path, state: .excluded, detail: "Linked location"))
                 } catch {
                     report.warnings.append("Could not fully scan \(path). \(error.localizedDescription)")
                     report.coverage.append(AICoverage(path: path, state: Self.failureState(error),
@@ -179,6 +186,9 @@ struct MacAIService: Sendable {
                     if selected != nil || session { throw error }
                     report.warnings.append("Could not inspect an item in \(folder.path).")
                 }
+            } catch Skip.repository {
+                report.coverage.append(AICoverage(path: folder.path, state: .excluded, detail: "Git repository or worktree"))
+                return nil
             } catch {
                 if selected != nil || error is CancellationError { throw error }
                 report.warnings.append("Could not fully scan \(folder.path). \(error.localizedDescription)")
@@ -195,6 +205,10 @@ struct MacAIService: Sendable {
             ? [root] : try candidates(in: root) ?? []
         while let entry = pending.popLast() {
             try Task.checkCancellation()
+            if entry.info.st_mode & S_IFMT == S_IFLNK {
+                report.coverage.append(AICoverage(path: entry.path, state: .excluded, detail: "Linked item"))
+                continue
+            }
             guard entry.isOwned, entry.info.st_dev == root.info.st_dev else {
                 report.warnings.append("Skipped a mount or another user's item in \(root.path).")
                 continue
@@ -554,7 +568,7 @@ struct MacAIService: Sendable {
                 guard let name else { throw CocoaError(.fileReadInapplicableStringEncoding) }
                 if name == "." || name == ".." { continue }
                 // Inspect every sibling before returning a selected branch, even during removal.
-                if skipRepositories && name.lowercased() == ".git" { return [] }
+                if skipRepositories && name.lowercased() == ".git" { throw Skip.repository }
                 if let files, record.pointee.d_type != DT_UNKNOWN, record.pointee.d_type != DT_DIR,
                    !files.contains(name), !name.hasPrefix("rollout-"),
                    !(name.hasPrefix(".") && name.lowercased() == ".git") { continue }
@@ -581,7 +595,7 @@ struct MacAIService: Sendable {
             var hash = Hasher()
             var protection = initial ?? (rule.reviewOnly ? "Review only. May contain personal or app data." : nil)
             var incomplete = false
-            var links = Set<ino_t>()
+            var links: [String: Int64] = [:]
             var projects = Set<String>()
             var pending = [self]
             var verification: [Entry] = []
@@ -641,9 +655,13 @@ struct MacAIService: Sendable {
                         protection = "Some contents could not be checked"
                     }
                 } else if entry.isFile {
-                    if s.st_nlink == 1 || links.insert(s.st_ino).inserted {
-                        bytes += s.st_blocks * 512
+                    let size = s.st_blocks * 512
+                    if s.st_nlink > 1 {
+                        let key = "\(AITarget.mac.id):\(s.st_dev):\(s.st_ino)"
+                        guard links[key] == nil else { continue }
+                        links[key] = size
                     }
+                    bytes += size
                 } else if s.st_mode & S_IFMT != S_IFLNK {
                     protection = "Contains a special file"
                 }
@@ -660,7 +678,7 @@ struct MacAIService: Sendable {
             return AIItem(
                 target: .mac, tool: rule.tool, kind: rule.kind, path: path,
                 bytes: bytes, modified: latest, fingerprint: String(hash.finalize()), protection: protection,
-                project: projects.count == 1 ? projects.first : nil
+                project: projects.count == 1 ? projects.first : nil, linkedBytes: links
             )
         }
     }

@@ -53,8 +53,9 @@ struct AIStorageChart: View {
     }
 
     nonisolated static func slices(for items: [AIItem], total: Int64) -> [Slice] {
+        let sizes = AIAllocation(items)
         let groups = Dictionary(grouping: items, by: \.kind).map {
-            (kind: $0.key, items: $0.value, bytes: $0.value.totalBytes)
+            (kind: $0.key, items: $0.value, bytes: sizes.total($0.value))
         }
         let ordered = groups.sorted { lhs, rhs in
             if lhs.bytes == rhs.bytes { return lhs.kind.rawValue < rhs.kind.rawValue }
@@ -67,7 +68,7 @@ struct AIStorageChart: View {
             // Precompute only the visible bands. Pointer movement should never sort the inventory.
             var bands = [Double]()
             var end = start
-            for bytes in group.items.map(\.bytes).sorted(by: >) where group.bytes > 0 {
+            for bytes in group.items.map(sizes.bytes(for:)).sorted(by: >) where group.bytes > 0 {
                 end += (angle - start) * Double(bytes) / Double(group.bytes)
                 if end - (bands.last ?? start) >= 0.008 { bands.append(end) }
             }

@@ -415,6 +415,27 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Cursor rules alone protect a surrounding scratch folder, even if added after review")
+    func cursorRulesInScratch() async throws {
+        try await withFixture { root, service in
+            let scratch = try write(root, ".codex/tmp/job/log").deletingLastPathComponent()
+            try age(scratch)
+            let previous = await service.scan()
+            let candidate = try #require(previous.items.first)
+            #expect(candidate.blockedReason == nil)
+            let instructions = try write(root, ".codex/tmp/job/.cursor/rules/team.mdc")
+            try age(scratch)
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                let job = try #require(report.items.first { $0.path == scratch.path })
+                #expect(job.protection != nil)
+                await #expect(throws: (any Error).self) { try await service.remove(job) }
+            }
+            await #expect(throws: (any Error).self) { try await service.remove(candidate) }
+            #expect(FileManager.default.fileExists(atPath: instructions.path))
+        }
+    }
+
     @Test("AI project markers provide context without collecting instructions or settings")
     func localProjects() async throws {
         try await withFixture { root, service in
@@ -810,6 +831,32 @@ struct MacAIServiceTests {
         return url
     }
 
+    @Test("Links across tools count once in totals, chart, projects, history and exports")
+    func sharedStorage() async throws {
+        try await withFixture { root, service in
+            let original = try write(root, ".codex/log/first")
+            let folder = root.appendingPathComponent(".claude/cache/job")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for name in ["second", "third"] {
+                try FileManager.default.linkItem(at: original, to: folder.appendingPathComponent(name))
+            }
+            let report = await service.scan()
+            let items = report.items
+            #expect(items.count == 2)
+            #expect(items.allSatisfy { $0.bytes == 4096 && [$0].totalBytes == 4096 })
+            #expect(items.totalBytes == 4096)
+            #expect(AIGroup.make(from: items, query: "", kind: nil).map(\.bytes).reduce(0, +) == 4096)
+            #expect(AIProject.make(from: items).map(\.bytes).reduce(0, +) == 4096)
+            let chart = AIStorageChart.slices(for: items, total: items.totalBytes)
+            #expect(chart.last?.end == 1)
+            var history = AIHistory()
+            history.record(report, key: "test")
+            #expect(history.samples.first?.bytes == 4096)
+            let summary = AIShareReport(reports: [report], incomplete: false)
+            #expect(summary.summaries.map(\.allocatedBytes).reduce(0, +) == 4096)
+        }
+    }
+
     @Test("Lists only dedicated artifacts and moves exactly one reviewed item")
     func selectiveRemoval() async throws {
         try await withFixture { root, service in
@@ -901,8 +948,12 @@ struct MacAIServiceTests {
             try write(root, ".claude/projects/history.jsonl")
             let report = await service.scan()
             #expect(report.items.map(\.path) == [selected.path])
+            #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/sessions/project") })
+            #expect(AIHistory.complete(report))
             let item = try #require(report.items.first)
             try write(root, ".codex/sessions/live/.git")
+            let changed = await service.scan()
+            #expect(changed.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/sessions/live") })
             await #expect(throws: (any Error).self) { try await service.remove(item) }
             #expect(FileManager.default.fileExists(atPath: selected.path))
         }
@@ -920,7 +971,9 @@ struct MacAIServiceTests {
             let outside = try write(root, "outside/projects/extra.jsonl")
             let report = await service.scan()
             #expect(report.items.map(\.path) == [session.path])
-            #expect(!report.warnings.isEmpty)
+            #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/link.jsonl") })
+            #expect(report.coverage.contains { $0.state == .excluded && $0.path.contains("/.claude/") })
+            #expect(AIHistory.complete(report))
             let item = try #require(report.items.first)
             let relocated = root.appendingPathComponent("moved")
             try fm.moveItem(at: parent, to: relocated)

@@ -115,7 +115,7 @@ struct SearchIndex: Sendable {
         let matched: Int
     }
 
-    func search(query: String, scope: SearchScope) async -> Results {
+    func search(query: String, scope: SearchScope, excluding paths: Set<String> = []) async -> Results {
         var tokens = Self.fold(query)
             .split(whereSeparator: \.isWhitespace)
             .map { Array($0.utf8) }
@@ -123,6 +123,9 @@ struct SearchIndex: Sendable {
         tokens.sort { $0.count > $1.count }
         let primary = tokens[0]
         let secondary = Array(tokens.dropFirst())
+        // Avoid materializing a path for every hit or resolving each collected
+        // path by walking a potentially very large sibling list.
+        let excludedNames = Set(paths.map { ($0 as NSString).lastPathComponent })
 
         let count = tree.nodeCount
         let chunkSize = 262_144
@@ -132,7 +135,8 @@ struct SearchIndex: Sendable {
             for chunk in 0..<chunkCount {
                 let names = (chunk * chunkSize)..<min(count, (chunk + 1) * chunkSize)
                 group.addTask {
-                    sweep(names: names, primary: primary, secondary: secondary, scope: scope)
+                    sweep(names: names, primary: primary, secondary: secondary, scope: scope,
+                          excludedNames: excludedNames, excludedPaths: paths)
                 }
             }
             var heap = MinSizeHeap(capacity: Self.resultLimit)
@@ -166,7 +170,8 @@ struct SearchIndex: Sendable {
     }
 
     private func sweep(
-        names: Range<Int>, primary: [UInt8], secondary: [[UInt8]], scope: SearchScope
+        names: Range<Int>, primary: [UInt8], secondary: [[UInt8]], scope: SearchScope,
+        excludedNames: Set<String>, excludedPaths: Set<String>
     ) -> ChunkResult? {
         var heap = MinSizeHeap(capacity: Self.resultLimit)
         var matched = 0
@@ -226,10 +231,13 @@ struct SearchIndex: Sendable {
                                 }
                                 if !matchesAll { continue }
                             }
+                            let id = FileTree.NodeID(index)
+                            if !excludedNames.isEmpty, excludedNames.contains(tree.name(of: id)),
+                               excludedPaths.contains(tree.path(of: id)) { continue }
                             matched += 1
                             let nodeSize = size[index]
                             if heapFull && nodeSize <= heapMin { continue }
-                            heap.offer(size: nodeSize, id: FileTree.NodeID(index))
+                            heap.offer(size: nodeSize, id: id)
                             if heap.entries.count == Self.resultLimit {
                                 heapFull = true
                                 heapMin = heap.entries[0].size

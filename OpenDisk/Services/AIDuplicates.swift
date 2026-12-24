@@ -3,9 +3,62 @@ import Darwin
 import Foundation
 
 enum AIDuplicates {
-    struct Group: Identifiable, Sendable {
+    struct Group: Identifiable, Hashable, Sendable {
         let items: [AIItem]
         var id: String { items[0].id }
+    }
+
+    // Only content-verified groups reach this policy. It lives for the current
+    // inventory so leaving the duplicate view cannot unlock the last copy.
+    struct Safeguards {
+        private var groups = Set<Group>()
+
+        mutating func register(_ result: Result) {
+            groups.formUnion(result.groups)
+        }
+
+        func preserveOne(in proposed: inout [String: AIItem], previous: [String: AIItem]) {
+            for group in groups where group.items.allSatisfy({ proposed[$0.id] != nil }) {
+                // Prefer a previously unchecked file when a bulk selection
+                // includes every copy. Verification can also follow selection.
+                let keep = group.items.first { previous[$0.id] == nil } ?? group.items[0]
+                proposed[keep.id] = nil
+            }
+        }
+
+        func protectedIDs(in selection: [String: AIItem]) -> Set<String> {
+            guard !selection.isEmpty else { return [] }
+            var protected = Set<String>()
+            for group in groups {
+                let remaining = group.items.lazy.filter { selection[$0.id] == nil }.prefix(2)
+                if remaining.count == 1, let copy = remaining.first { protected.insert(copy.id) }
+            }
+            return protected
+        }
+
+        func checks(removing reviewed: [AIItem]) -> [String: [SurvivorCheck]] {
+            let removing = Set(reviewed.map(\.id))
+            var checks: [String: [SurvivorCheck]] = [:]
+            for group in groups {
+                let check = SurvivorCheck(copies: group.items.filter { !removing.contains($0.id) })
+                for item in group.items where removing.contains(item.id) {
+                    checks[item.id, default: []].append(check)
+                }
+            }
+            return checks
+        }
+    }
+
+    struct SurvivorCheck: Sendable {
+        let copies: [AIItem]
+
+        func validate() throws {
+            guard copies.contains(where: { AIDuplicates.currentFile($0) != nil }) else {
+                throw CocoaError(.fileReadUnknown, userInfo: [
+                    NSLocalizedDescriptionKey: "No unchanged duplicate would remain. Rescan and verify the files again."
+                ])
+            }
+        }
     }
 
     private struct Hint: Hashable {
@@ -30,6 +83,32 @@ enum AIDuplicates {
         let groups: [Group]
         let checked: Int
         let skipped: Int
+
+        // An earlier file can change while a later file is still being hashed.
+        // Reopen each path by name, including paths whose original fd stayed valid.
+        func revalidated() throws -> Self {
+            var changed = 0
+            var current: [Group] = []
+            for group in groups {
+                let items = try group.items.filter { item in
+                    try Task.checkCancellation()
+                    return AIDuplicates.currentFile(item) != nil
+                }
+                changed += group.items.count - items.count
+                if items.count > 1 { current.append(Group(items: items)) }
+            }
+            return Self(groups: current, checked: checked - changed, skipped: skipped + changed)
+        }
+    }
+
+    private static func currentFile(_ item: AIItem) -> MacAIService.Entry? {
+        guard item.target == .mac, item.blockedReason == nil, !item.path.utf8.contains(0),
+              let entry = try? MacAIService.Entry.read(item.path),
+              entry.isFile, entry.isOwned, entry.info.st_size > 0,
+              let current = try? entry.item(rule: AIRule(item.tool, item.kind, entry.name),
+                                            revalidating: true, excluding: [], onIncomplete: {}),
+              current.fingerprint == item.fingerprint, current.blockedReason == nil else { return nil }
+        return entry
     }
 
     // Only called by the explicit file comparison button. Never inspect folders,
@@ -40,12 +119,7 @@ enum AIDuplicates {
         var checked = 0, skipped = 0
         for item in items where item.target == .mac {
             try Task.checkCancellation()
-            guard item.blockedReason == nil, !keep.protects(item), !item.path.utf8.contains(0),
-                  let entry = try? MacAIService.Entry.read(item.path),
-                  entry.isFile, entry.isOwned, entry.info.st_size > 0,
-                  let current = try? entry.item(rule: AIRule(item.tool, item.kind, entry.name),
-                                                revalidating: true, excluding: [], onIncomplete: {}),
-                  current.fingerprint == item.fingerprint, current.blockedReason == nil,
+            guard !keep.protects(item), let entry = currentFile(item),
                   seen.insert(entry.identity).inserted else {
                 skipped += 1
                 continue
@@ -62,7 +136,7 @@ enum AIDuplicates {
                 } else { skipped += 1 }
             }
         }
-        return Result(groups: groups(matches.values), checked: checked, skipped: skipped)
+        return try Result(groups: groups(matches.values), checked: checked, skipped: skipped).revalidated()
     }
 
     private static func digest(_ path: String, _ original: stat) throws -> Data? {

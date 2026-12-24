@@ -12,6 +12,8 @@ struct CollectorReviewSheet: View {
     let onDeleted: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String>
+    @State private var checking: Bool
+    @State private var unavailable = Set<String>()
     @State private var confirming = false
     @State private var started = false
 
@@ -20,6 +22,7 @@ struct CollectorReviewSheet: View {
         self.collector = collector
         self.onDeleted = onDeleted
         _selected = State(initialValue: CleanableCacheCatalog.defaultSelection(in: review.files))
+        _checking = State(initialValue: review.isDeletion && review.files.contains(where: \.isDirectory))
     }
 
     var body: some View {
@@ -38,6 +41,12 @@ struct CollectorReviewSheet: View {
         .padding(20)
         .frame(width: 600, height: 460)
         .interactiveDismissDisabled(collector.deletionProgress != nil)
+        .task(id: review.id) {
+            guard checking else { return }
+            unavailable = await collector.incompleteFolders(in: review.files)
+            selected.subtract(unavailable)
+            checking = false
+        }
     }
 
     private var selection: some View {
@@ -63,7 +72,10 @@ struct CollectorReviewSheet: View {
                             Spacer()
                             Text(file.formattedSize).monospacedDigit()
                         }
-                        if let kind = CleanableCacheCatalog.kind(for: file) {
+                        if unavailable.contains(file.path) {
+                            Text("Folder changed or could not be checked. Remove it from the Collector and rescan.")
+                                .font(.caption).foregroundStyle(.orange)
+                        } else if let kind = CleanableCacheCatalog.kind(for: file) {
                             Text(kind == .cache ? kind.rawValue : "\(kind.rawValue) · may require downloading again")
                                 .font(.caption)
                                 .foregroundStyle(kind == .cache ? Color.secondary : .orange)
@@ -75,19 +87,25 @@ struct CollectorReviewSheet: View {
                     }
                 }
                 .toggleStyle(.checkbox)
+                .disabled(unavailable.contains(file.path))
                 .padding(.vertical, 4)
             }
             Text("Shared files, snapshots and other disk activity can affect free space.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
-                Text("\(files.count) of \(review.files.count) selected · \(estimate) estimated")
-                    .monospacedDigit()
+                if checking {
+                    ProgressView().controlSize(.small)
+                    Text("Checking folder contents…")
+                } else {
+                    Text("\(files.count) of \(review.files.count) selected · \(estimate) estimated")
+                        .monospacedDigit()
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 if review.isDeletion {
                     Button("Delete…", role: .destructive) { confirming = true }
-                        .disabled(files.isEmpty)
+                        .disabled(checking || files.isEmpty)
                         .confirmationDialog(
                             "Permanently delete \(files.count) selected item\(files.count == 1 ? "" : "s")?",
                             isPresented: $confirming, titleVisibility: .visible

@@ -93,5 +93,23 @@ struct SearchIndexTests {
         #expect(results.totalMatches == SearchIndex.resultLimit + 50)
         #expect(results.items.count == SearchIndex.resultLimit)
         #expect(results.items.first?.size == Int64(SearchIndex.resultLimit + 49))
+
+        let queued = Set(results.items.map(\.path))
+        let remaining = await index.search(query: "chunk", scope: .files, excluding: queued)
+        #expect(remaining.totalMatches == 50)
+        #expect(remaining.items.count == 50)
+        #expect(remaining.items.first?.size == 49)
+        #expect(remaining.items.allSatisfy { !queued.contains($0.path) })
+    }
+
+    @Test("Collector exclusions use the full path when siblings in different folders share a name")
+    func excludePath() async {
+        var tree = makeTree()
+        tree.addNode(name: "Report Final.pdf", parent: FileTree.rootID, size: 800, isDirectory: false)
+        let index = SearchIndex(tree: tree)
+        let results = await index.search(query: "Report Final", scope: .files,
+                                         excluding: ["/Volumes/T/Documents/Report Final.pdf"])
+        #expect(results.totalMatches == 1)
+        #expect(results.items.map(\.path) == ["/Volumes/T/Report Final.pdf"])
     }
 }

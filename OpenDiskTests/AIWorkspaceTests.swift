@@ -142,6 +142,94 @@ struct AIWorkspaceTests {
         #expect(fm.fileExists(atPath: before[2].path))
     }
 
+    @Test("Project keeps remember new scratch paths across rescans, ambiguous worktrees and relaunch")
+    func keepAmbiguousScratch() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? fm.removeItem(at: root)
+        }
+        func session(_ name: String) throws -> URL {
+            let url = root.appendingPathComponent("apptec-agent/\(name)")
+            try fm.createDirectory(at: url.appendingPathComponent("worktrees/Example"), withIntermediateDirectories: true)
+            let scratch = url.appendingPathComponent("scratch")
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-7_200)], ofItemAtPath: scratch.path)
+            return scratch
+        }
+        let mac = MacAIService(home: root.path, temporaryDirectories: [root.path]) { _ in
+            Issue.record("Unexpected cleanup")
+        }
+        let docker = DockerAIService(executable: root.appendingPathComponent("absent"))
+        let first = try session("first")
+        let original = AIWorkspace(mac: mac, docker: docker, defaults: defaults)
+        original.start()
+        try await wait(original)
+        let scratch = try #require(original.allItems.first { $0.path == first.path })
+        #expect(scratch.projectName == "Example")
+        original.select([scratch], enabled: true)
+        #expect(original.chosen == [scratch])
+        original.updateKeep { _ = $0.projects.insert("Example") }
+        #expect(original.chosen.isEmpty)
+
+        let second = try session("second")
+        original.start()
+        try await wait(original)
+        for url in [first, second] {
+            try fm.createDirectory(at: url.deletingLastPathComponent().appendingPathComponent("worktrees/Other"),
+                                   withIntermediateDirectories: true)
+        }
+        let restored = AIWorkspace(mac: mac, docker: docker, defaults: defaults)
+        restored.start()
+        try await wait(restored)
+        let ambiguous = restored.allItems.filter { $0.path == first.path || $0.path == second.path }
+        try #require(ambiguous.count == 2)
+        #expect(ambiguous.allSatisfy { $0.project == nil && $0.blockedReason == nil })
+        #expect(ambiguous.allSatisfy { restored.protection($0) == "Always keep" })
+        restored.select(ambiguous, enabled: true)
+        #expect(restored.selection.isEmpty)
+        restored.updateKeep { _ = $0.locations.insert(.init(scratch)) }
+        restored.updateKeep { _ = $0.projects.remove("Example") }
+        restored.select(ambiguous, enabled: true)
+        #expect(restored.chosen.map(\.path) == [second.path])
+        let forgotten = AIPreferences(defaults: defaults)
+        #expect(forgotten.keep.protects(scratch))
+        let released = try #require(restored.chosen.first)
+        #expect(!forgotten.keep.protects(released))
+    }
+
+    @Test("An excluded location starts a new baseline instead of reporting its contents as freed")
+    func changedCoverage() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent(".codex")
+        let logs = home.appendingPathComponent("log")
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        try Data(count: 8_192).write(to: logs.appendingPathComponent("old"))
+        let mac = MacAIService(home: root.path, temporaryDirectories: []) { _ in
+            Issue.record("Unexpected cleanup")
+        }
+        let workspace = AIWorkspace(mac: mac, docker: DockerAIService(executable: root.appendingPathComponent("absent")))
+        workspace.start()
+        try await wait(workspace)
+        let original = workspace.historyKey(.mac)
+        let before = try #require(workspace.preferences.history.comparison(key: original, days: 0))
+        #expect(before.current.bytes > 0)
+        try Data().write(to: home.appendingPathComponent(".git"))
+        workspace.start()
+        try await wait(workspace)
+        let excluded = workspace.historyKey(.mac)
+        #expect(excluded != original)
+        let after = try #require(workspace.preferences.history.comparison(key: excluded, days: 0))
+        #expect(after.current.bytes == 0)
+        #expect(after.previous == nil)
+        #expect(fm.fileExists(atPath: logs.appendingPathComponent("old").path))
+    }
+
     @Test("A cancelled discovery cannot claim there are zero containers")
     func cancelledDiscovery() async throws {
         let workspace = AIWorkspace(mac: MacAIService(home: "/nonexistent", temporaryDirectories: []) { _ in },

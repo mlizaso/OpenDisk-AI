@@ -18,6 +18,11 @@ jobs:
           xcodebuild -project OpenDisk.xcodeproj -scheme OpenDisk \
             -destination 'platform=macOS' CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
             -only-testing:OpenDiskTests test
+      - name: Test the Mac interface with disposable fixtures
+        run: |
+          xcodebuild -project OpenDisk.xcodeproj -scheme OpenDisk \
+            -destination 'platform=macOS' CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+            -only-testing:OpenDiskUITests test
       - name: Build the Mac app
         run: |
           xcodebuild -project OpenDisk.xcodeproj -scheme OpenDisk \

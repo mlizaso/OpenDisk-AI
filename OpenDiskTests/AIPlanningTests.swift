@@ -39,13 +39,50 @@ struct AIPlanningTests {
         #expect(workspace.chosen.isEmpty)
     }
 
+    @Test("Hidden rows become eligible precisely at the hour or the selected age threshold")
+    @MainActor
+    func eligibilityBoundaries() async {
+        let workspace = AIWorkspace()
+        let recent = sample("/recent", kind: .logs, days: 0)
+        let protected = sample("/kept", kind: .logs, days: 0, protection: "Protected")
+        let items = [recent, protected]
+        let before = recent.modified.addingTimeInterval(3_599)
+        let all = AIResults.Request(workspace)
+        let locked = await AIResults.prepare(items: items, request: all, now: before)
+        #expect(locked.visibleIDs.count == 2)
+        #expect(locked.eligibleBytes == 0)
+        #expect(locked.nextRefresh == recent.ageEligibleAt)
+
+        workspace.preferences.plan.eligibleOnly = true
+        let eligibleOnly = AIResults.Request(workspace)
+        let hidden = await AIResults.prepare(items: items, request: eligibleOnly, now: before)
+        #expect(hidden.visibleIDs.isEmpty && hidden.nextRefresh == recent.ageEligibleAt)
+        let ready = await AIResults.prepare(items: items, request: eligibleOnly, now: recent.ageEligibleAt)
+        #expect(ready.visibleIDs == [recent.id])
+        #expect(ready.eligibleBytes == recent.bytes && ready.nextRefresh == nil)
+
+        for (profile, days) in [(AIPlan.Profile.balanced, 7), (.custom, 2), (.conservative, 30)] {
+            workspace.preferences.plan = AIPlan(profile: profile, days: 2, eligibleOnly: true)
+            let request = AIResults.Request(workspace)
+            #expect(request != eligibleOnly)
+            #expect(request != AIResults.Request(workspace, wakeRevision: 1))
+            let date = recent.modified.addingTimeInterval(Double(days) * 86_400)
+            let pending = await AIResults.prepare(items: items, request: request, now: before)
+            #expect(pending.nextRefresh == date && pending.visibleIDs.isEmpty)
+            let afterWake = await AIResults.prepare(items: items, request: request, now: date)
+            #expect(afterWake.visibleIDs == [recent.id])
+        }
+    }
+
     @Test("Settings survive relaunch, and keep rules include surrounding folders but not siblings")
     @MainActor
     func preferences() throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data(#"{"projects":["Legacy"],"locations":[]}"#.utf8), forKey: "ai.keep")
         let first = AIWorkspace(defaults: defaults)
+        #expect(first.preferences.keep.projects == ["Legacy"])
         first.preferences.roots = ["/Volumes/External/Example"]
         first.preferences.plan = AIPlan(profile: .custom, days: 70, megabytes: 42, categories: [.logs])
         first.updateKeep { rules in
@@ -86,6 +123,78 @@ struct AIPlanningTests {
         #expect(history.comparison(key: quick, days: 0)?.previous?.bytes == 7_000_000)
         let data = try JSONEncoder().encode(history)
         #expect(!String(decoding: data, as: UTF8.self).contains("session.jsonl"))
+    }
+
+    @Test("Weekly and previous-scan baselines survive thousands of hourly readings across targets")
+    func weeklyHistory() throws {
+        var history = AIHistory()
+        let baseline = Date.now.addingTimeInterval(-7 * 86_400)
+        let keys = (0..<32).map { "target-\($0)" }
+        let report = AIReport(target: .mac, items: [sample()])
+        for hour in 0...(7 * 24) {
+            let time = baseline.addingTimeInterval(Double(hour) * 3_600)
+            for key in keys { history.record(report, key: key, time: time) }
+        }
+        let stored = try JSONEncoder().encode(history)
+        let restored = try JSONDecoder().decode(AIHistory.self, from: stored)
+        #expect(restored.samples.count <= keys.count * 10)
+        for key in keys {
+            #expect(restored.comparison(key: key, days: 7)?.previous?.time == baseline)
+            #expect(restored.comparison(key: key, days: 0)?.previous?.time ==
+                    baseline.addingTimeInterval(167 * 3_600))
+        }
+    }
+
+    @Test("A different exclusion set or Docker scan depth starts a fresh comparison")
+    func coverageChanges() throws {
+        let quick = AIHistory.key(for: docker, deep: false, roots: [])
+        #expect(quick != AIHistory.key(for: docker, deep: true, roots: []))
+        let changed = AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/mount", "/cache"])
+        #expect(changed == AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/cache", "/mount", "/cache"]))
+        #expect(changed != quick)
+        #expect(AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/café"]) !=
+                AIHistory.key(for: docker, deep: false, roots: [], excluded: ["/cafe\u{301}"]))
+        var history = AIHistory()
+        history.record(AIReport(target: docker, items: [sample(target: docker)]), key: quick,
+                       time: .now.addingTimeInterval(-60))
+        let excluded = AICoverage(path: "/mount", state: .excluded, detail: "Mounted")
+        #expect(history.record(AIReport(target: docker, coverage: [excluded]), key: changed) == nil)
+        #expect(history.comparison(key: changed, days: 0)?.previous == nil)
+        let encoded = try JSONEncoder().encode(history)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("mount"))
+    }
+
+    @Test("History expires after 30 days even on incomplete scans and before the first rescan")
+    @MainActor
+    func retention() throws {
+        var history = AIHistory()
+        history.record(AIReport(target: .mac, items: [sample()]), key: "old",
+                       time: Date.now.addingTimeInterval(-31 * 86_400))
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(try JSONEncoder().encode(history), forKey: "ai.history")
+        let prefs = AIPreferences(defaults: defaults)
+        #expect(prefs.history.samples.isEmpty)
+        let saved = try #require(defaults.data(forKey: "ai.history"))
+        #expect(try JSONDecoder().decode(AIHistory.self, from: saved).samples.isEmpty)
+        history.record(AIReport(target: .mac, warnings: ["Incomplete"]), key: "another")
+        #expect(history.samples.isEmpty)
+    }
+
+    @Test("History scope churn evicts the least recently scanned target")
+    func scopeLimit() {
+        var history = AIHistory()
+        let report = AIReport(target: .mac, items: [sample()])
+        let start = Date.now.addingTimeInterval(-600)
+        for index in 0..<256 {
+            history.record(report, key: "\(index)", time: start.addingTimeInterval(Double(index)))
+        }
+        history.record(report, key: "0", time: start.addingTimeInterval(300))
+        history.record(report, key: "new", time: start.addingTimeInterval(301))
+        #expect(history.comparison(key: "0", days: 0)?.previous != nil)
+        #expect(history.comparison(key: "1", days: 0) == nil)
+        #expect(history.comparison(key: "new", days: 0) != nil)
     }
 
     @Test("Exports include aggregate platform totals only")

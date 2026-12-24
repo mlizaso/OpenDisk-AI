@@ -62,6 +62,7 @@ final class DiskAnalyzer {
     private var searchIndexBuildTask: Task<Void, Never>?
     private var searchQuery = ""
     private var searchScope: SearchScope = .all
+    private var searchExclusions = Set<String>()
     private var searchSequence = 0
     private var searchTask: Task<Void, Never>?
 
@@ -372,6 +373,13 @@ final class DiskAnalyzer {
         runActiveSearch()
     }
 
+    func updateSearchExclusions(_ paths: Set<String>) {
+        guard searchExclusions != paths else { return }
+        searchExclusions = paths
+        guard !searchQuery.isEmpty else { return }
+        runActiveSearch()
+    }
+
     private func runActiveSearch() {
         searchSequence += 1
         let sequence = searchSequence
@@ -394,9 +402,10 @@ final class DiskAnalyzer {
         isSearchRunning = true
         let query = searchQuery
         let scope = searchScope
+        let exclusions = searchExclusions
         let fromPartial = searchIndexIsPartial
         searchTask = Task { [weak self] in
-            let results = await index.search(query: query, scope: scope)
+            let results = await index.search(query: query, scope: scope, excluding: exclusions)
             guard let self, !Task.isCancelled, self.searchSequence == sequence else { return }
             self.searchResults = results.items
             self.searchTotalMatches = results.totalMatches

@@ -7,7 +7,9 @@ struct AIDuplicateView: View {
     @State private var checking = false
 
     var body: some View {
-        Text("Suggestions match category, name and allocated size on Mac and Docker. Matching folders can contain different files.")
+        Text(verified == nil
+             ? "Suggestions match category, name and allocated size. Verify Mac files before selecting duplicates."
+             : "Keep at least one copy. Uncheck another file to change which copy stays.")
             .foregroundStyle(.secondary)
         HStack {
             if checking {
@@ -35,13 +37,16 @@ struct AIDuplicateView: View {
                     Section(verified == nil ? "Possible duplicates" : "Same file contents") {
                         ForEach(group.items) { item in
                             HStack {
-                                if let reason = workspace.protection(item) {
-                                    Image(systemName: "lock.fill").help(reason)
-                                } else {
-                                    Toggle("Select \(item.path)", isOn: Binding(
-                                        get: { workspace.selection[item.id] != nil },
-                                        set: { workspace.select([item], enabled: $0) }
-                                    )).labelsHidden().toggleStyle(.checkbox)
+                                if verified != nil {
+                                    if let reason = workspace.protection(item) {
+                                        Image(systemName: "lock.fill").help(reason).accessibilityLabel(reason)
+                                    } else {
+                                        Toggle("Select \(item.path)", isOn: Binding(
+                                            get: { workspace.selection[item.id] != nil },
+                                            set: { workspace.select([item], enabled: $0) }
+                                        )).labelsHidden().toggleStyle(.checkbox)
+                                            .accessibilityIdentifier("select-verified-duplicate")
+                                    }
                                 }
                                 VStack(alignment: .leading) {
                                     Text(item.target.name).fontWeight(.medium)
@@ -55,17 +60,22 @@ struct AIDuplicateView: View {
                 }
             }
         } else { ProgressView() }
-        Text("Checked items go to Review selection. Keep at least one copy of any data you need.")
+        Text(verified == nil
+             ? "Folders and containers are suggestions only. Names and sizes can match even when the contents differ."
+             : "Checked files go to Review selection. Cleanup skips a file if no unchanged copy would remain.")
             .font(.caption).foregroundStyle(.secondary)
-            .task {
+            .task(id: workspace.revision) {
+                verified = nil
+                checking = false
                 let items = workspace.allItems
-                hints = await Task.detached { AIDuplicates.candidates(items) }.value
+                let result = await Task.detached { AIDuplicates.candidates(items) }.value
+                if !Task.isCancelled { hints = result }
             }
             .task(id: checking) {
                 guard checking else { return }
                 let result = try? await AIDuplicates.verify(workspace.allItems, keep: workspace.preferences.keep)
                 guard !Task.isCancelled else { return }
-                verified = result
+                if let result, workspace.registerVerified(result) { verified = result }
                 checking = false
             }
     }

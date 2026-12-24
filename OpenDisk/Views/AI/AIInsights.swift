@@ -135,7 +135,7 @@ private struct AIKeepView: View {
 
     var body: some View {
         let rules = workspace.preferences.keep
-        Text("Control-click a result to protect its path or project from AI Cleanup. Project rules cover all locations with that name. Disk Analyzer has its own permanent deletion controls.")
+        Text("Control-click a result to protect its path or project from AI Cleanup. Project rules cover matching names and remember scratch paths even if worktrees change. Disk Analyzer has separate deletion controls.")
             .foregroundStyle(.secondary)
         if rules.projects.isEmpty && rules.locations.isEmpty {
             ContentUnavailableView("No saved exclusions", systemImage: "lock.open")
@@ -231,7 +231,7 @@ private struct AIGrowthView: View {
                 Text("Previous scan").tag(0)
                 Text("7 days ago").tag(7)
             }.pickerStyle(.segmented)
-            Text("Compares complete scans of the same location and Mac scan settings. Disconnected containers are omitted.").foregroundStyle(.secondary)
+            Text("Compares complete scans with matching locations, scan mode and exclusions. Disconnected containers are omitted.").foregroundStyle(.secondary)
             List {
                 ForEach(workspace.targets) { target in
                     Section(target.name) {

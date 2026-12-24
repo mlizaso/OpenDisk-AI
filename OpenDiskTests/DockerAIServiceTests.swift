@@ -131,6 +131,24 @@ struct DockerAIServiceTests {
         for file in [history, volume, nested] { #expect(FileManager.default.fileExists(atPath: file.path)) }
     }
 
+    @Test("Shared inodes count once per target and keep both inventory rows protected")
+    func sharedStorage() async throws {
+        let fixture = try Fixture()
+        let file = try fixture.write("root/.codex/log/original", String(repeating: "x", count: 4096))
+        try FileManager.default.linkItem(at: file, to: file.deletingLastPathComponent().appendingPathComponent("link"))
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.items.count == 2)
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.bytes > 0 })
+        #expect(report.items.totalBytes == report.items.first?.bytes)
+        let mac = MacAIService(home: fixture.root.appendingPathComponent("root").path, temporaryDirectories: []) {
+            _ in Issue.record("Unexpected removal")
+        }
+        let local = await mac.scan()
+        #expect(local.items.totalBytes == report.items.totalBytes)
+        #expect((local.items + report.items).totalBytes == 2 * report.items.totalBytes)
+    }
+
     @Test("Project roots match only known artifacts and never authorize removal")
     func projectWorkspaces() async throws {
         let fixture = try Fixture()
@@ -166,6 +184,54 @@ struct DockerAIServiceTests {
             #expect(item.protection != nil && item.fingerprint.isEmpty && item.discovery != nil)
             await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
         }
+    }
+
+    @Test("Deep scan finds hidden and nested projects without entering mounts, links or measured artifacts")
+    func deepProjects() async throws {
+        let fixture = try Fixture()
+        let direct = try fixture.write("workspaces/z-direct/.codex/log/first")
+        // Ordinary files cannot use up the 256-directory quick scan budget.
+        for index in 0..<260 { try fixture.write("workspaces/file-\(index)") }
+        let session = try fixture.write("workspaces/team/repo/.codex/sessions/year/chat.jsonl")
+        let hidden = try fixture.write("projects/.hidden/other/.aider.chat.history.md")
+        let namedScratch = try fixture.write("projects/scratch/repo/.codex/log/log")
+        let deep = try fixture.write("workspace/a/b/c/d/e/f/.claude/history.jsonl")
+        let aggregate = try fixture.write("workspaces/team/repo/.codex/tmp/job/.aider.chat.history.md")
+        try fixture.write("workspaces/team/repo/.git/config")
+        try fixture.write("workspaces/team/node_modules/lib/.codex/log/test")
+        try fixture.write("workspaces/team/mounted/inner/.codex/log/test")
+        try fixture.write("workspaces/team/bind/.codex/log/test")
+        try fixture.write("elsewhere/repo/.codex/log/test")
+        try fixture.link("workspaces/team/alias", to: fixture.root.appendingPathComponent("elsewhere"))
+        try fixture.mount(fixture.root.appendingPathComponent("workspaces/team/mounted"))
+        let bind = fixture.root.appendingPathComponent("workspaces/team/bind").path
+        try fixture.inspect(mounts: [["bind", bind, ""]])
+        try fixture.age()
+        let quick = await fixture.service.scan(target)
+        #expect(quick.items.map(\.path) == [direct.path])
+        #expect(quick.warnings.isEmpty)
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.warnings.isEmpty)
+        #expect(Set(report.items.map(\.path)) == [direct.path, session.path, hidden.path, deep.path, namedScratch.path,
+                                                 aggregate.deletingLastPathComponent().path])
+        #expect(report.items.count == 6)
+        #expect(report.items.allSatisfy { $0.fingerprint.isEmpty && $0.protection != nil })
+        #expect(report.coverage.contains { $0.path.hasSuffix("/team/mounted") && $0.state == .excluded })
+        let item = try #require(report.items.first { $0.path == session.path })
+        #expect(item.project == "repo")
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        #expect(FileManager.default.fileExists(atPath: session.path))
+    }
+
+    @Test("Docker reports a bounded deep search without losing the last reachable project")
+    func deepProjectLimit() async throws {
+        let fixture = try Fixture()
+        let found = try fixture.write("workspace/a/b/c/d/e/f/.codex/log/log")
+        try fixture.write("workspace/a/b/c/d/e/f/g/.codex/log/too-deep")
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.items.map(\.path) == [found.path])
+        #expect(report.coverage.contains { $0.path.hasSuffix("/workspace") && $0.state == .limited })
+        #expect(!AIHistory.complete(report))
     }
 
     @Test("Project instructions and Cursor workspaces protect enclosing temporary data")
@@ -289,7 +355,8 @@ struct DockerAIServiceTests {
         try fixture.age()
         try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: recent.path)
         let report = await fixture.service.scan(target)
-        #expect(!report.warnings.isEmpty)
+        #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/projects/repo") })
+        #expect(AIHistory.complete(report))
         #expect(report.items.count == 2)
         for item in report.items {
             #expect(item.blockedReason != nil)
@@ -566,7 +633,7 @@ struct DockerAIServiceTests {
         try fixture.age()
         let report = await fixture.service.scan(target)
         #expect(report.items.isEmpty)
-        #expect(!report.warnings.isEmpty)
+        #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/codex state") })
     }
 
     @Test("Credential and configuration markers protect old scratch without a home override")
@@ -639,7 +706,9 @@ struct DockerAIServiceTests {
         try fixture.mount(fixture.root.appendingPathComponent("caches"))
         try fixture.age()
         let report = await fixture.service.scan(target)
-        #expect(report.items.isEmpty && !report.warnings.isEmpty)
+        #expect(report.items.isEmpty)
+        #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/claude state") })
+        #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/caches") })
     }
 
     @Test("Git ancestors introduced after scanning protect sessions from removal")
@@ -655,7 +724,9 @@ struct DockerAIServiceTests {
         try fixture.write("root/.codex/.git")
         await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
         let refreshed = await fixture.service.scan(target)
-        #expect(refreshed.items.isEmpty && !refreshed.warnings.isEmpty)
+        #expect(refreshed.items.isEmpty)
+        #expect(refreshed.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/.codex/sessions") })
+        #expect(AIHistory.complete(refreshed))
         #expect(FileManager.default.fileExists(atPath: transcript.path))
     }
 

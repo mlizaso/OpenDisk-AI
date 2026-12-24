@@ -88,7 +88,7 @@ struct AIRule: Hashable, Sendable {
         .map { ($0.relativePath as NSString).lastPathComponent }
     static let protectedDirectoryPaths = (homeRules + projectRules)
         .filter { $0.reviewOnly && $0.layout != .file }
-        .map(\.relativePath)
+        .map(\.relativePath) + [".cursor/rules"]
 
     // A database's recent writes can still be in its journal. Match only
     // the named stores and keep every part out of cleanup.
@@ -154,6 +154,8 @@ struct AIItem: Identifiable, Hashable, Sendable {
     let kind: AIKind
     let path: String
     let bytes: Int64
+    // Only multiply linked files need cross-item accounting. Keys include target, device and inode.
+    let linkedBytes: [String: Int64]
     let modified: Date
     let fingerprint: String
     let protection: String?
@@ -165,12 +167,14 @@ struct AIItem: Identifiable, Hashable, Sendable {
     let id: String
 
     init(target: AITarget, tool: String, kind: AIKind, path: String, bytes: Int64, modified: Date,
-         fingerprint: String, protection: String?, project: String? = nil, discovery: String? = nil) {
+         fingerprint: String, protection: String?, project: String? = nil, discovery: String? = nil,
+         linkedBytes: [String: Int64] = [:]) {
         self.target = target
         self.tool = tool
         self.kind = kind
         self.path = path
         self.bytes = bytes
+        self.linkedBytes = linkedBytes
         self.modified = modified
         self.fingerprint = fingerprint
         self.protection = protection
@@ -179,10 +183,37 @@ struct AIItem: Identifiable, Hashable, Sendable {
         self.id = target.id + ":" + Data(path.utf8).base64EncodedString()
     }
 
-    var blockedReason: String? {
+    var ageEligibleAt: Date { modified.addingTimeInterval(3600) }
+    var blockedReason: String? { blockedReason(at: .now) }
+
+    func blockedReason(at now: Date) -> String? {
         if let protection { return protection }
-        if modified.timeIntervalSinceNow > -3600 { return "Modified within the last hour" }
+        if now < ageEligibleAt { return "Modified within the last hour" }
         return nil
+    }
+}
+
+// Attribute shared storage once per result set, consistently across tools and categories.
+// Keep individual sizes intact for standalone rows, filtered selections and revalidation.
+struct AIAllocation {
+    private var owners: [String: String] = [:]
+
+    init(_ items: [AIItem]) {
+        for item in items where !item.linkedBytes.isEmpty {
+            for key in item.linkedBytes.keys {
+                owners[key] = min(owners[key] ?? item.id, item.id)
+            }
+        }
+    }
+
+    func bytes(for item: AIItem) -> Int64 {
+        item.linkedBytes.reduce(item.bytes) { size, link in
+            owners[link.key] == item.id ? size : size - link.value
+        }
+    }
+
+    func total(_ items: [AIItem]) -> Int64 {
+        items.reduce(0) { sum, item in sum + min(Int64.max - sum, bytes(for: item)) }
     }
 }
 

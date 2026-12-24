@@ -187,6 +187,10 @@ struct DiskAnalysisView: View {
             analyzer.updateSearch(query: searchText, scope: searchScope)
             clearSelection()
         }
+        .onChange(of: collector.pathSet, initial: true) { _, paths in
+            analyzer.updateSearchExclusions(paths)
+            selectedPaths.subtract(paths)
+        }
         .onChange(of: currentPath) {
             if analyzer.revealedFilePath == nil { clearSelection() }
         }

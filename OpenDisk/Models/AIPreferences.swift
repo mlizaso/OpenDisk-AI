@@ -30,12 +30,16 @@ final class AIPreferences {
         plan = read("plan", AIPlan())
         roots = read("roots", [])
         keep = read("keep", AIKeepRules())
-        history = read("history", AIHistory())
-        trackHistory = read("trackHistory", true)
-        notify = read("notify", false)
+        let enabled = read("trackHistory", true)
+        var savedHistory = enabled ? read("history", AIHistory()) : AIHistory()
+        savedHistory.prune()
+        history = savedHistory
+        trackHistory = enabled
+        notify = enabled && read("notify", false)
         thresholdMB = read("threshold", 1000)
         hourly = read("hourly", false)
         menuBar = read("menuBar", false)
+        if defaults?.data(forKey: "ai.history") != nil { save(savedHistory, "history") }
     }
 
     func setKeep(_ rules: AIKeepRules) { keep = rules }

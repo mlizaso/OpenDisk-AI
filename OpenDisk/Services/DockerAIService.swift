@@ -12,7 +12,7 @@ struct DockerAIService: Sendable {
     private static let homeRules = AIRule.homeRules + AIRule.projectRules
     private static let rules = homeRules + AIRule.temporaryRules + numberedWorkspaces + [agentScratch]
         + AIRule.projectCaches.map(\.rule)
-    private static let protectedDirectories = AIRule.protectedDirectoryPaths + [".cursor/rules"]
+    private static let protectedDirectories = AIRule.protectedDirectoryPaths
     private static let storeMarkers = (AIRule.protectedStoreNames + protectedDirectories + AIRule.projectMarkers.sorted())
         .joined(separator: ":")
     private static let projectMarkers = Set(homeRules.map { String($0.relativePath.prefix { $0 != "/" }) })
@@ -41,14 +41,14 @@ struct DockerAIService: Sendable {
         }
     }
 
-    func scan(_ target: AITarget) async -> AIReport {
+    func scan(_ target: AITarget, deep: Bool = false) async -> AIReport {
         var inventory = Inventory(report: AIReport(target: target))
         do {
             guard Self.validID(target.id) else { throw Failure.invalid }
             let host = try await localHost()
             let inspection = try await inspect(target, host: host)
             inventory.report.coverage = inspection.mounts
-            let arguments = Self.arguments(target, host: host, inspection: inspection)
+            let arguments = Self.arguments(target, host: host, inspection: inspection, deep: deep)
             try await run(arguments, limit: inventoryLimit) { chunk in
                 try inventory.consume(chunk, host: host)
             }
@@ -116,19 +116,23 @@ struct DockerAIService: Sendable {
     // can reveal host paths and is never needed for inventory or cleanup.
     private func inspect(_ target: AITarget, host: String) async throws -> Inspection {
         let format = #"{{json .Config.WorkingDir}}{{println}}{{range .Mounts}}"# +
-            #"[{{json .Type}},{{json .Destination}},{{if and (eq .Type "volume") .Name}}{{json .Name}}{{else}}""{{end}}]{{println}}{{end}}"#
+            #"[{{json .Type}},{{json .Destination}},{{if and (eq .Type "volume") .Name}}{{json .Name}}{{else}}""{{end}}]{{println}}{{end}}"# +
+            #"{{range $path, $_ := .HostConfig.Tmpfs}}["tmpfs",{{json $path}},""]{{println}}{{end}}"#
         let data = try await run(["--host", host, "inspect", "--type", "container", "--format", format, target.id])
         let decoder = JSONDecoder()
         var rows = data.split(separator: 10).makeIterator()
         guard let first = rows.next(), let directory = try? decoder.decode(String.self, from: first)
         else { throw Failure.invalid }
         var inspection = Inspection(workingDirectory: Self.validPath(directory) ? directory : "")
+        var destinations = Set<Data>()
         while let row = rows.next() {
             guard let fields = try? decoder.decode([String].self, from: row), fields.count == 3,
                   fields[1].hasPrefix("/"), !fields[1].utf8.contains(0) else { throw Failure.invalid }
+            guard destinations.insert(Data(fields[1].utf8)).inserted else { continue }
             let detail = switch fields[0] {
             case "bind": "Bind mount. Host files excluded."
             case "volume": fields[2].isEmpty ? "Docker volume excluded." : "Docker volume \(fields[2]) excluded."
+            case "tmpfs": "Temporary filesystem excluded."
             default: "Mounted storage excluded."
             }
             inspection.mounts.append(AICoverage(path: fields[1], state: .excluded, detail: detail))
@@ -137,11 +141,11 @@ struct DockerAIService: Sendable {
     }
 
     private static func arguments(_ target: AITarget, host: String, inspection: Inspection,
-                                  item: AIItem? = nil) -> [String] {
+                                  item: AIItem? = nil, deep: Bool = false) -> [String] {
         var args = ["--host", host, "exec", target.id, "/bin/sh", "-c", Self.script, "opendisk",
                     host, target.id, item?.path ?? "", item?.fingerprint ?? "", Self.storeMarkers,
                     inspection.excludedPaths, inspection.workingDirectory, Self.projectMarkers,
-                    AIRule.projectMarkers.sorted().joined(separator: ":")]
+                    AIRule.projectMarkers.sorted().joined(separator: ":"), deep ? "deep" : "quick"]
         for (index, rule) in Self.rules.enumerated() {
             if item != nil && rule.reviewOnly { continue }
             let scope: String
@@ -241,7 +245,7 @@ struct DockerAIService: Sendable {
                 AIItem(target: item.target, tool: item.tool, kind: item.kind, path: item.path,
                        bytes: item.bytes, modified: item.modified, fingerprint: "",
                        protection: item.protection ?? "Incomplete container scan. Rescan before removing items.",
-                       project: item.project, discovery: item.discovery)
+                       project: item.project, discovery: item.discovery, linkedBytes: item.linkedBytes)
             }
         }
 
@@ -250,7 +254,7 @@ struct DockerAIService: Sendable {
         }
 
         mutating func note(_ path: String, _ state: AICoverage.State, _ detail: String) {
-            if state != .checked { warn(detail) }
+            if state != .checked && state != .excluded { warn(detail) }
             if report.coverage.count < 512 {
                 report.coverage.append(AICoverage(path: path, state: state, detail: detail))
             } else {
@@ -336,7 +340,7 @@ struct DockerAIService: Sendable {
                 hash.update(data: Data("\(host)\0\(target.id)\0\(path)\0\(index)\0".utf8))
                 var bytes: Int64 = 0, latest: Int64 = 0
                 var measured = false
-                var sharedFiles = Set<String>()
+                var sharedFiles: [String: Int64] = [:]
                 var protection: String? = rule.reviewOnly ? "Review only. May contain work or recovery data." : nil
                 var projectName: String?
                 if project {
@@ -375,7 +379,13 @@ struct DockerAIService: Sendable {
                         protection = "Contains a shared or special file"
                     }
                     // Count each device/inode once while inspecting every link.
-                    if !shared || sharedFiles.insert("\(fields[0]):\(fields[1])").inserted {
+                    if shared {
+                        let key = "\(target.id):\(fields[0]):\(fields[1])"
+                        if sharedFiles[key] == nil {
+                            sharedFiles[key] = blocks * 512
+                            bytes += blocks * 512
+                        }
+                    } else {
                         bytes += blocks * 512
                     }
                     latest = max(latest, modified)
@@ -394,7 +404,8 @@ struct DockerAIService: Sendable {
                 let item = AIItem(target: target, tool: rule.tool, kind: rule.kind, path: path,
                                   bytes: bytes, modified: Date(timeIntervalSince1970: TimeInterval(latest)),
                                   fingerprint: fingerprint, protection: protection, project: projectName,
-                                  discovery: project ? "Project workspace · \(rule.relativePath)" : nil)
+                                  discovery: project ? "Project workspace · \(rule.relativePath)" : nil,
+                                  linkedBytes: sharedFiles)
                 batch.append(item)
             }
             // A malformed stat row can invalidate the pairing of the entire batch.
@@ -422,6 +433,8 @@ struct DockerAIService: Sendable {
     host=$1 id=$2 wanted=$3 expected=$4 store_markers=$5 docker_mounts=$6 working_dir=$7 project_markers=$8
     instruction_names=$9
     shift 9
+    scan_mode=$1
+    shift
     fmt='%d %i %f %h %b %s %Y %Z'
     export fmt
     for tool in stat find sha256sum; do command -v "$tool" >/dev/null || exit 44; done
@@ -474,7 +487,8 @@ struct DockerAIService: Sendable {
         parent_path=$base
         while [ -n "$parent_path" ]; do
             if [ -d "$parent_path" ]; then
-                [ -x "$parent_path" ] && [ ! -e "$parent_path/.git" ] && [ ! -L "$parent_path/.git" ] || return 1
+                if [ ! -x "$parent_path" ]; then denied "$parent_path"; return 1; fi
+                [ ! -e "$parent_path/.git" ] && [ ! -L "$parent_path/.git" ] || return 1
             fi
             parent_path=${parent_path%/*}
         done
@@ -778,6 +792,39 @@ struct DockerAIService: Sendable {
             fi
         done
     }
+    # Walk beneath fixed workspace roots only. Keep the catalog and removal
+    # rules separate: nested discoveries always go through visit project.
+    project_children() {
+        directory=$1
+        shift
+        for child in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
+            case "${child##*/}" in
+                .git|worktrees|node_modules|.venv|__pycache__|.build|.turbo|.pytest_cache) continue ;;
+                .*) [ "$scan_mode" = deep ] || continue ;;
+            esac
+            # Never rediscover data inside a catalog entry as another project.
+            if [ "${child##*/}" = scratch ]; then
+                if unmounted "${child%/*}/worktrees" parent && [ -d "${child%/*}/worktrees" ]; then continue; fi
+            else
+                case ":$project_markers:" in *":${child##*/}:"*) continue ;; esac
+            fi
+            # A root without mounted descendants needs no mount-table read for
+            # each ordinary file. The catalog rechecks every measured path.
+            if [ "$root_has_mounts" = yes ] && ! unmounted "$child" parent; then skipped "$child"; continue; fi
+            if [ -L "$child" ]; then skipped "$child"; continue; fi
+            [ -d "$child" ] || continue
+            if [ "$depth" -ge 6 ] || [ "$remaining" -le 0 ]; then limited=yes; return; fi
+            remaining=$((remaining - 1))
+            if [ ! -r "$child" ] || [ ! -x "$child" ]; then denied "$child"; continue; fi
+            if ! physical "$child"; then skipped "$child"; continue; fi
+            [ "$child" = "$working_dir" ] || project "$child" "$@"
+            if [ "$scan_mode" = deep ]; then
+                depth=$((depth + 1))
+                project_children "$child" "$@"
+                depth=$((depth - 1))
+            fi
+        done
+    }
     # Alternate homes replace only the first component of matching tool rules.
     # Never reinterpret a whole home or system directory as a tool's state.
     configured() {
@@ -829,15 +876,15 @@ struct DockerAIService: Sendable {
     [ -z "$wanted" ] || exit 42
     project "$working_dir" "$@"
     for root in /workspace /workspaces /projects; do
-        unmounted "$root" parent && physical "$root" || continue
+        if ! discovery_root "$root" || [ -L "$root" ]; then skipped "$root"; continue; fi
+        root_has_mounts=$nested_mounts
+        [ -d "$root" ] || continue
+        if ! physical "$root"; then denied "$root"; continue; fi
         [ "$root" = "$working_dir" ] || project "$root" "$@"
-        remaining=256
-        for child in "$root"/*; do
-            [ "$child" != "$working_dir" ] || continue
-            if [ "$remaining" -le 0 ]; then printf 'limit\0%s\0' "$root"; break; fi
-            remaining=$((remaining - 1))
-            project "$child" "$@"
-        done
+        remaining=256 depth=0 limited=
+        [ "$scan_mode" != deep ] || remaining=4096
+        project_children "$root" "$@"
+        [ -z "$limited" ] || printf 'limit\0%s\0' "$root"
     done
     printf 'end\0'
     """#

@@ -7,6 +7,7 @@ struct AICleanupView: View {
 
     @State private var results: AIResults?
     @State private var displayed: AIResults.Request?
+    @State private var wakeRevision = 0
     @State private var chart: [AIStorageChart.Slice] = []
     @State private var chartBytes: Int64 = 0
     private struct Review: Identifiable {
@@ -21,7 +22,7 @@ struct AICleanupView: View {
 
     var body: some View {
         let items = workspace.visibleItems
-        let request = AIResults.Request(workspace)
+        let request = AIResults.Request(workspace, wakeRevision: wakeRevision)
         HStack(spacing: 0) {
             AISidebar(workspace: workspace, disk: disk, openDisks: openDisks)
             Divider()
@@ -70,11 +71,19 @@ struct AICleanupView: View {
                 (chartBytes, chart) = prepared
             }
             if !request.query.isEmpty { try? await Task.sleep(for: .milliseconds(120)) }
-            guard !Task.isCancelled else { return }
-            let filtered = await AIResults.prepare(items: items, request: request)
-            guard !Task.isCancelled else { return }
-            results = filtered
-            displayed = request
+            while !Task.isCancelled {
+                let filtered = await AIResults.prepare(items: items, request: request)
+                guard !Task.isCancelled else { return }
+                results = filtered
+                displayed = request
+                guard let next = filtered.nextRefresh else { return }
+                // Don't convert an arbitrarily large custom age to an unbounded sleep.
+                let delay = min(86_400, max(0, next.timeIntervalSinceNow))
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            wakeRevision &+= 1
         }
         .onChange(of: workspace.scope) { workspace.category = nil; workspace.search = "" }
         .onChange(of: workspace.scanning) {
@@ -191,7 +200,7 @@ struct AICleanupView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(workspace.busy)
-                    .help("Also look across the startup disk for relocated AI data and renamed agent folders")
+                    .help("Also search the startup disk for relocated AI data and nested Docker workspaces for read-only artifacts")
             }
         }
     }

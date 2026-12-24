@@ -336,6 +336,91 @@ struct CollectorTests {
         }
     }
 
+    @Test("Nested additions before the background walk cannot be folded into the reviewed folder")
+    func immediateNestedAddition() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try makeDir("queue", in: root)
+        let subfolder = try makeDir("nested", in: folder.url)
+        let collector = Collector()
+        collector.add(folder)
+        let added = try makeFile("new", in: subfolder.url)
+        let result = await collector.deleteAll()
+        #expect(result.deletedCount == 0)
+        #expect(result.failures.first?.needsReview == true)
+        #expect(FileManager.default.fileExists(atPath: added.path))
+    }
+
+    @Test("A non-atomic same-size edit invalidates a folder even after undo and restoring mtime")
+    func editedDescendant() async throws {
+        let fm = FileManager.default
+        let root = try makeTempRoot()
+        defer { try? fm.removeItem(at: root) }
+        let folder = try makeDir("queue", in: root)
+        let subfolder = try makeDir(".hidden", in: folder.url)
+        let file = try makeFile("work.txt", in: subfolder.url)
+        let old = Date(timeIntervalSince1970: 1_600_000_000)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+        let collector = Collector()
+        collector.add(folder)
+        #expect(await collector.incompleteFolders(in: [folder]).isEmpty)
+        collector.remove(folder)
+        try Data(repeating: 1, count: 4).write(to: file.url)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
+        collector.undo()
+        let result = await collector.deleteAll()
+        #expect(result.deletedCount == 0 && result.estimatedBytes == 0)
+        #expect(result.failures.first?.needsReview == true)
+        #expect(fm.fileExists(atPath: file.path))
+    }
+
+    @Test("An unreadable nested branch invalidates the initial check and cannot authorize a later deletion")
+    func incompleteFolder() async throws {
+        let fm = FileManager.default
+        let root = try makeTempRoot()
+        defer { try? fm.removeItem(at: root) }
+        let folder = try makeDir("queue", in: root)
+        let nested = try makeDir("locked", in: folder.url)
+        let file = try makeFile("keep", in: nested.url)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: nested.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: nested.path) }
+        let collector = Collector()
+        collector.add(folder)
+        #expect(await collector.incompleteFolders(in: [folder]) == [folder.path])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: nested.path)
+        let result = await collector.deleteAll()
+        #expect(result.deletedCount == 0 && result.failures.first?.needsReview == true)
+        #expect(fm.fileExists(atPath: file.path))
+
+        collector.add(folder)
+        #expect(await collector.incompleteFolders(in: [folder]).isEmpty)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: nested.path)
+        let denied = await collector.deleteAll()
+        #expect(denied.deletedCount == 0 && denied.failures.first?.needsReview == true)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: nested.path)
+        #expect(fm.fileExists(atPath: file.path))
+    }
+
+    @Test("A changed descendant blocks just that folder, and links to other trees are never followed")
+    func nestedAdditionAfterCheck() async throws {
+        let fm = FileManager.default
+        let root = try makeTempRoot()
+        defer { try? fm.removeItem(at: root) }
+        let folder = try makeDir("queue", in: root)
+        let nested = try makeDir("nested", in: folder.url)
+        let stable = try makeDir("stable", in: root)
+        try fm.createSymbolicLink(at: stable.url.appendingPathComponent("link"), withDestinationURL: nested.url)
+        let collector = Collector()
+        collector.add([folder, stable])
+        #expect(await collector.incompleteFolders(in: collector.items).isEmpty)
+        let file = try makeFile("late.txt", in: nested.url)
+        let result = await collector.deleteAll()
+        #expect(result.deletedCount == 1)
+        #expect(result.failures.map(\.path) == [folder.path])
+        #expect(fm.fileExists(atPath: file.path))
+        #expect(!fm.fileExists(atPath: stable.path))
+    }
+
     @Test("model and large downloads require opt-in, including parent folders")
     func downloadReview() {
         let candidates = CleanableCacheCatalog.locations.map { location in
@@ -372,6 +457,26 @@ struct CollectorTests {
         #expect(result.volumes.first?.delta == -50)
         #expect(collector.items == [other])
         #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+
+    @Test("Manually collected model stores, parents and files require opt-in without expanding bulk cleanup")
+    func manualModelReview() {
+        func item(_ path: String, directory: Bool = true) -> CollectedFile {
+            CollectedFile(path: path, name: "item", size: 10, isDirectory: directory)
+        }
+        for rule in AIRule.homeRules where rule.kind == .models {
+            for base in [UserHome.path, "/System/Volumes/Data" + UserHome.path, "/Volumes/External"] {
+                let root = base + "/" + rule.relativePath
+                let parent = (root as NSString).deletingLastPathComponent
+                let files = [item(root), item(parent), item(parent + "/"), item(root + "/weights.bin", directory: false)]
+                #expect(files.allSatisfy { CleanableCacheCatalog.kind(for: $0) == .model })
+                #expect(CleanableCacheCatalog.defaultSelection(in: files).isEmpty)
+            }
+        }
+        let others = [item("/Volumes/External/.ollama/models-old"), item("/Volumes/External/.ollama/logs"),
+                      item("/Volumes/External/other.lmstudio/models")]
+        #expect(CleanableCacheCatalog.defaultSelection(in: others) == Set(others.map(\.path)))
+        #expect(!CleanableCacheCatalog.locations.contains { $0.path.hasSuffix("/.ollama/models") })
     }
 
     @Test("two hard-link names share an estimate and deleting both revalidates the second name")

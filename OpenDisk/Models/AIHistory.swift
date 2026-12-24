@@ -9,12 +9,44 @@ struct AIHistory: Codable, Sendable {
         var bytes: Int64 { tools.values.reduce(0) { min(Int64.max - $0, $1) + $0 } }
     }
 
-    private(set) var samples: [Sample] = []
+    private static let maximumScopes = 256
+    private static let retention: TimeInterval = 30 * 86_400
+    private var series = [String: [Sample]]()
+    var samples: [Sample] { series.values.flatMap { $0 } }
 
-    static func key(for target: AITarget, deep: Bool, roots: [String]) -> String {
-        let scope = target == .mac ? [deep ? "deep" : "quick"] + roots.sorted() : []
+    // Preserve the on-disk samples array and compact older hourly histories on load.
+    private enum CodingKeys: CodingKey { case samples }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let saved = try container.decode([Sample].self, forKey: .samples)
+        series = Dictionary(grouping: saved, by: \.key).mapValues {
+            Self.checkpoints($0.sorted { $0.time < $1.time })
+        }
+        limitScopes()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(samples, forKey: .samples)
+    }
+
+    static func key(for target: AITarget, deep: Bool, roots: [String], excluded: [String] = []) -> String {
+        let scope = target == .mac ? [deep ? "deep" : "quick"] + roots.sorted() : (deep ? ["deep"] : [])
         let input = ([target.id] + scope).joined(separator: "\0")
-        return Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+        var bytes = Data(input.utf8)
+        if !excluded.isEmpty {
+            bytes.append(contentsOf: "\0excluded\0".utf8)
+            // Linux paths may have canonically equivalent spellings with different bytes.
+            let paths = Set(excluded.map { Data($0.utf8) })
+            for path in paths.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+                bytes.append(path)
+                bytes.append(0)
+            }
+        }
+        return Data(SHA256.hash(data: bytes)).base64EncodedString()
     }
 
     static func complete(_ report: AIReport) -> Bool {
@@ -23,21 +55,50 @@ struct AIHistory: Codable, Sendable {
 
     @discardableResult
     mutating func record(_ report: AIReport, key: String, time: Date = .now) -> Int64? {
+        prune(at: time)
         guard Self.complete(report) else { return nil }
-        let previous = samples.last { $0.key == key && $0.time < time && time.timeIntervalSince($0.time) <= 30 * 86_400 }
+        var readings = series[key] ?? []
+        let previous = readings.last { $0.time < time }
         let sample = Sample(key: key, time: time,
-                            tools: Dictionary(grouping: report.items, by: \.tool).mapValues(\.totalBytes))
-        samples.append(sample)
-        // Keep enough hourly readings to compare weeks, without keeping a file list.
-        samples.removeAll { time.timeIntervalSince($0.time) > 30 * 86_400 }
-        if samples.count > 4096 { samples.removeFirst(samples.count - 4096) }
+                            tools: Dictionary(grouping: report.items, by: \.tool).mapValues(AIAllocation(report.items).total))
+        readings.removeAll { $0.time >= time }
+        readings.append(sample)
+        series[key] = Self.checkpoints(readings)
+        limitScopes()
         return previous.map { sample.bytes - $0.bytes }
     }
 
+    private static func checkpoints(_ readings: [Sample]) -> [Sample] {
+        // Keep the first reading of each UTC day, plus the exact last two scans.
+        // The first day still has a baseline when the seven-day boundary arrives.
+        var day: Double?
+        var result: [Sample] = []
+        for (index, reading) in readings.enumerated() {
+            let bucket = floor(reading.time.timeIntervalSinceReferenceDate / 86_400)
+            if day != bucket || index >= readings.count - 2 { result.append(reading) }
+            day = bucket
+        }
+        return result
+    }
+
+    private mutating func limitScopes() {
+        guard series.count > Self.maximumScopes else { return }
+        let oldest = series.compactMapValues { $0.last?.time }.sorted { $0.value < $1.value }
+        for entry in oldest.prefix(series.count - Self.maximumScopes) { series[entry.key] = nil }
+    }
+
+    mutating func prune(at now: Date = .now) {
+        let cutoff = now.addingTimeInterval(-Self.retention)
+        for (key, readings) in series where (readings.first?.time ?? .distantPast) < cutoff {
+            let kept = readings.drop { $0.time < cutoff }
+            series[key] = kept.isEmpty ? nil : Array(kept)
+        }
+    }
+
     func comparison(key: String, days: Int) -> (current: Sample, previous: Sample?)? {
-        guard let current = samples.last(where: { $0.key == key }) else { return nil }
+        guard let readings = series[key], let current = readings.last else { return nil }
         let cutoff = current.time.addingTimeInterval(-Double(days) * 86_400)
-        let previous = samples.last { $0.key == key && $0.time < current.time && $0.time <= cutoff }
+        let previous = readings.last { $0.time < current.time && $0.time <= cutoff }
         return (current, previous)
     }
 }
@@ -60,10 +121,11 @@ struct AIShareReport: Encodable {
         summaries = [true, false].flatMap { local -> [Summary] in
             let items = reports.filter { ($0.target == .mac) == local }.flatMap(\.items)
             let groups = Dictionary(grouping: items, by: \.kind)
+            let sizes = AIAllocation(items)
             return AIKind.allCases.compactMap { kind in
                 guard let group = groups[kind] else { return nil }
                 return Summary(platform: local ? "Mac" : "Docker", category: kind, count: group.count,
-                               allocatedBytes: group.totalBytes)
+                               allocatedBytes: sizes.total(group))
             }
         }
     }

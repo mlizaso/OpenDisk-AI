@@ -38,10 +38,23 @@ enum CleanableCacheCatalog {
         ]
     }()
 
-    // A manually collected parent can include a costly download, too.
+    // A manually collected store may be outside the home folder. Use the same
+    // layouts as AI discovery without adding them to bulk cache suggestions.
+    private static let modelRoots = AIRule.homeRules.filter { $0.kind == .models }
+        .map { "/" + $0.relativePath.lowercased() + "/" }
+    private static let modelParents = Set(modelRoots.flatMap { root in
+        let parts = root.split(separator: "/")
+        return (1..<parts.count).map { "/" + parts.prefix($0).joined(separator: "/") + "/" }
+    })
+
     static func kind(for file: CollectedFile) -> Kind? {
         let data = "/System/Volumes/Data"
         let path = file.path.hasPrefix(data + "/") ? String(file.path.dropFirst(data.count)) : file.path
+        let directory = path.lowercased().directoryPrefix
+        if modelRoots.contains(where: { directory.contains($0) })
+            || (file.isDirectory && modelParents.contains(where: { directory.hasSuffix($0) })) {
+            return .model
+        }
         return locations.first {
             path == $0.path || path.hasPrefix($0.path + "/")
                 || (file.isDirectory && $0.kind != .cache && $0.path.hasPrefix(path + "/"))

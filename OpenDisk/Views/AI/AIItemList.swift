@@ -184,8 +184,9 @@ struct AIItemList: View {
     }
 
     private func itemRow(_ item: AIItem) -> some View {
-        HStack(spacing: 10) {
-            if let reason = workspace.protection(item) {
+        let reason = workspace.protection(item, at: results?.evaluatedAt ?? .now)
+        return HStack(spacing: 10) {
+            if let reason {
                 Image(systemName: "lock.fill").foregroundStyle(.secondary)
                     .frame(width: 16).help(reason)
             } else {
@@ -200,7 +201,7 @@ struct AIItemList: View {
                     .fontWeight(.medium)
                 Text(verbatim: item.path)
                     .font(.caption).foregroundStyle(.secondary)
-                if let reason = workspace.protection(item) {
+                if let reason {
                     Text(reason).font(.caption).foregroundStyle(.orange)
                 }
             }

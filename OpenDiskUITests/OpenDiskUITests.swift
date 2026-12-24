@@ -51,11 +51,10 @@ final class OpenDiskUITests: XCTestCase {
         XCTAssertTrue(window.buttons["Deep scan"].isEnabled)
     }
 
-    @MainActor
-    func testFilteredSelectionAndEditableReview() throws {
+    private func makeLogFixture() throws -> URL {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: root) }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let logs = root.appendingPathComponent(".codex/log")
         try fm.createDirectory(at: logs, withIntermediateDirectories: true)
         for name in ["alpha", "beta"] {
@@ -63,6 +62,40 @@ final class OpenDiskUITests: XCTestCase {
             try Data("sample".utf8).write(to: file)
             try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-7200)], ofItemAtPath: file.path)
         }
+        return root
+    }
+
+    @MainActor
+    func testVerificationKeepsOneCopyAcrossViews() throws {
+        let root = try makeLogFixture()
+        let app = XCUIApplication()
+        app.launchEnvironment["OPENDISK_UI_TEST"] = "1"
+        app.launchEnvironment["OPENDISK_UI_FIXTURE_ROOT"] = root.path
+        app.launch()
+        let window = app.windows.firstMatch
+        let duplicates = window.buttons["Duplicates"]
+        XCTAssertTrue(duplicates.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        duplicates.click()
+        let sheet = app.sheets.firstMatch
+        let verify = sheet.buttons["Verify Mac files"]
+        XCTAssertTrue(verify.waitForExistence(timeout: 10))
+        let copies = sheet.checkBoxes.matching(identifier: "select-verified-duplicate")
+        XCTAssertEqual(copies.count, 0)
+        verify.click()
+        XCTAssertTrue(copies.element(boundBy: 1).waitForExistence(timeout: 10))
+        copies.firstMatch.click()
+        XCTAssertTrue(copies.element(boundBy: 1).waitForNonExistence(timeout: 5))
+        XCTAssertEqual(copies.count, 1)
+        sheet.buttons["Done"].click()
+        XCTAssertTrue(window.staticTexts["1 selected"].waitForExistence(timeout: 10))
+        let logs = root.appendingPathComponent(".codex/log")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: logs.path).count, 2)
+    }
+
+    @MainActor
+    func testFilteredSelectionAndEditableReview() throws {
+        let root = try makeLogFixture()
+        let logs = root.appendingPathComponent(".codex/log")
         let app = XCUIApplication()
         app.launchEnvironment["OPENDISK_UI_TEST"] = "1"
         app.launchEnvironment["OPENDISK_UI_FIXTURE_ROOT"] = root.path
@@ -91,7 +124,7 @@ final class OpenDiskUITests: XCTestCase {
         XCTAssertTrue(sheet.staticTexts.containing(count).firstMatch.waitForExistence(timeout: 5))
         try click(sheet.buttons["Cancel"])
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 5))
-        XCTAssertEqual(try fm.contentsOfDirectory(atPath: logs.path).count, 2)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: logs.path).count, 2)
     }
 
     @MainActor

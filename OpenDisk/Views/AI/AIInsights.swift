@@ -30,37 +30,64 @@ struct AIInsights: View {
 
 private struct AICoverageView: View {
     let workspace: AIWorkspace
+    @Environment(\.dismiss) private var dismiss
     @State private var exportError: String?
+    @State private var filter = AICoverageSection.Filter.all
+    @State private var query = ""
 
     var body: some View {
+        @Bindable var preferences = workspace.preferences
+        let sections = workspace.targets.compactMap { target in
+            AICoverageSection(target: target, report: workspace.reports[target], filter: filter, query: query)
+        }
         HStack {
-            Text(workspace.dockerStatus).foregroundStyle(.secondary)
+            Toggle("Include Docker in new scans", isOn: $preferences.includeDocker)
+                .disabled(workspace.busy)
             Spacer()
+            if workspace.scanning {
+                ProgressView().controlSize(.small)
+                Button("Stop scan", action: workspace.stop)
+            } else if preferences.includeDocker {
+                Button("Refresh Docker", systemImage: "arrow.clockwise", action: workspace.refreshDocker)
+                    .disabled(!workspace.canRefreshDocker)
+                    .help("Find running containers again and keep the Mac results. Review or clear Docker selections first.")
+            }
             Button("Add folder or drive…", systemImage: "folder.badge.plus", action: addRoots)
                 .disabled(workspace.busy)
         }
+        HStack {
+            Picker("Coverage", selection: $filter) {
+                ForEach(AICoverageSection.Filter.allCases, id: \.self) { option in Text(option.rawValue).tag(option) }
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            TextField("Find a location or reason", text: $query)
+            if !query.isEmpty { Button("Clear") { query = "" }.buttonStyle(.link) }
+        }
         List {
-            Section("Extra Mac locations · checked on the next scan") {
-                if workspace.preferences.roots.isEmpty {
-                    Text("Choose a project folder or external drive for read-only discovery.").foregroundStyle(.secondary)
-                }
-                ForEach(workspace.preferences.roots, id: \.self) { path in
-                    HStack {
-                        Text(verbatim: path).truncationMode(.middle)
-                        Spacer()
-                        Button("Forget") { workspace.preferences.roots.removeAll { $0 == path } }
-                            .disabled(workspace.busy)
-                    }
-                }
+            if let included = workspace.scannedWithDocker, included != preferences.includeDocker {
+                Label("Rescan to apply the Docker setting. Current results and selections are unchanged.",
+                      systemImage: "info.circle").foregroundStyle(.secondary)
+            }
+            if filter == .all && query.isEmpty { extraLocations }
+            if !workspace.busy && preferences.includeDocker && workspace.selection.values.contains(where: { $0.target != .mac }) {
+                Text("Review or clear Docker selections before refreshing the container list.").foregroundStyle(.secondary)
             }
             if let error = workspace.dockerError { Text(error).foregroundStyle(.orange) }
-            ForEach(workspace.targets) { target in
+            if workspace.cancelled {
+                Text("Scan stopped. Retry unfinished locations or run a new scan.").foregroundStyle(.orange)
+            }
+            if sections.isEmpty && workspace.dockerError == nil && !workspace.cancelled {
+                Text(query.isEmpty && filter == .issues ? "No location warnings." : "No matching coverage entries.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(sections) { section in
+                let target = section.target
                 Section {
-                    if let report = workspace.reports[target] {
-                        ForEach(Array(report.warnings.enumerated()), id: \.offset) { _, warning in
-                            Text(warning).foregroundStyle(.orange).textSelection(.enabled)
+                    if let count = section.itemCount {
+                        ForEach(section.warnings.indices, id: \.self) { index in
+                            Text(verbatim: section.warnings[index]).foregroundStyle(.orange).textSelection(.enabled)
                         }
-                        ForEach(Array(report.coverage.enumerated()), id: \.offset) { _, record in
+                        ForEach(section.rows.indices, id: \.self) { index in
+                            let record = section.rows[index]
                             HStack(alignment: .firstTextBaseline) {
                                 Text(record.state.rawValue.capitalized)
                                     .foregroundStyle(record.state == .checked ? Color.green :
@@ -70,10 +97,20 @@ private struct AICoverageView: View {
                                     Text(verbatim: record.path).textSelection(.enabled)
                                     Text(verbatim: record.detail).foregroundStyle(.secondary).font(.caption)
                                 }
+                                if count > 0, let focus = AIResultFocus.location(for: target, coverage: record) {
+                                    Spacer()
+                                    Button("View files") {
+                                        workspace.inspect(focus, in: .target(target))
+                                        dismiss()
+                                    }
+                                    .buttonStyle(.link)
+                                    .disabled(workspace.busy)
+                                    .help("Show current results at or below this path")
+                                }
                             }
                         }
-                        if report.coverage.isEmpty && report.warnings.isEmpty {
-                            Text("Checked \(report.items.count) matching items.")
+                        if section.rows.isEmpty && section.warnings.isEmpty {
+                            Text("Checked \(count) matching items.")
                         }
                     } else {
                         Text(workspace.scanning ? "Pending" : "Not checked")
@@ -83,22 +120,39 @@ private struct AICoverageView: View {
                         Text(verbatim: target.name)
                         Spacer()
                         if let date = workspace.checkedAt[target] { Text(date, style: .time) }
-                        if target != .mac {
-                            Button("Rescan") { workspace.retry(target) }.disabled(workspace.busy)
-                        }
+                        Button(target == .mac ? "Rescan Mac" : "Rescan") { workspace.retry(target) }
+                            .disabled(!workspace.canRetry(target))
+                            .help(target == .mac ? "Refresh this Mac after clearing any Mac selections. Docker results stay in place." :
+                                    "Refresh this container and recheck its selected items.")
                     }
                 }
             }
         }
         .listStyle(.inset)
         HStack {
-            Text("Export includes platform, category, counts, sizes and completion status only.")
+            Text("Exports scan mode, Docker status, coverage counts and category totals by platform. No paths or names.")
                 .foregroundStyle(.secondary).font(.caption)
             Spacer()
             Button("Export summary…", systemImage: "square.and.arrow.up", action: export)
                 .disabled(workspace.busy || workspace.reports.isEmpty)
         }
         if let exportError { Text(exportError).foregroundStyle(.red) }
+    }
+
+    private var extraLocations: some View {
+        Section("Extra Mac locations · checked on the next scan") {
+            if workspace.preferences.roots.isEmpty {
+                Text("Choose a project folder or external drive for read-only discovery.").foregroundStyle(.secondary)
+            }
+            ForEach(workspace.preferences.roots, id: \.self) { path in
+                HStack {
+                    Text(verbatim: path).truncationMode(.middle)
+                    Spacer()
+                    Button("Forget") { workspace.preferences.roots.removeAll { $0 == path } }
+                        .disabled(workspace.busy)
+                }
+            }
+        }
     }
 
     private func addRoots() {
@@ -118,9 +172,7 @@ private struct AICoverageView: View {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "OpenDisk-summary.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let report = AIShareReport(reports: Array(workspace.reports.values),
-                                   incomplete: workspace.cancelled || !workspace.discovered ||
-                                    workspace.reports.count != workspace.targets.count)
+        let report = workspace.shareReport
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -132,34 +184,96 @@ private struct AICoverageView: View {
 
 private struct AIKeepView: View {
     let workspace: AIWorkspace
+    @State private var resetting = false
 
     var body: some View {
         let rules = workspace.preferences.keep
-        Text("Control-click a result to protect its path or project from AI Cleanup. Project rules cover matching names and remember scratch paths even if worktrees change. Disk Analyzer has separate deletion controls.")
-            .foregroundStyle(.secondary)
-        if rules.projects.isEmpty && rules.locations.isEmpty {
-            ContentUnavailableView("No saved exclusions", systemImage: "lock.open")
+        if rules.isUnreadable {
+            ContentUnavailableView {
+                Label("Saved rules couldn’t be read", systemImage: "lock.fill")
+            } description: {
+                Text("All AI Cleanup items are protected. Retry after reopening OpenDisk AI, or reset the saved rules and add them again.")
+            } actions: {
+                Button("Reset saved rules…", role: .destructive) { resetting = true }
+                    .disabled(workspace.busy)
+                    .confirmationDialog("Clear unreadable Always keep rules?", isPresented: $resetting) {
+                        Button("Clear saved rules", role: .destructive) { workspace.resetUnreadableKeepRules() }
+                    } message: {
+                        Text("Previously protected items may become selectable. This does not remove any files.")
+                    }
+            }
         } else {
-            List {
-                ForEach(rules.projects.sorted(), id: \.self) { name in
-                    HStack {
-                        Label(name, systemImage: "folder")
-                        Spacer()
-                        Button("Forget") { workspace.updateKeep { _ = $0.projects.remove(name) } }
-                    }
-                }
-                ForEach(rules.locations.sorted { $0.id < $1.id }) { location in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(verbatim: location.name)
-                            Text(verbatim: location.path).font(.caption).textSelection(.enabled)
+            HStack {
+                Text("Protect files and folders from AI Cleanup. Disk Analyzer has separate deletion controls.")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Add files or folders…", systemImage: "lock", action: chooseLocations)
+                    .disabled(workspace.busy)
+            }
+            if rules.projects.isEmpty && rules.locations.isEmpty {
+                ContentUnavailableView("No saved exclusions", systemImage: "lock.open",
+                    description: Text("Choose Mac paths here or Control-click a result to protect its path or project."))
+            } else {
+                List {
+                    if !rules.projects.isEmpty {
+                        Section("Projects · includes remembered scratch paths") {
+                            ForEach(rules.projects.sorted(), id: \.self) { name in
+                                let paths = rules.scratchPaths?[name] ?? []
+                                HStack {
+                                    if paths.isEmpty {
+                                        Label(name, systemImage: "folder")
+                                    } else {
+                                        DisclosureGroup("\(name) · \(paths.count)") {
+                                            ForEach(paths.sorted { $0.id < $1.id }) { location in
+                                                savedPath(location)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    Button("Forget") { workspace.updateKeep { _ = $0.projects.remove(name) } }
+                                }
+                            }
                         }
-                        Spacer()
-                        Button("Forget") { workspace.updateKeep { _ = $0.locations.remove(location) } }
+                    }
+                    if !rules.locations.isEmpty {
+                        Section("Files and folders") {
+                            ForEach(rules.locations.sorted { $0.id < $1.id }) { location in
+                                HStack {
+                                    savedPath(location)
+                                    Spacer()
+                                    Button("Forget") { workspace.updateKeep { _ = $0.locations.remove(location) } }
+                                }
+                            }
+                        }
                     }
                 }
+                .disabled(workspace.busy)
             }
         }
+    }
+
+    private func savedPath(_ location: AIKeepRules.Location) -> some View {
+        let name = workspace.targets.first { $0.id == location.targetID }?.name ?? location.name
+        return VStack(alignment: .leading) {
+            HStack {
+                Text(verbatim: name)
+                if location.targetID != AITarget.mac.id {
+                    Text(verbatim: String(location.targetID.prefix(12))).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Text(verbatim: location.path).font(.caption).textSelection(.enabled)
+        }
+    }
+
+    private func chooseLocations() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.showsHiddenFiles = true
+        panel.prompt = "Always keep"
+        panel.message = "AI Cleanup will protect these paths, their contents and any listed folders that contain them."
+        if panel.runModal() == .OK { workspace.keepMacLocations(panel.urls) }
     }
 }
 
@@ -186,20 +300,17 @@ private struct AIProjectsView: View {
                             Text(ByteFormatter.formatFileSize(group.bytes)).monospacedDigit()
                         }
                     }
-                    if let name = project.id {
-                        HStack {
-                            Button("View items") {
-                                workspace.scope = .all
-                                workspace.category = nil
-                                workspace.search = ""
-                                workspace.projectFilter = name
-                                dismiss()
-                            }
+                    HStack {
+                        Button("View items") {
+                            workspace.inspect(.project(project.id))
+                            dismiss()
+                        }
+                        if let name = project.id {
                             Button("Always keep this project") {
                                 workspace.updateKeep { _ = $0.projects.insert(name) }
-                            }.disabled(workspace.preferences.keep.projects.contains(name))
+                            }.disabled(workspace.preferences.keep.isUnreadable || workspace.preferences.keep.projects.contains(name))
                         }
-                    }
+                    }.buttonStyle(.borderless)
                 } label: {
                     HStack {
                         Text(project.id ?? "Unassigned").fontWeight(.semibold).lineLimit(1)
@@ -221,6 +332,7 @@ private struct AIProjectsView: View {
 private struct AIGrowthView: View {
     let workspace: AIWorkspace
     @State private var days = 0
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         if !workspace.preferences.trackHistory {
@@ -229,21 +341,29 @@ private struct AIGrowthView: View {
         } else {
             Picker("Compare against", selection: $days) {
                 Text("Previous scan").tag(0)
+                Text("1 day ago").tag(1)
                 Text("7 days ago").tag(7)
+                Text("14 days ago").tag(14)
             }.pickerStyle(.segmented)
-            Text("Compares complete scans with matching locations, scan mode and exclusions. Disconnected containers are omitted.").foregroundStyle(.secondary)
+            Text("Uses the latest saved reading at or before the chosen interval. Only complete scans with matching locations, mode and exclusions are compared.")
+                .foregroundStyle(.secondary).font(.callout)
             List {
                 ForEach(workspace.targets) { target in
                     Section(target.name) {
                         if let report = workspace.reports[target], AIHistory.complete(report),
                            let pair = workspace.preferences.history.comparison(key: workspace.historyKey(target), days: days),
                            pair.current.time == workspace.checkedAt[target] {
+                            if pair.readings.count > 1 {
+                                AIGrowthChart(comparison: pair)
+                            }
                             if let previous = pair.previous {
                                 Text("\(previous.time.formatted()) → \(pair.current.time.formatted())")
                                     .font(.caption).foregroundStyle(.secondary)
-                                growthRows(current: pair.current, previous: previous)
+                                growthRows(target: target, current: pair.current, previous: previous)
+                            } else if pair.readings.count == 1 {
+                                Text("Baseline recorded · \(ByteFormatter.formatFileSize(pair.current.bytes)). Scan again to see changes.")
                             } else {
-                                Text("Baseline recorded · \(ByteFormatter.formatFileSize(pair.current.bytes)). No earlier matching scan in this interval.")
+                                Text("No saved reading that far back. Choose a shorter interval.").foregroundStyle(.secondary)
                             }
                         } else {
                             Text("No comparable scan. Check scan coverage or run a new scan.").foregroundStyle(.secondary)
@@ -254,15 +374,21 @@ private struct AIGrowthView: View {
         }
     }
 
-    private func growthRows(current: AIHistory.Sample, previous: AIHistory.Sample) -> some View {
+    private func growthRows(target: AITarget, current: AIHistory.Sample, previous: AIHistory.Sample) -> some View {
         let names = Set(current.tools.keys).union(previous.tools.keys)
         func delta(_ name: String) -> Int64 {
             (current.tools[name] ?? 0) - (previous.tools[name] ?? 0)
         }
-        return ForEach(names.sorted { delta($0) > delta($1) }, id: \.self) { tool in
+        return ForEach(names.sorted { delta($0) == delta($1) ? $0 < $1 : delta($0) > delta($1) }, id: \.self) { tool in
             HStack {
                 Text(tool)
                 Spacer()
+                if current.tools[tool] != nil {
+                    Button("View items") {
+                        workspace.inspect(.tool(tool), in: .target(target))
+                        dismiss()
+                    }.buttonStyle(.link)
+                }
                 Text(ByteFormatter.formatFileSize(current.tools[tool] ?? 0))
                 Text((delta(tool) > 0 ? "+" : "") + ByteFormatter.formatFileSize(delta(tool)))
                     .foregroundStyle(delta(tool) > 0 ? Color.orange : .secondary)

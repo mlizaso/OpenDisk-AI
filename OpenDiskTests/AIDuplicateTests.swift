@@ -13,7 +13,8 @@ struct AIDuplicateTests {
         try #require(!workspace.busy)
     }
 
-    private func withCopies(_ count: Int, afterTrash: @escaping @Sendable (URL) throws -> Void = { _ in },
+    private func withCopies(_ count: Int, ageStep: TimeInterval = 0,
+                            afterTrash: @escaping @Sendable (URL) throws -> Void = { _ in },
                             _ body: (AIWorkspace, [AIItem], AIDuplicates.Result) async throws -> Void) async throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
@@ -23,7 +24,8 @@ struct AIDuplicateTests {
         for index in 0..<count {
             let file = log.appendingPathComponent("copy-\(index)")
             try Data("same".utf8).write(to: file)
-            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)], ofItemAtPath: file.path)
+            let time = Date(timeIntervalSince1970: 1_600_000_000 + Double(index) * ageStep)
+            try fm.setAttributes([.modificationDate: time], ofItemAtPath: file.path)
         }
         let mac = MacAIService(home: home.path, temporaryDirectories: []) { url in
             try FileManager.default.moveItem(at: url, to: home.appendingPathComponent(url.lastPathComponent))
@@ -36,6 +38,82 @@ struct AIDuplicateTests {
         let result = try await AIDuplicates.verify(items, keep: workspace.preferences.keep)
         try #require(items.count == count && result.groups.count == 1 && result.groups[0].items.count == count)
         try await body(workspace, items, result)
+    }
+
+    @Test("Only a registered group can select older copies and it honors user keeps and later rescans")
+    func selectOlder() async throws {
+        try await withCopies(4, ageStep: 60) { workspace, items, result in
+            let group = try #require(result.groups.first)
+            #expect(group.newest == items[3])
+            workspace.selectOlderCopies(in: group)
+            #expect(workspace.selection.isEmpty)
+            try #require(workspace.registerVerified(result))
+            workspace.select([items[3]], enabled: true)
+            workspace.updateKeep { _ = $0.locations.insert(.init(items[0])) }
+            workspace.selectOlderCopies(in: group)
+            #expect(Set(workspace.chosen) == [items[1], items[2]])
+            #expect(workspace.receipts.isEmpty)
+            workspace.start()
+            try await waitForScan(workspace)
+            workspace.selectOlderCopies(in: group)
+            #expect(workspace.selection.isEmpty)
+            #expect(workspace.allItems.count == 4)
+        }
+    }
+
+    @Test("Equal-time duplicate groups pick the same survivor regardless of discovery order")
+    func stableNewest() async throws {
+        try await withCopies(3) { workspace, items, result in
+            let group = try #require(result.groups.first)
+            #expect(group.newest == AIDuplicates.Group(items: items.reversed()).newest)
+            try #require(workspace.registerVerified(result))
+            workspace.selectOlderCopies(in: group)
+            #expect(workspace.selection.count == 2)
+            #expect(workspace.protectedDuplicateIDs == [group.newest.id])
+        }
+    }
+
+    @Test("Comparison can omit session history while still checking eligible logs and reporting progress")
+    func skipSessions() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        for name in [".codex/log/a", ".codex/log/b", ".codex/sessions/first.jsonl", ".claude/projects/test/b.jsonl"] {
+            let file = home.appendingPathComponent(name)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("same".utf8).write(to: file)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)], ofItemAtPath: file.path)
+        }
+        let service = MacAIService(home: home.path, temporaryDirectories: []) { _ in Issue.record("Unexpected cleanup") }
+        let items = await service.scan().items
+        try #require(items.count == 4)
+        @MainActor final class Recorder { var updates: [AIDuplicates.Progress] = [] }
+        let recorder = Recorder()
+        let logs = try await AIDuplicates.verify(items, keep: AIKeepRules(), includeSessions: false) {
+            recorder.updates.append($0)
+        }
+        #expect(logs.checked == 2 && logs.skipped == 2)
+        #expect(logs.groups.first?.items.allSatisfy { $0.kind == .logs } == true)
+        #expect(recorder.updates == [.inspecting(0, total: 4), .comparing(0, total: 2), .rechecking])
+        let all = try await AIDuplicates.verify(items, keep: AIKeepRules(), includeSessions: true)
+        #expect(all.checked == 4 && all.groups.first?.items.count == 4)
+        var safeguards = AIDuplicates.Safeguards()
+        safeguards.register(all)
+        var request = AIResults.Request(AIWorkspace())
+        request.duplicateLimits = safeguards.limits(in: [:])
+        let estimate = await AIResults.prepare(items: items, request: request)
+        // Each group can be selected on its own. Together, one copy must stay.
+        #expect(estimate.eligible.values.flatMap { $0 }.count == 4)
+        var proposed = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        safeguards.preserveOne(in: &proposed, previous: [:])
+        #expect(estimate.eligibleBytes == Array(proposed.values).totalBytes)
+
+        let selected = Dictionary(uniqueKeysWithValues: items.filter { $0.kind == .sessions }.map { ($0.id, $0) })
+        request.duplicateLimits = safeguards.limits(in: selected)
+        let updated = await AIResults.prepare(items: items, request: request)
+        let remainingLogs = updated.eligible.filter { $0.key.kind == .logs }.values
+        #expect(remainingLogs.first?.count == 1)
+        #expect(updated.eligibleBytes == estimate.eligibleBytes)
     }
 
     @Test("Final validation discards changed paths and drops singletons")
@@ -72,8 +150,24 @@ struct AIDuplicateTests {
             #expect(results.eligible.values.flatMap { $0 }.count == 2)
             workspace.clear()
             #expect(workspace.protectedDuplicateIDs.isEmpty)
-            workspace.select(items, enabled: true)
+            let all = await AIResults.prepare(items: items, request: .init(workspace))
+            #expect(all.visibleIDs.count == 3)
+            #expect(all.eligible.values.flatMap { $0 }.count == 2)
+            #expect(items.allSatisfy { workspace.protection($0) == nil })
+            let filtered = await AIResults.prepare(items: Array(items.dropFirst()), request: .init(workspace))
+            #expect(filtered.eligible.values.flatMap { $0 }.count == 2)
+            #expect(filtered.eligibleBytes == Array(items.dropFirst()).totalBytes)
+            workspace.select(all.eligible.values.flatMap { $0 }, enabled: true)
             #expect(workspace.chosen.count == 2)
+            #expect(workspace.chosen.totalBytes == all.eligibleBytes)
+            let bulk = workspace.chosen
+            workspace.clear()
+            workspace.select(items, enabled: true)
+            #expect(workspace.chosen == bulk)
+            workspace.start()
+            try await waitForScan(workspace)
+            let fresh = await AIResults.prepare(items: workspace.allItems, request: .init(workspace))
+            #expect(fresh.eligibleBytes == items.totalBytes)
         }
     }
 

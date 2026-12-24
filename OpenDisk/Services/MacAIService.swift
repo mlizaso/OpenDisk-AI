@@ -2,11 +2,14 @@ import Darwin
 import Foundation
 
 struct MacAIService: Sendable {
+    // Input to the hashed history scope only. Never persist the paths themselves.
+    let historyOverrides: [String]
     private let locations: [(base: String, rules: [AIRule])]
     private let deepRoots: [String]
     private let temporaryRoots: Set<String>
     private let configuredHomes: Set<String>
     private let customRoots: Set<String>
+    private let directModelTools: [String: Set<String>]
     private let standardRoots: Set<String>
     private let trash: @Sendable (URL) throws -> Void
 
@@ -26,10 +29,24 @@ struct MacAIService: Sendable {
         return path
     }
 
+    // Case alone cannot identify aliases on a case-sensitive volume.
+    private static func sameLocation(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        guard lhs.lowercased() == rhs.lowercased(), let first = try? Entry.read(lhs),
+              let second = try? Entry.read(rhs) else { return false }
+        return first.identity == second.identity
+    }
+
+    private static func isDescendant(_ path: String, of root: String) -> Bool {
+        if path.hasPrefix(root + "/") { return true }
+        guard path.dropFirst(root.count).first == "/" else { return false }
+        return sameLocation(String(path.prefix(root.count)), root)
+    }
+
     init(home: String, temporaryDirectories: [String], deepRoots: [String] = [],
          environment: [String: String] = [:], trash: @escaping @Sendable (URL) throws -> Void) {
         temporaryRoots = Set(temporaryDirectories.map(Self.physicalPath))
-        var locations = [(home, AIRule.homeRules + AIRule.macRules)]
+        var locations = [(home, AIRule.homeRules + AIRule.macRules + AIRule.projectRules)]
             + Set(temporaryDirectories).map { ($0, AIRule.temporaryRules) }
         let standardBases = Set(locations.map { Self.physicalPath($0.0) })
         standardRoots = Set(locations.flatMap { base, rules in
@@ -37,10 +54,15 @@ struct MacAIService: Sendable {
         })
         var configured = Set<String>()
         var custom = Set<String>()
+        var history: [String] = []
         // Register outer stores first so the nested-home policy is independent of tool order.
-        let overrides = [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude"), ("XDG_CACHE_HOME", ".cache")].compactMap {
+        let overrides = [
+            ("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude"),
+            ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
+            ("HF_HOME", ".cache/huggingface"), ("TORCH_HOME", ".cache/torch")
+        ].compactMap {
             key, prefix -> (String, String)? in
-            guard let raw = environment[key], raw.hasPrefix("/") else { return nil }
+            guard let raw = environment[key], raw.hasPrefix("/"), !raw.utf8.contains(0) else { return nil }
             return (URL(filePath: raw).standardizedFileURL.path, prefix)
         }
         for (path, prefix) in overrides.sorted(by: { Self.physicalPath($0.0).count < Self.physicalPath($1.0).count }) {
@@ -64,8 +86,9 @@ struct MacAIService: Sendable {
             }
             guard path != "/", physical != Self.physicalPath(home + "/" + prefix),
                   !standardBases.contains(physical),
-                  !existing.contains(where: { $0.layout != .files && physical.hasPrefix($0.path + "/") })
+                  !existing.contains(where: { $0.layout != .files && Self.isDescendant(physical, of: $0.path) })
             else { continue }
+            history.append(prefix + "=" + physical)
             // The environment can point at an arbitrary directory. A generic name like
             // "cache" is not sufficient evidence to make a relocated entry removable.
             let rules = AIRule.homeRules.filter { $0.relativePath.hasPrefix(prefix + "/") }.map {
@@ -73,13 +96,84 @@ struct MacAIService: Sendable {
                        $0.layout, reviewOnly: true)
             }.filter { rule in
                 let candidate = physical + "/" + rule.relativePath
-                return !existing.contains { $0.path == candidate || $0.path.hasPrefix(candidate + "/") }
+                return !existing.contains {
+                    Self.sameLocation($0.path, candidate) || Self.isDescendant($0.path, of: candidate) ||
+                        ($0.layout != .files && Self.isDescendant(candidate, of: $0.path))
+                }
             }
             locations.append((path, rules))
             custom.insert(physical.lowercased())
             custom.insert(reserved)
         }
+        // Direct model overrides point at the store itself. An override can
+        // name a shared directory, so only identify dedicated children there.
+        var models: [String: Set<String>] = [:]
+        let stores = [("OLLAMA_MODELS", "Ollama"), ("HF_HUB_CACHE", "Hugging Face")].compactMap {
+            key, tool -> (URL, String)? in
+            guard let raw = environment[key], raw.hasPrefix("/"), !raw.utf8.contains(0),
+                  !raw.split(separator: "/").contains(where: {
+                      [".", "..", ".git", ".trash", ".trashes"].contains($0.lowercased())
+                  }) else { return nil }
+            return (URL(filePath: raw).standardizedFileURL, tool)
+        }
+        for (url, tool) in stores.sorted(by: { Self.physicalPath($0.0.path).count < Self.physicalPath($1.0.path).count }) {
+            let path = Self.physicalPath(url.path)
+            let reserved = Self.physicalPath(url.resolvingSymlinksInPath().path)
+            let aliases = Set([path, reserved])
+            guard !aliases.contains("/"), !standardBases.contains(where: { base in
+                aliases.contains { Self.sameLocation(base, $0) || Self.isDescendant(base, of: $0) }
+            })
+            else { continue }
+            let defaultPath = tool == "Ollama" ? ".ollama/models" : ".cache/huggingface/hub"
+            if !Self.sameLocation(path, Self.physicalPath(home + "/" + defaultPath)) {
+                history.append(tool + "=" + path)
+            }
+            configured.formUnion(aliases.map { $0.lowercased() })
+            if let shared = models.keys.first(where: { Self.sameLocation($0, path) }) {
+                models[shared]?.insert(tool)
+                continue
+            }
+            let existing = locations.flatMap { base, rules in
+                rules.map { (path: Self.physicalPath(base + "/" + $0.relativePath), rule: $0) }
+            }
+            // A direct override can name the other tool's default store. Keep
+            // the existing scan root, but restrict it to both tools' named children.
+            let other = tool == "Ollama" ? "Hugging Face" : "Ollama"
+            if let shared = existing.first(where: { location in
+                location.rule.kind == .models && location.rule.tool == other &&
+                    aliases.contains { Self.sameLocation($0, location.path) }
+            }) {
+                models[shared.path] = [tool, other]
+                continue
+            }
+            guard !existing.contains(where: { location in
+                aliases.contains { alias in
+                    if Self.sameLocation(alias, location.path) { return location.rule.kind == .models }
+                    guard location.rule.layout != .files, Self.isDescendant(alias, of: location.path) else { return false }
+                    guard let tools = models[location.path] else { return true }
+                    // Direct stores cover named children only. A neighboring
+                    // model cache inside the same folder still needs its own scan.
+                    let child = alias.dropFirst(location.path.count + 1).prefix { $0 != "/" }
+                    return Entry.modelStore(named: String(child), in: tools) != nil
+                }
+            }) else { continue }
+            // Never let an exact match with a generic scratch root enumerate
+            // unrelated children as cleanup candidates.
+            for index in locations.indices {
+                let base = locations[index].0
+                locations[index].1.removeAll {
+                    let candidate = Self.physicalPath(base + "/" + $0.relativePath)
+                    return aliases.contains { Self.sameLocation(candidate, $0) }
+                }
+            }
+            let rule = AIRule(tool, .models, url.lastPathComponent, .children, reviewOnly: true)
+            locations.append((url.deletingLastPathComponent().path, [rule]))
+            models[path] = [tool]
+            custom.formUnion(aliases.map { $0.lowercased() })
+        }
+        self.historyOverrides = history.sorted()
         self.locations = locations
+        self.directModelTools = models
         self.customRoots = custom
         self.deepRoots = deepRoots
         self.configuredHomes = configured
@@ -111,7 +205,13 @@ struct MacAIService: Sendable {
     private func inventory(deep: Bool, only selected: String? = nil, additionalRoots: [String] = [],
                            progress: (@Sendable (Int) -> Void)? = nil) -> AIReport {
         var report = AIReport(target: .mac)
-        for (base, rules) in locations {
+        var scanned = Set<Entry.Identity>()
+        for (index, location) in locations.enumerated() {
+            let base = location.base
+            var rules = location.rules
+            // Workspace IDs are dynamic. Only the matched chat folders reserve
+            // space in deep scans, never the editor's entire workspaceStorage.
+            if index == 0 && selected == nil { rules += AIRule.macEditorStorage }
             let warningCount = report.warnings.count
             for rule in rules {
                 if Task.isCancelled { return report }
@@ -139,6 +239,11 @@ struct MacAIService: Sendable {
                         folder = entry
                     }
                     guard let folder else { continue }
+                    // Different home overrides can resolve to the same catalog
+                    // folder. Keep distinct hard-linked files as individual rows.
+                    if folder.isDirectory || folder.info.st_nlink == 1 {
+                        guard scanned.insert(folder.identity).inserted else { continue }
+                    }
 
                     try collect(folder, rule: rule, only: selected, parents: parents, into: &report)
                 } catch is CancellationError {
@@ -200,8 +305,19 @@ struct MacAIService: Sendable {
 
         var ancestors = parents
         var sessionProjects: [String: String] = [:]
+        var transcriptParent: (path: Substring.UTF8View, protected: Bool)?
         if let selected, selected != root.path { ancestors.append(root) }
-        var pending = rule.layout == .directory || rule.layout == .file
+        var models = Set<String>()
+        if rule.kind == .models && rule.layout != .file {
+            // A cache may have appeared since the service was initialized.
+            let path = Self.physicalPath(root.path)
+            for (base, tools) in directModelTools where Self.sameLocation(base, path) {
+                models.formUnion(tools)
+            }
+        }
+        // A shared Ollama default is a collection of named stores, even
+        // though a dedicated default normally has one aggregate row.
+        var pending = models.isEmpty && (rule.layout == .directory || rule.layout == .file)
             ? [root] : try candidates(in: root) ?? []
         while let entry = pending.popLast() {
             try Task.checkCancellation()
@@ -213,15 +329,57 @@ struct MacAIService: Sendable {
                 report.warnings.append("Skipped a mount or another user's item in \(root.path).")
                 continue
             }
+            if !models.isEmpty {
+                guard entry.isDirectory, let store = Entry.modelStore(named: entry.name, in: models) else { continue }
+                try collect(entry, rule: store, only: selected, discovery: "Configured \(store.tool) store · \(entry.name)",
+                            into: &report)
+                continue
+            }
+            if rule.relativePath.hasSuffix("/workspaceStorage") {
+                guard entry.isDirectory else { continue }
+                if entry.path == root.path + "/" + entry.name {
+                    pending += (try candidates(in: entry) ?? []).filter {
+                        AIRule.editorChatFolders.contains($0.name) || $0.name.lowercased() == "github.copilot-chat"
+                    }
+                } else if entry.name.lowercased() == "github.copilot-chat" {
+                    pending += (try candidates(in: entry) ?? []).filter {
+                        AIRule.copilotChatFolders[$0.name] != nil
+                    }
+                } else if let chat = entry.editorChatRule {
+                    try collect(entry, rule: chat, only: nil, into: &report)
+                }
+                continue
+            }
+            var protectedParent: Bool?
             if rule.layout == .files {
                 if entry.isDirectory {
                     // Don't reinterpret a nested tool home as session JSONL.
                     if configuredHomes.contains(Self.physicalPath(entry.path).lowercased()) { continue }
+                    // Saved tool outputs sit beside the session transcript. Some
+                    // are JSONL themselves, but they belong to the same result set.
+                    if rule.tool == "Claude Code", entry.name == "tool-results" {
+                        let parts = entry.path.dropFirst(root.path.count + 1).split(separator: "/")
+                        if parts.count == 3, UUID(uuidString: String(parts[1])) != nil {
+                            let outputs = AIRule(rule.tool, .sessions, entry.name, .directory, reviewOnly: true)
+                            try collect(entry, rule: outputs, only: selected, project: project ?? String(parts[0]),
+                                        discovery: "Claude Code session · saved tool results", into: &report)
+                            continue
+                        }
+                    }
                     if selected != nil { ancestors.append(entry) }
                     pending += try candidates(in: entry) ?? []
                     continue
                 }
                 guard rule.acceptsFile(entry.path) else { continue }
+                // Only ancestor paths are shared. Each transcript still gets
+                // its own filename, ownership, timestamp and fingerprint checks.
+                if entry.isFile, !rule.reviewOnly, protection == nil {
+                    let parent = entry.path.utf8.dropLast(entry.name.utf8.count)
+                    if transcriptParent?.path.elementsEqual(parent) != true {
+                        transcriptParent = (parent, entry.insideProtectedDirectory)
+                    }
+                    protectedParent = transcriptParent?.protected
+                }
             }
             // Keep scratch selectable without offering the entire session or its worktrees.
             if rule.relativePath == "apptec-agent", entry.isDirectory,
@@ -244,12 +402,14 @@ struct MacAIService: Sendable {
                 if customRoots.contains(path) { continue }
                 var item = try entry.item(rule: rule, revalidating: selected != nil,
                                           excluding: containsHome ? customRoots : [],
-                                          protection: containsHome ? "Contains a configured agent home" : protection) {
+                                          protection: containsHome ? "Contains a configured agent home" : protection,
+                                          protectedParent: protectedParent) {
                     report.warnings.append("Could not measure all contents of \(entry.path).")
                     report.coverage.append(AICoverage(path: entry.path, state: .limited,
                                                       detail: "Some files could not be measured"))
                 }
-                let sessionProject = sessionProjects[(entry.path as NSString).deletingLastPathComponent]
+                let sessionProject = sessionProjects.isEmpty ? nil :
+                    sessionProjects[(entry.path as NSString).deletingLastPathComponent]
                 if rule.relativePath == "apptec-agent", entry.name.lowercased() == "worktrees" {
                     // Repositories can use the same branch name in different worktrees.
                     item.project = sessionProject
@@ -274,15 +434,21 @@ struct MacAIService: Sendable {
         let codexStores = Set(AIRule.homeRules.filter {
             $0.reviewOnly && $0.layout == .file && $0.relativePath.hasPrefix(".codex/")
         }.map { ($0.relativePath as NSString).lastPathComponent })
-        let markers = codexStores.union(AIRule.projectMarkers).union([
-            "sessions", "archived_sessions", "history.jsonl", "projects", "file-history", "worktrees", ".cursor"
+        let nestedMarkers: [String: (child: String, directory: Bool)] = [
+            ".cursor": ("rules", true), ".claude": ("rules", true),
+            ".github": ("copilot-instructions.md", false)
+        ]
+        let markers = codexStores.union(AIRule.projectMarkers).union(nestedMarkers.keys).union([
+            "sessions", "archived_sessions", "history.jsonl", "projects", "file-history", "worktrees"
         ])
+        let personalClaude = Self.physicalPath(locations[0].base + "/.claude").lowercased()
         let known = standardRoots.union(locations.flatMap { base, rules in
             rules.map { Self.physicalPath(base + "/" + $0.relativePath).lowercased() }
         })
         let excluded: Set<String> = ["/dev", "/net", "/home", "/Network", "/Volumes", "/System/Volumes"]
         let ignored: Set<String> = [".git", ".trash", ".trashes"]
         let addedReason = "Added scan location. Review only."
+        let modelReason = "Inside a configured model location. Review only."
         var added = Set<String>()
         for raw in additionalRoots {
             let parts = raw.split(separator: "/")
@@ -295,7 +461,44 @@ struct MacAIService: Sendable {
         }
         // A selected folder can also sit inside a catalog item or another scan root.
         // Reserve each matched subtree, including ones with no measurable files.
-        var covered = known.union(customRoots)
+        // A direct model override may point at a shared drive or a project.
+        // Reserve measured stores, leaving neighboring tools visible for review.
+        let modelRoots = Set(directModelTools.keys.map { $0.lowercased() })
+        var covered = known.union(customRoots).subtracting(modelRoots)
+        for item in report.items where item.path.contains("/workspaceStorage/") ||
+            (item.kind == .models && !directModelTools.isEmpty) {
+            covered.insert(Self.physicalPath(item.path).lowercased())
+        }
+        // Preserve distinct spellings only on volumes that confirm case sensitivity.
+        // Unknown volumes retain the conservative alias and known-root exclusions.
+        var caseSensitive: [dev_t: Bool] = [:]
+        var exactMatches = Set<String>()
+        func reserve(_ entry: Entry, in folder: Entry) {
+            guard !added.isEmpty else { return }
+            let device = folder.info.st_dev
+            if caseSensitive[device] == nil { caseSensitive[device] = folder.hasCaseSensitiveNames }
+            let physical = Self.physicalPath(entry.path)
+            if caseSensitive[device] == true {
+                exactMatches.insert(physical)
+            } else {
+                covered.insert(physical.lowercased())
+            }
+        }
+        func alreadyCovered(_ path: String, explicitlyAdded: Bool) -> Bool {
+            // Walk only this root's ancestors, regardless of how many matches
+            // have already been measured under other roots.
+            var ancestor = path[...]
+            while !ancestor.isEmpty {
+                let key = ancestor.lowercased()
+                // A configured home only scans catalog paths. An explicit
+                // request can still discover unmeasured projects inside it.
+                if explicitlyAdded && customRoots.contains(key) { break }
+                if covered.contains(key) || exactMatches.contains(String(ancestor)) { return true }
+                guard let slash = ancestor.lastIndex(of: "/") else { break }
+                ancestor = ancestor[..<slash]
+            }
+            return false
+        }
         var scannedRoots = Set<Entry.Identity>()
         let requested = Set(added.map { Self.physicalPath($0).lowercased() })
         var skipped = 0
@@ -305,7 +508,8 @@ struct MacAIService: Sendable {
             if Task.isCancelled { return }
             let key = Self.physicalPath(path).lowercased()
             let extra = requested.contains(key)
-            if covered.contains(where: { key == $0 || key.hasPrefix($0 + "/") }) {
+            let modelRoot = modelRoots.contains(key)
+            if !modelRoot && alreadyCovered(Self.physicalPath(path), explicitlyAdded: extra) {
                 report.coverage.append(AICoverage(path: path, state: .excluded, detail: "Covered by another location"))
                 continue
             }
@@ -318,12 +522,12 @@ struct MacAIService: Sendable {
                     report.coverage.append(AICoverage(path: path, state: .excluded, detail: "Covered by another location"))
                     continue
                 }
-                if extra, let rule = root.matchingRule(in: byName[root.name] ?? []) {
+                if extra, !modelRoot, !customRoots.contains(key), let rule = root.matchingRule(in: byName[root.name] ?? []) {
                     guard root.isOwned else { throw POSIXError(.EACCES) }
                     let before = report.warnings.count
                     try collect(root, rule: rule, only: nil, protection: addedReason,
                                 discovery: "Added location · \(rule.relativePath)", into: &report)
-                    covered.insert(key)
+                    reserve(root, in: root)
                     report.coverage.append(AICoverage(path: path, state: before < report.warnings.count ? .limited : .checked,
                                                       detail: "Added \(rule.tool) location"))
                     continue
@@ -343,7 +547,8 @@ struct MacAIService: Sendable {
             if path == "/", let data = VolumeAttributes.deviceID(ofPath: "/System/Volumes/Data") {
                 devices.insert(data)
             }
-            var pending: [(Entry, String?, String?)] = [(root, extra ? addedReason : nil, nil)]
+            let initialRisk = extra ? addedReason : modelRoot ? modelReason : nil
+            var pending: [(Entry, String?, String?)] = [(root, initialRisk, nil)]
             var parents: [Entry] = []
             while let (folder, inherited, inheritedProject) = pending.popLast() {
                 if Task.isCancelled { return }
@@ -358,10 +563,23 @@ struct MacAIService: Sendable {
                     }
                     if selected != nil { parents.append(folder) }
                     let git = entries.contains { $0.name.lowercased() == ".git" }
-                    let marker = entries.contains { $0.isFile && AIRule.projectMarkers.contains($0.name) } ||
-                        entries.contains { $0.name == ".cursor" && $0.isDirectory && $0.isOwned &&
-                            devices.contains($0.info.st_dev) &&
-                            (try? Entry.read($0.path + "/rules").isDirectory) == true }
+                    let marker = entries.contains { entry in
+                        if entry.isFile && AIRule.projectMarkers.contains(entry.name) { return true }
+                        guard let nested = nestedMarkers[entry.name], entry.isDirectory, entry.isOwned,
+                              devices.contains(entry.info.st_dev) else { return false }
+                        // Personal Claude rules apply across projects. They do not
+                        // make every folder in the user's home part of one project.
+                        if entry.name == ".claude" {
+                            let path = Self.physicalPath(entry.path).lowercased()
+                            if path == personalClaude || configuredHomes.contains(path) { return false }
+                        }
+                        guard let child = try? Entry.read(entry.path + "/" + nested.child) else { return false }
+                        // Preserve protection for existing Cursor projects even if
+                        // their rules directory is managed by a different account.
+                        if entry.name == ".cursor" { return child.isDirectory }
+                        guard child.isOwned, entry.info.st_dev == child.info.st_dev else { return false }
+                        return nested.directory ? child.isDirectory : child.isFile
+                    }
                     let project = git || marker ? folder.name : inheritedProject
                     let risk = inherited ?? (git ? "Inside a Git repository or worktree" :
                         marker ? "Inside an AI project" : nil)
@@ -381,7 +599,7 @@ struct MacAIService: Sendable {
                             continue
                         }
                         let key = physical.lowercased()
-                        if covered.contains(key) { continue }
+                        if covered.contains(key) || exactMatches.contains(physical) { continue }
                         guard entry.isOwned || entry.info.st_uid == 0 else {
                             if entry.isDirectory { skipped += 1 }
                             continue
@@ -389,12 +607,16 @@ struct MacAIService: Sendable {
 
                         let addedRoot = requested.contains(key)
                         if addedRoot, !scannedRoots.insert(entry.identity).inserted { continue }
+                        if modelRoots.contains(key), entry.isDirectory {
+                            pending.append((entry, modelReason, project))
+                            continue
+                        }
                         let candidates = byName[entry.name] ?? []
                         if marker, entry.isDirectory, entry.isOwned,
                            let cache = AIRule.projectCaches.first(where: { $0.rule.relativePath == entry.name }),
                            let manifest = try? Entry.read(folder.path + "/" + cache.manifest), manifest.isFile,
                            manifest.info.st_dev == entry.info.st_dev {
-                            if !added.isEmpty { covered.insert(key) }
+                            reserve(entry, in: folder)
                             try collect(entry, rule: cache.rule, only: selected, parents: parents,
                                         protection: "Project cache. Other development tools may use it.",
                                         project: project, discovery: "AI project marker and \(cache.manifest)", into: &report)
@@ -403,10 +625,16 @@ struct MacAIService: Sendable {
                             let base = String(entry.path.dropLast(rule.relativePath.count + 1))
                             let owned = !base.isEmpty && (try? Entry.read(base).isOwned) == true
                             let reason = risk ?? (addedRoot ? addedReason : owned ? nil : "Outside a user-owned location")
-                            if !added.isEmpty { covered.insert(key) }
+                            reserve(entry, in: folder)
                             try collect(entry, rule: rule, only: selected, parents: parents,
                                         protection: reason, project: project,
                                         discovery: "Matched \(rule.tool) layout · \(rule.relativePath)", into: &report)
+                        } else if selected == nil, entry.isFile, entry.isOwned,
+                                  let model = AIRule.standaloneModel(named: entry.name) {
+                            reserve(entry, in: folder)
+                            try collect(entry, rule: model, only: nil, protection: "Review only. Possible model file.",
+                                        project: project, discovery: "Standalone model · matched filename extension only",
+                                        into: &report)
                         } else if let rule = candidates.first(where: {
                             guard ($0.layout == .file) == entry.isFile else { return false }
                             return ($0.reviewOnly && entry.isFile) ||
@@ -414,7 +642,7 @@ struct MacAIService: Sendable {
                                 (claude && $0.relativePath == ".claude/" + entry.name)
                         }) ?? entry.possibleArtifact(in: folder, siblings: entries, temporary: temporary) {
                             if selected == nil && entry.isOwned {
-                                if !added.isEmpty { covered.insert(key) }
+                                reserve(entry, in: folder)
                                 let workspace = entry.name == "scratch" ? entries.first { $0.name == "worktrees" } : nil
                                 let hint = workspace?.singleProject(on: entry.info.st_dev)
                                 let detail = workspace != nil ? "Paired scratch and worktrees folders" :
@@ -462,11 +690,39 @@ struct MacAIService: Sendable {
         var isFile: Bool { info.st_mode & S_IFMT == S_IFREG }
         var isOwned: Bool { info.st_uid == getuid() }
 
+        fileprivate var hasCaseSensitiveNames: Bool {
+            let fd = open(physicalPath(path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var current = stat()
+            guard fstat(fd, &current) == 0, current.st_dev == info.st_dev, current.st_ino == info.st_ino else { return false }
+            return fpathconf(fd, _PC_CASE_SENSITIVE) == 1
+        }
+
+        static func modelStore(named name: String, in tools: Set<String>) -> AIRule? {
+            // If both variables point at one folder, attribute blobs once.
+            if tools.contains("Ollama"), name == "blobs" || name == "manifests" {
+                return AIRule("Ollama", .models, name, .directory, reviewOnly: true)
+            }
+            let repository = ["models--", "datasets--", "spaces--", "kernels--"].contains {
+                name.hasPrefix($0) && name.count > $0.count
+            }
+            guard tools.contains("Hugging Face"), repository || name == "blobs" || name == ".locks" else { return nil }
+            return AIRule("Hugging Face", .models, name, .directory, reviewOnly: true)
+        }
+
+        var editorChatRule: AIRule? {
+            // Avoid splitting every ordinary directory path during a deep scan.
+            guard isDirectory, AIRule.editorChatFolders.contains(name) || AIRule.copilotChatFolders[name] != nil
+            else { return nil }
+            return AIRule.editorChatRule(at: path, storage: AIRule.macEditorStorage)
+        }
+
         func matchingRule(in candidates: [AIRule]) -> AIRule? {
             if isDirectory, name.hasPrefix(".aider.tags.cache.v"), UInt(name.dropFirst(".aider.tags.cache.v".count)) != nil {
                 return AIRule("Aider", .caches, name, .directory, reviewOnly: true)
             }
-            return candidates.first {
+            return editorChatRule ?? candidates.first {
                 path.hasSuffix("/" + $0.relativePath) && ($0.layout == .file) == isFile
             }
         }
@@ -485,12 +741,16 @@ struct MacAIService: Sendable {
             "config.toml", "settings.json", ".env", ".ssh", ".gnupg", ".aws",
         ]
         private static let protectedStoreNames = Set(AIRule.protectedStoreNames.map { $0.lowercased() })
-        private static let protectedDirectories = (AIRule.protectedDirectoryPaths + AIRule.macRules
+        private static let protectedDirectories = (AIRule.protectedDirectoryPaths + [
+            ".claude/rules", ".cache/huggingface/hub/blobs", ".cache/huggingface/hub/.locks"
+        ] +
+            (AIRule.macRules + AIRule.macEditorStorage)
             .filter { $0.reviewOnly && $0.layout != .file }
             .map(\.relativePath)).map { "/" + $0.lowercased() + "/" }
 
-        private var insideProtectedDirectory: Bool {
+        fileprivate var insideProtectedDirectory: Bool {
             let location = path.lowercased() + (isDirectory ? "/" : "")
+            if location.contains("/tool-results/") && location.contains("/.claude/projects/") { return true }
             return Self.protectedDirectories.contains { location.contains($0) }
         }
 
@@ -540,6 +800,7 @@ struct MacAIService: Sendable {
 
         func children(only selected: String? = nil, skipRepositories: Bool = false,
                       searchingFor files: Set<String>? = nil, including markers: Set<String> = [],
+                      limit: Int? = nil,
                       onMissing: (Error) throws -> Void = { throw $0 }) throws -> [Entry] {
             let fd = open(physicalPath(path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
             guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -553,6 +814,11 @@ struct MacAIService: Sendable {
             var current = stat()
             guard fstat(fd, &current) == 0, current.st_dev == info.st_dev, current.st_ino == info.st_ino else {
                 throw CocoaError(.fileReadUnknown)
+            }
+            let selectedName = selected.map { target -> Substring in
+                let prefix = path == "/" ? "/" : path + "/"
+                guard target.hasPrefix(prefix) else { return "" }
+                return target.dropFirst(prefix.count).prefix { $0 != "/" }
             }
             var entries: [Entry] = []
             while true {
@@ -568,12 +834,18 @@ struct MacAIService: Sendable {
                 guard let name else { throw CocoaError(.fileReadInapplicableStringEncoding) }
                 if name == "." || name == ".." { continue }
                 // Inspect every sibling before returning a selected branch, even during removal.
-                if skipRepositories && name.lowercased() == ".git" { throw Skip.repository }
+                if skipRepositories && name.hasPrefix(".") && name.lowercased() == ".git" { throw Skip.repository }
+                if let selectedName, selectedName != name, !markers.contains(name) { continue }
                 if let files, record.pointee.d_type != DT_UNKNOWN, record.pointee.d_type != DT_DIR,
                    !files.contains(name), !name.hasPrefix("rollout-"),
-                   !(name.hasPrefix(".") && name.lowercased() == ".git") { continue }
+                   !(name.hasPrefix(".") && name.lowercased() == ".git") {
+                    // Skip unrelated siblings before stat. Name-only discoveries
+                    // never participate in cleanup revalidation.
+                    guard selected == nil, record.pointee.d_type == DT_REG,
+                          AIRule.standaloneModel(named: name) != nil else { continue }
+                }
+                if let limit, entries.count >= limit { throw POSIXError(.EFBIG) }
                 let child = path == "/" ? "/" + name : path + "/" + name
-                if let selected, selected != child && !selected.hasPrefix(child + "/"), !markers.contains(name) { continue }
                 var metadata = stat()
                 guard fstatat(fd, name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 else {
                     let error = POSIXError(.init(rawValue: errno) ?? .EIO)
@@ -588,8 +860,14 @@ struct MacAIService: Sendable {
         }
 
         func item(rule: AIRule, revalidating: Bool, excluding homes: Set<String>, protection initial: String? = nil,
+                  protectedParent: Bool? = nil,
+                  entryLimit: Int? = nil,
                   observe: (Entry) throws -> Void = { _ in },
                   onIncomplete: () -> Void) throws -> AIItem {
+            // Budget the root and all queued entries, including siblings.
+            // A single wide folder must not be read in full before the limit.
+            if let entryLimit, entryLimit < 1 { throw POSIXError(.EFBIG) }
+            var remaining = entryLimit.map { $0 - 1 }
             var bytes: Int64 = 0
             var latest = Date.distantPast
             var hash = Hasher()
@@ -613,8 +891,10 @@ struct MacAIService: Sendable {
                 if name == ".git" || (rule.relativePath == "apptec-agent" && name == "worktrees") {
                     protection = "Contains a Git repository or worktree"
                 }
-                if name == ".git" || AIRule.projectMarkers.contains(entry.name) {
-                    let folder = (entry.path as NSString).deletingLastPathComponent
+                let copilot = name == "copilot-instructions.md" && entry.path.hasSuffix("/.github/copilot-instructions.md")
+                if name == ".git" || AIRule.projectMarkers.contains(entry.name) || copilot {
+                    var folder = (entry.path as NSString).deletingLastPathComponent
+                    if copilot { folder = (folder as NSString).deletingLastPathComponent }
                     projects.insert((folder as NSString).lastPathComponent)
                     if protection == nil { protection = "Contains an AI project" }
                 }
@@ -624,7 +904,7 @@ struct MacAIService: Sendable {
                 // Aggregates visit each directory. A transcript item starts at the file itself.
                 if protection == nil,
                    (entry.isFile && Self.protectedStoreNames.contains(name)) ||
-                   ((entry.isDirectory || isFile) && entry.insideProtectedDirectory) {
+                   ((entry.isDirectory || isFile) && (protectedParent ?? entry.insideProtectedDirectory)) {
                     protection = "Contains read-only app or recovery data"
                 }
 
@@ -642,14 +922,23 @@ struct MacAIService: Sendable {
                 if revalidating && (entry.isFile || entry.isDirectory) { verification.append(entry) }
                 if entry.isDirectory {
                     do {
-                        let children = try entry.children { error in
+                        var children = try entry.children(limit: remaining) { error in
                             if revalidating { throw error }
                             incomplete = true
                             protection = "Some contents could not be checked"
                         }
-                        pending += children.sorted { $0.name < $1.name }
+                        if let available = remaining { remaining = available - children.count }
+                        var comparisons = 0
+                        try children.sort {
+                            comparisons += 1
+                            if comparisons.isMultiple(of: 4096) { try Task.checkCancellation() }
+                            return $0.name < $1.name
+                        }
+                        if pending.isEmpty { pending = children } else { pending += children }
                     } catch is CancellationError {
                         throw CancellationError()
+                    } catch POSIXError.EFBIG where entryLimit != nil {
+                        throw POSIXError(.EFBIG)
                     } catch {
                         incomplete = true
                         protection = "Some contents could not be checked"
@@ -675,9 +964,10 @@ struct MacAIService: Sendable {
             }
 
             if incomplete { onIncomplete() }
+            let standalone = rule.kind == .models && rule.layout == .file && AIRule.standaloneModel(named: name) == rule
             return AIItem(
                 target: .mac, tool: rule.tool, kind: rule.kind, path: path,
-                bytes: bytes, modified: latest, fingerprint: String(hash.finalize()), protection: protection,
+                bytes: bytes, modified: latest, fingerprint: standalone ? "" : String(hash.finalize()), protection: protection,
                 project: projects.count == 1 ? projects.first : nil, linkedBytes: links
             )
         }

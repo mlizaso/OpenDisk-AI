@@ -37,6 +37,99 @@ struct DockerAIServiceTests {
         }
     }
 
+    @Test("Linux VS Code workspaces report only their dedicated chat directories")
+    func editorChats() async throws {
+        let fixture = try Fixture()
+        let server = "root/.vscode-server/data/User/workspaceStorage"
+        let insiders = "home/alice/.vscode-server-insiders/data/User/workspaceStorage"
+        let code = "custom user/.config/Code/User/workspaceStorage"
+        let preview = "root/.config/Code - Insiders/User/workspaceStorage"
+        let expected: [(String, String, AIKind)] = [
+            ("\(server)/abc/chatSessions", "VS Code", .sessions),
+            ("\(server)/abc/GitHub.copilot-chat/transcripts", "GitHub Copilot", .sessions),
+            ("\(insiders)/def/chatEditingSessions", "VS Code", .sessions),
+            ("\(code)/user id/GITHUB.COPILOT-CHAT/chat-session-resources", "GitHub Copilot", .sessions),
+            ("\(preview)/ghi/github.copilot-chat/debug-logs", "GitHub Copilot", .logs),
+        ]
+        for (folder, _, _) in expected { try fixture.write(folder + "/data") }
+        for unrelated in ["abc/state.vscdb", "abc/transcripts/data", "abc/other/chatSessions/data",
+                          "abc/GitHub.copilot-chat/cache/data", "abc/another.extension/debug-logs/data",
+                          "abc/chatEditingSessions", "chatSessions/data"] {
+            try fixture.write(server + "/" + unrelated)
+        }
+        let model = try fixture.write("\(server)/abc/chatSessions/weights.gguf")
+        try fixture.inspect(workingDirectory: model.deletingLastPathComponent())
+        try fixture.age()
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.warnings.isEmpty && report.items.count == expected.count)
+        for (folder, tool, kind) in expected {
+            let item = try #require(report.items.first { $0.path == fixture.root.path + "/" + folder })
+            #expect(item.tool == tool && item.kind == kind && item.bytes > 0)
+            #expect(item.protection != nil && item.fingerprint.isEmpty && item.discovery != nil)
+        }
+        try fixture.script("docker", #"touch "${0%/*}/called"; exit 1"#)
+        let item = try #require(report.items.first { $0.tool == "GitHub Copilot" })
+        let unmarked = AIItem(target: target, tool: item.tool, kind: item.kind, path: item.path,
+                              bytes: item.bytes, modified: item.modified, fingerprint: String(repeating: "a", count: 64),
+                              protection: nil)
+        for candidate in [item, unmarked] {
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(candidate) }
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.path + "/called"))
+    }
+
+    @Test("Mounted or linked editor data leaves adjacent local chats visible")
+    func editorChatBoundaries() async throws {
+        let fixture = try Fixture()
+        let storage = ".config/Code - Insiders/User/workspaceStorage"
+        let base = "root/\(storage)"
+        let local = try fixture.write("\(base)/one/chatEditingSessions/data").deletingLastPathComponent()
+        let chat = "\(base)/one/GitHub.copilot-chat"
+        let logs = try fixture.write(chat + "/debug-logs/data").deletingLastPathComponent()
+        let nested = try fixture.write("\(base)/one/chatSessions/mount/data").deletingLastPathComponent()
+        let bound = try fixture.write(chat + "/transcripts/data").deletingLastPathComponent()
+        let volume = try fixture.write("\(base)/two/chatSessions/data").deletingLastPathComponent().deletingLastPathComponent()
+        try fixture.mount(nested)
+        try fixture.inspect(mounts: [["bind", bound.path, ""], ["volume", volume.path, "shared"]])
+        let workspace = local.deletingLastPathComponent()
+        try fixture.link("\(base)/alias", to: workspace)
+        try fixture.link("\(base)/three/chatSessions", to: local)
+        try fixture.link("\(base)/three/github.copilot-chat", to: logs.deletingLastPathComponent())
+        try fixture.link("home/bob/\(storage)", to: workspace.deletingLastPathComponent())
+        let scratch = try fixture.write("tmp/codex/copy/\(storage)/one/chatSessions/data")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        let copy = fixture.root.path + "/tmp/codex/copy"
+        #expect(report.items.count == 3 && Set(report.items.map(\.path)) == [local.path, logs.path, copy])
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        #expect(FileManager.default.fileExists(atPath: scratch.path))
+        for excluded in [nested.deletingLastPathComponent(), bound, volume, workspace.deletingLastPathComponent().appendingPathComponent("alias")] {
+            #expect(report.coverage.filter { $0.path == excluded.path && $0.state == .excluded }.count == 1)
+        }
+    }
+
+    @Test("Editor limits and changed directory types leave other storage roots visible")
+    func editorChatLimits() async throws {
+        let fixture = try Fixture()
+        try fixture.write("editor-limit")
+        let storage = "root/.vscode-server/data/User/workspaceStorage"
+        let first = try fixture.write("\(storage)/a/chatSessions/data").deletingLastPathComponent()
+        try fixture.write("\(storage)/b/chatSessions/data")
+        let other = "root/.config/Code/User/workspaceStorage/c"
+        let local = try fixture.write("\(other)/chatSessions/data").deletingLastPathComponent()
+        let changed = try fixture.write("\(other)/chatEditingSessions/data").deletingLastPathComponent()
+        try fixture.script("bin/stat", #"""
+            case "$3" in */chatEditingSessions) echo '1 2 a1ff 1 8 42 1600000000 1600000000'; exit 0 ;; esac
+            shift 2
+            exec /usr/bin/stat -f '%d %i %Xp %l %b %z %m %c' "$@"
+            """#)
+        let report = await fixture.service.scan(target)
+        #expect(Set(report.items.map(\.path)) == [first.path, local.path])
+        #expect(report.coverage.contains { $0.path.hasSuffix("/" + storage) && $0.state == .limited })
+        #expect(report.coverage.contains { $0.path == changed.path && $0.state == .limited })
+        #expect(!AIHistory.complete(report))
+    }
+
     @Test("Discovery pins local sockets and returns full running IDs")
     func discovery() async throws {
         let fixture = try Fixture()
@@ -100,6 +193,16 @@ struct DockerAIServiceTests {
         #expect(Set(workspace.chosen.map(\.path)) == [local.path, sibling.path])
         workspace.select(before, enabled: true)
         #expect(workspace.chosen.count == 2)
+        let container = workspace.reports[target]
+        let dockerChecked = workspace.checkedAt[target]
+        workspace.select(workspace.allItems.filter { $0.target == .mac }, enabled: false)
+        let added = try fixture.write("mac/.claude/history.jsonl")
+        workspace.retry(.mac)
+        try await waitForScan()
+        #expect(workspace.reports[.mac]?.items.contains { $0.path == added.path } == true)
+        #expect(workspace.checkedAt[.mac] != checked)
+        #expect(workspace.checkedAt[target] == dockerChecked && workspace.reports[target] == container)
+        #expect(workspace.chosen.map(\.path) == [sibling.path])
     }
 
     @Test("Docker bind and volume destinations stay outside inventory and stale removals")
@@ -223,6 +326,157 @@ struct DockerAIServiceTests {
         #expect(FileManager.default.fileExists(atPath: session.path))
     }
 
+    @Test("Deep scan discovers standalone model files once and never dispatches their removal")
+    func standaloneModels() async throws {
+        let fixture = try Fixture()
+        let work = fixture.root.appendingPathComponent("build/my team")
+        let local = try fixture.write("build/my team/checkpoint.SaFeTeNsOrS")
+        let model = try fixture.write("app/team/repo/weights.GGUF")
+        let linked = fixture.root.appendingPathComponent("app/team/repo/.copy.gguf")
+        try FileManager.default.linkItem(at: model, to: linked)
+        let history = try fixture.write("app/model.gguf/.codex/history.jsonl")
+        let aggregate = fixture.root.appendingPathComponent("app/team/repo/.cache/huggingface/hub/models--demo")
+        try fixture.write("app/team/repo/.cache/huggingface/hub/models--demo/file.safetensors")
+        try fixture.write("hf-hub", "app/hub")
+        let direct = try fixture.write("app/hub/models--direct/file.gguf").deletingLastPathComponent()
+        for name in [".gguf", ".safetensors", "old.gguf.part", "raw.bin", "node_modules/tool/ignored.gguf",
+                     ".git/ignored.gguf", "mounted/ignored.safetensors"] {
+            try fixture.write("app/team/\(name)")
+        }
+        try fixture.write("other/ignored.gguf")
+        try fixture.link("app/team/alias.gguf", to: model)
+        let mounted = fixture.root.appendingPathComponent("app/team/mounted")
+        let bound = try fixture.write("app/team/bound.safetensors")
+        try fixture.mount(mounted)
+        try fixture.inspect(workingDirectory: work, mounts: [["bind", bound.path, ""]])
+        try fixture.age()
+        let quick = await fixture.service.scan(target)
+        #expect(Set(quick.items.map(\.path)) == [direct.path, history.path])
+        let deep = await fixture.service.scan(target, deep: true)
+        #expect(deep.warnings.isEmpty && deep.items.count == 6)
+        #expect(Set(deep.items.map(\.path)) == [direct.path, history.path, aggregate.path, local.path, model.path, linked.path])
+        let files = deep.items.filter { $0.tool == "Standalone models" }
+        #expect(files.count == 3 && Set(files.compactMap(\.project)) == ["repo", "my team"])
+        #expect(files.allSatisfy {
+            $0.kind == .models && $0.protection != nil && $0.fingerprint.isEmpty &&
+                $0.discovery?.contains("metadata only") == true
+        })
+        #expect(files.totalBytes > 0 && files.totalBytes == files.filter { $0.path != linked.path }.totalBytes)
+        for excluded in [mounted, bound] {
+            #expect(deep.coverage.contains { $0.path == excluded.path && $0.state == .excluded })
+        }
+        try fixture.script("docker", #"touch "${0%/*}/called"; exit 1"#)
+        let item = try #require(files.first)
+        let unmarked = AIItem(target: target, tool: item.tool, kind: item.kind, path: item.path,
+                              bytes: item.bytes, modified: item.modified, fingerprint: String(repeating: "a", count: 64),
+                              protection: nil)
+        for candidate in [item, unmarked] {
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(candidate) }
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.path + "/called"))
+    }
+
+    @Test("Model limits and metadata failures leave other project results intact")
+    func standaloneModelLimits() async throws {
+        let fixture = try Fixture()
+        try fixture.write("model-limit")
+        let first = try fixture.write("app/a.gguf")
+        try fixture.write("app/b.gguf")
+        let project = try fixture.write("app/z-project/.codex/log/run")
+        let other = try fixture.write("src/other.safetensors")
+        let changed = try fixture.write("code/changed.gguf")
+        let failed = try fixture.write("projects/failed.gguf")
+        try fixture.script("bin/stat", #"""
+            case "$3" in
+                */changed.gguf) echo '1 2 a1ff 1 8 42 1600000000 1600000000'; exit 0 ;;
+                */failed.gguf) exit 1 ;;
+            esac
+            shift 2
+            exec /usr/bin/stat -f '%d %i %Xp %l %b %z %m %c' "$@"
+            """#)
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(Set(report.items.map(\.path)) == [first.path, project.path, other.path])
+        #expect(report.coverage.contains { $0.path.hasSuffix("/app") && $0.state == .limited })
+        #expect(report.coverage.contains { $0.path == changed.path && $0.state == .limited })
+        #expect(report.coverage.contains { $0.path == failed.path && $0.state == .denied })
+        #expect(!AIHistory.complete(report))
+    }
+
+    @Test("Application roots and a custom working directory discover review-only projects")
+    func applicationProjects() async throws {
+        let fixture = try Fixture()
+        let work = fixture.root.appendingPathComponent("build/my team")
+        let direct = try ["app", "src", "code", "build/my team"].map {
+            try fixture.write($0 + "/repo/.codex/log/run").path
+        }
+        let hidden = try fixture.write("build/my team/.other/nested/.claude/history.jsonl")
+        try fixture.write("build/my team/mounted/repo/.claude/history.jsonl")
+        try fixture.write("build/my team/volume/.codex/log/run")
+        try fixture.write("build/my team/worktrees/repo/.codex/log/run")
+        try fixture.write("build/my team/node_modules/pkg/.codex/log/run")
+        try fixture.write("unrelated/repo/.codex/log/run")
+        try fixture.link("build/my team/alias", to: fixture.root.appendingPathComponent("unrelated"))
+        try fixture.mount(work.appendingPathComponent("mounted"))
+        let volume = work.appendingPathComponent("volume").path
+        try fixture.inspect(workingDirectory: work, mounts: [["volume", volume, "data"]])
+        try fixture.age()
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty)
+            #expect(Set(report.items.map(\.path)) == Set(direct + (deep ? [hidden.path] : [])))
+            #expect(report.items.allSatisfy { $0.project != nil && $0.protection != nil && $0.fingerprint.isEmpty })
+            #expect(report.coverage.contains { $0.path == work.path && $0.state == .checked })
+            let exclusions = report.coverage.filter { $0.path == volume && $0.state == .excluded }
+            #expect(exclusions.count == 1 && exclusions.first?.detail.contains("data") == true)
+        }
+    }
+
+    @Test("A working directory nested inside a workspace is traversed exactly once")
+    func nestedWorkingDirectory() async throws {
+        let fixture = try Fixture()
+        let work = fixture.root.appendingPathComponent("workspaces/team")
+        let parent = try fixture.write("workspaces/team/.codex/history.jsonl")
+        let child = try fixture.write("workspaces/team/repo/.aider.chat.history.md")
+        let directory = try JSONEncoder().encode(work.path + "/")
+        try fixture.write("inspection", String(decoding: directory, as: UTF8.self))
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(Set(report.items.map(\.path)) == [parent.path, child.path])
+            for directory in [work, work.appendingPathComponent("repo")] {
+                #expect(report.coverage.filter { $0.path == directory.path && $0.state == .checked }.count == 1)
+            }
+        }
+    }
+
+    @Test("A working directory inside a measured store cannot double-count its contents")
+    func workingDirectoryInStore() async throws {
+        let fixture = try Fixture()
+        let job = fixture.root.appendingPathComponent("app/repo/.codex/tmp/job")
+        try fixture.write("app/repo/.codex/tmp/job/.aider.chat.history.md")
+        try fixture.write("app/repo/.codex/tmp/job/shard.safetensors")
+        try fixture.write("app/repo/.codex/tmp/job/child/.claude/history.jsonl")
+        try fixture.inspect(workingDirectory: job)
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.items.map(\.path) == [job.path])
+        #expect(report.items.first?.protection != nil)
+        #expect(report.coverage.contains { $0.path == job.path && $0.state == .excluded })
+    }
+
+    @Test("A working directory equal to a fixed root shares one quick budget without starving other roots")
+    func quickProjectLimit() async throws {
+        let fixture = try Fixture()
+        let app = fixture.root.appendingPathComponent("app")
+        for index in 0..<255 { try fixture.write("app/pkg-\(index)/readme") }
+        let found = try fixture.write("app/y-project/.codex/log/run")
+        try fixture.write("app/z-omitted/.codex/log/run")
+        let sibling = try fixture.write("src/repo/.claude/history.jsonl")
+        try fixture.inspect(workingDirectory: app)
+        let report = await fixture.service.scan(target)
+        #expect(Set(report.items.map(\.path)) == [found.path, sibling.path])
+        #expect(report.coverage.filter { $0.path == app.path && $0.state == .limited }.count == 1)
+        #expect(!AIHistory.complete(report))
+    }
+
     @Test("Docker reports a bounded deep search without losing the last reachable project")
     func deepProjectLimit() async throws {
         let fixture = try Fixture()
@@ -247,9 +501,43 @@ struct DockerAIServiceTests {
         #expect(report.items.allSatisfy { $0.blockedReason != nil && $0.fingerprint.isEmpty })
     }
 
-    @Test("A project that is also the container home is counted once and stays read-only")
-    func projectHome() async throws {
+    @Test("Nested AI instructions qualify project caches and protect enclosing scratch data")
+    func nestedProjectInstructions() async throws {
         let fixture = try Fixture()
+        let markers = [".github/copilot-instructions.md", ".claude/rules/guide.md", ".cursor/rules/guide.mdc"]
+        var expected = Set<String>()
+        for (index, marker) in markers.enumerated() {
+            let project = "workspaces/project-\(index)"
+            let scratch = "tmp/codex/job-\(index)"
+            try fixture.write("\(project)/\(marker)")
+            try fixture.write("\(project)/Package.swift")
+            try fixture.write("\(project)/.build/build.db")
+            try fixture.write("\(scratch)/\(marker)")
+            expected.insert(fixture.root.appendingPathComponent("\(project)/.build").path)
+            expected.insert(fixture.root.appendingPathComponent(scratch).path)
+        }
+        for folder in ["workspaces/plain", "workspaces/linked", "workspaces/mounted", "custom user"] {
+            try fixture.write("\(folder)/Package.swift")
+            try fixture.write("\(folder)/.build/build.db")
+        }
+        try fixture.write("workspaces/plain/.github/README.md")
+        try fixture.write("workspaces/linked/.claude/other")
+        try fixture.link("workspaces/linked/.github", to: fixture.root.appendingPathComponent("workspaces/project-0/.github"))
+        let mounted = try fixture.write("workspaces/mounted/.github/copilot-instructions.md")
+        try fixture.mount(mounted)
+        try fixture.write("custom user/.claude/rules/personal.md")
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("custom user"))
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(Set(report.items.map(\.path)) == expected)
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+    }
+
+    @Test("A project that is also the container home is counted once and stays read-only", arguments: [false, true])
+    func projectHome(_ overrideMatchesHome: Bool) async throws {
+        let fixture = try Fixture()
+        if overrideMatchesHome { try fixture.write("unsafe") }
         try fixture.write("custom user/CLAUDE.md")
         let chat = try fixture.write("custom user/.codex/history.jsonl")
         try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("custom user"))
@@ -259,6 +547,115 @@ struct DockerAIServiceTests {
         let item = try #require(report.items.first)
         #expect(item.project == "custom user")
         #expect(item.protection != nil && item.fingerprint.isEmpty)
+    }
+
+    @Test("Shared tool homes keep separate projects visible without reentering measured stores",
+          arguments: ["workspace", "claude state", "caches"])
+    func projectToolHome(_ home: String) async throws {
+        let fixture = try Fixture()
+        if home == "workspace" { try fixture.write("generic") }
+        let folder = home == "workspace" ? "tmp" : home == "claude state" ? "debug" : "whisper"
+        let aggregate = fixture.root.appendingPathComponent("\(home)/\(folder)/saved")
+        try fixture.write("\(home)/\(folder)/saved/.codex/log/embedded")
+        let chat = try fixture.write("\(home)/repo/.claude/history.jsonl")
+        let nested = try fixture.write("\(home)/repo/nested/.codex/log/deep")
+        try fixture.write("\(home)/mounted/.codex/log/excluded")
+        let work = fixture.root.appendingPathComponent(home)
+        let mounted = work.appendingPathComponent("mounted")
+        try fixture.mount(mounted)
+        try fixture.inspect(workingDirectory: work)
+        try fixture.age()
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            let expected = [aggregate.path, chat.path] + (deep ? [nested.path] : [])
+            #expect(report.warnings.isEmpty && report.items.count == expected.count)
+            #expect(Set(report.items.map(\.path)) == Set(expected))
+            #expect(report.coverage.contains { $0.path == mounted.path && $0.state == .excluded })
+            for item in report.items where item.path != aggregate.path {
+                #expect(item.protection != nil && item.fingerprint.isEmpty && item.project != nil)
+            }
+            let store = try #require(report.items.first { $0.path == aggregate.path })
+            #expect((store.blockedReason != nil) == (home == "workspace"))
+        }
+        try fixture.inspect(workingDirectory: aggregate)
+        let inside = await fixture.service.scan(target, deep: true)
+        #expect(inside.coverage.contains { $0.path == aggregate.path && $0.state == .excluded })
+        #expect(!inside.items.contains { $0.path.hasPrefix(aggregate.path + "/") })
+    }
+
+    @Test("A workspace shared with a model home still discovers projects outside the hub")
+    func projectModelHome() async throws {
+        let fixture = try Fixture()
+        try fixture.write("hf-home", "app")
+        try fixture.write("app/hub/models--demo/.codex/log/embedded")
+        let model = fixture.root.appendingPathComponent("app/hub/models--demo")
+        let chat = try fixture.write("app/repo/.codex/history.jsonl")
+        try fixture.inspect(workingDirectory: model)
+        try fixture.age()
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty)
+            #expect(Set(report.items.map(\.path)) == [model.path, chat.path])
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+            #expect(report.coverage.contains { $0.path == model.path && $0.state == .excluded })
+        }
+    }
+
+    @Test("Claude tool results form one protected group per session across homes and projects")
+    func savedToolResults() async throws {
+        let fixture = try Fixture()
+        let id = UUID().uuidString
+        let chat = try fixture.write("root/.claude/projects/team/\(id).jsonl")
+        let stores = [
+            "root/.claude/projects/team": "team",
+            "claude state/projects/custom": "custom",
+            "app/repo/.claude/projects/other": "repo",
+        ]
+        var expected: [String: String] = [:]
+        for (base, project) in stores {
+            let folder = "\(base)/\(id)/tool-results"
+            try fixture.write("\(folder)/structured.jsonl")
+            try fixture.write("\(folder)/plain.txt")
+            expected[fixture.root.appendingPathComponent(folder).path] = project
+        }
+        try fixture.write("root/.claude/projects/team/not-a-session/tool-results/output.jsonl")
+        try fixture.write("root/.claude/projects/team/\(id)/extra/tool-results/output.jsonl")
+        try fixture.write("tmp/claude/run/.claude/projects/team/\(id)/tool-results/data")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(report.items.count == expected.count + 2)
+        #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [chat.path])
+        let scratch = try #require(report.items.first { $0.path.hasSuffix("/tmp/claude/run") })
+        #expect(scratch.protection != nil && scratch.fingerprint.isEmpty)
+        for (path, project) in expected {
+            let item = try #require(report.items.first { $0.path == path })
+            #expect(item.tool == "Claude Code" && item.kind == .sessions && item.project == project)
+            #expect(item.bytes > 0 && item.protection != nil && item.fingerprint.isEmpty)
+            #expect(item.discovery?.contains("saved tool results") == true)
+        }
+    }
+
+    @Test("Old individual Claude output selections cannot remove saved results from a custom home")
+    func staleToolResult() async throws {
+        let fixture = try Fixture()
+        let base = "claude state/projects/team/\(UUID().uuidString)"
+        let chat = try fixture.write("\(base).jsonl")
+        let output = try fixture.write("\(base)/tool-results/result.jsonl")
+        let index = try #require(AIRule.homeRules.firstIndex { $0.relativePath == ".claude/projects" })
+        // Replay the old transcript format, with matching stat data at both checks.
+        let row = "1 2 81a4 1 8 5 1600000000 1600000000"
+        let batches = try fixture.write("batches", "\(index)\02\0\(chat.path)\0\(output.path)\0\(row)\n\(row)\n\0end\0")
+        let before = await fixture.service.scan(target)
+        let normal = try #require(before.items.first { $0.path == chat.path })
+        let stale = try #require(before.items.first { $0.path == output.path })
+        #expect(normal.blockedReason == nil && stale.blockedReason == nil)
+        try FileManager.default.removeItem(at: batches)
+        try fixture.script("bin/stat", "shift 2; for path do echo '\(row)'; done")
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(stale) }
+        try await fixture.service.remove(normal)
+        #expect(FileManager.default.fileExists(atPath: output.path))
+        #expect(!FileManager.default.fileExists(atPath: chat.path))
     }
 
     @Test("A failed session stat keeps readable siblings paired with their metadata")
@@ -437,6 +834,281 @@ struct DockerAIServiceTests {
         }
     }
 
+    @Test("Shared Hugging Face blobs and locks remain protected alongside dedicated model repositories")
+    func protectedHubChildren() async throws {
+        let fixture = try Fixture()
+        var repositories = Set<String>()
+        var protected = Set<String>()
+        for hub in ["root/.cache/huggingface/hub", "caches/huggingface/hub"] {
+            let model = try fixture.write("\(hub)/models--sample/blobs/weight")
+            repositories.insert(model.deletingLastPathComponent().deletingLastPathComponent().path)
+            for name in ["blobs", ".locks"] {
+                let file = try fixture.write("\(hub)/\(name)/entry")
+                protected.insert(file.deletingLastPathComponent().path)
+            }
+        }
+        try fixture.write("tmp/codex/saved/.cache/huggingface/hub/.locks/lock")
+        protected.insert(fixture.root.appendingPathComponent("tmp/codex/saved").path)
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(Set(report.items.filter { $0.blockedReason == nil }.map(\.path)) == repositories)
+        #expect(Set(report.items.filter { $0.protection != nil && $0.fingerprint.isEmpty }.map(\.path)) == protected)
+    }
+
+    @Test("Relocated models and OpenCode data report only dedicated stores, always read-only")
+    func relocatedStores() async throws {
+        let fixture = try Fixture()
+        try fixture.write("hf-home", "app/models/hf/")
+        try fixture.write("torch-home", "app/models/pt")
+        try fixture.write("data-home", "app/user data")
+        let hub = try fixture.write("app/models/hf/hub/models--demo/weights").deletingLastPathComponent()
+        let checkpoint = try fixture.write("app/models/pt/hub/checkpoints/model.pt")
+        let database = try fixture.write("app/user data/opencode/opencode.db")
+        let journal = try fixture.write("app/user data/opencode/opencode.db-wal")
+        let log = try fixture.write("app/user data/opencode/log/run")
+        try fixture.write("app/models/hf/token")
+        try fixture.write("app/models/hf/.codex/log/unrelated")
+        try fixture.write("app/models/pt/hub/other")
+        try fixture.write("app/user data/opencode/auth.json")
+        try fixture.age()
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty)
+            #expect(Set(report.items.map(\.path)) == [hub.path, checkpoint.path, database.path, journal.path, log.path])
+            #expect(Set(report.items.map(\.tool)) == ["Hugging Face", "PyTorch", "OpenCode"])
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        }
+    }
+
+    @Test("Explicit defaults retain normal rules while shared model hubs count checkpoints once")
+    func modelHomeOverlap() async throws {
+        let fixture = try Fixture()
+        try fixture.write("hf-home", "root/.cache/huggingface")
+        try fixture.write("torch-home", "caches/torch")
+        try fixture.write("data-home", "custom user/.local/share")
+        try fixture.write("root/.cache/huggingface/hub/models--default")
+        try fixture.write("caches/torch/hub/checkpoints/model.pt")
+        try fixture.write("custom user/.local/share/opencode/log/run")
+        try fixture.age()
+        let standard = await fixture.service.scan(target)
+        #expect(standard.items.count == 3 && standard.items.allSatisfy { $0.blockedReason == nil })
+        try fixture.write("hf-home", "shared")
+        try fixture.write("torch-home", "shared")
+        let model = try fixture.write("shared/hub/models--test")
+        let checkpoint = try fixture.write("shared/hub/checkpoints/weights.pt")
+        let report = await fixture.service.scan(target)
+        let extra = report.items.filter { $0.path.hasPrefix(fixture.root.path + "/shared/") }
+        #expect(Set(extra.map(\.path)) == [model.path, checkpoint.path])
+        #expect(extra.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+    }
+
+    @Test("Direct model overrides count named folders once and leave sibling projects visible")
+    func sharedDirectModels() async throws {
+        let fixture = try Fixture()
+        try fixture.write("hf-hub", "app/")
+        try fixture.write("ollama-models", "app")
+        let ollama = ["blobs", "manifests"]
+        let hub = ["models--team--model", "datasets--team--data", "spaces--demo", "kernels--demo", ".locks"]
+        for folder in ollama + hub {
+            try fixture.write("app/\(folder)/.codex/history.jsonl")
+        }
+        let sibling = try fixture.write("app/repo/.codex/history.jsonl")
+        try fixture.write("app/models--/unrelated")
+        try fixture.write("app/models--file")
+        try fixture.write("app/private/notes")
+        try fixture.write("app/token")
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("app/blobs"))
+        try fixture.age()
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty)
+            #expect(report.items.count == ollama.count + hub.count + 1)
+            #expect(report.items.filter { $0.kind != .models }.map(\.path) == [sibling.path])
+            for (tool, folders) in [("Ollama", ollama), ("Hugging Face", hub)] {
+                let stores = report.items.filter { $0.tool == tool && $0.kind == .models }
+                #expect(Set(stores.map(\.path)) == Set(folders.map { fixture.root.path + "/app/" + $0 }))
+                #expect(stores.allSatisfy { $0.bytes > 0 && $0.discovery?.contains(tool) == true })
+            }
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        }
+    }
+
+    @Test("Nested direct caches can share a data home and never count a measured child twice", arguments: [false, true])
+    func nestedDirectModels(_ ollamaOutside: Bool) async throws {
+        let fixture = try Fixture()
+        let outer = "shared cache"
+        let inner = "\(outer)/nested"
+        let ollama = ollamaOutside ? outer : inner
+        let hub = ollamaOutside ? inner : outer
+        try fixture.write("ollama-models", ollama)
+        try fixture.write("hf-hub", hub)
+        try fixture.write("data-home", outer)
+        let blobs = try fixture.write("\(ollama)/blobs/data").deletingLastPathComponent()
+        let repo = try fixture.write("\(hub)/models--demo/data").deletingLastPathComponent()
+        let database = try fixture.write("\(outer)/opencode/opencode.db")
+        let report = await fixture.service.scan(target)
+        #expect(Set(report.items.map(\.path)) == [blobs.path, repo.path, database.path])
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        try fixture.write(ollamaOutside ? "hf-hub" : "ollama-models", "\(outer)/blobs")
+        try fixture.write("\(outer)/blobs/manifests/tag")
+        try fixture.write("\(outer)/blobs/models--demo/data")
+        let overlap = await fixture.service.scan(target, deep: true)
+        var expected = Set([fixture.root.path + "/\(outer)/blobs", database.path])
+        if !ollamaOutside { expected.insert(repo.path) }
+        #expect(Set(overlap.items.map(\.path)) == expected)
+        #expect(overlap.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+    }
+
+    @Test("A standard cache shared by two direct overrides uses only read-only named stores")
+    func sharedDefaultModels() async throws {
+        let fixture = try Fixture()
+        let base = "root/.cache/huggingface/hub"
+        try fixture.write("hf-hub", base)
+        try fixture.write("ollama-models", base)
+        let names = ["manifests", "blobs", "models--team--demo"]
+        for name in names + ["unrelated"] { try fixture.write("\(base)/\(name)/file") }
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(Set(report.items.map(\.path)) == Set(names.map { fixture.root.path + "/\(base)/" + $0 }))
+        #expect(report.items.allSatisfy { $0.kind == .models && $0.protection != nil && $0.fingerprint.isEmpty })
+    }
+
+    @Test("Direct model roots skip mounted subtrees, links and broad or invalid overrides")
+    func excludedDirectModels() async throws {
+        let fixture = try Fixture()
+        try fixture.write("hf-hub", "models")
+        try fixture.write("ollama-models", "alias")
+        let found = try fixture.write("models/models--local/file").deletingLastPathComponent()
+        let mounted = try fixture.write("models/models--mounted/nested/file").deletingLastPathComponent()
+        let bound = try fixture.write("models/datasets--mounted/file").deletingLastPathComponent()
+        try fixture.write("other/blobs/data")
+        try fixture.write("other/models--test/data")
+        try fixture.write("custom user/models--test/data")
+        try fixture.link("models/models--linked", to: fixture.root.appendingPathComponent("other"))
+        try fixture.link("alias", to: fixture.root.appendingPathComponent("other"))
+        try fixture.mount(mounted)
+        try fixture.inspect(mounts: [["bind", bound.path, ""]])
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(report.items.map(\.path) == [found.path])
+        #expect(report.items.first?.protection != nil && report.items.first?.fingerprint.isEmpty == true)
+        try fixture.write("hf-hub", "custom user")
+        try fixture.write("ollama-models", "models/../other")
+        let invalid = await fixture.service.scan(target)
+        #expect(invalid.items.isEmpty)
+        // The ignored broad override cannot mask a usable direct store.
+        try fixture.write("hf-home", "custom user")
+        try fixture.write("hf-hub", "custom user/hub")
+        let direct = try fixture.write("custom user/hub/models--demo/data").deletingLastPathComponent()
+        let valid = await fixture.service.scan(target)
+        #expect(valid.items.map(\.path) == [direct.path])
+        #expect(valid.items.first?.protection != nil)
+    }
+
+    @Test("Matching hub overrides retain unmounted repositories beside mounted stores",
+          arguments: ["models", "caches/huggingface"])
+    func matchingHubOverrides(_ home: String) async throws {
+        let fixture = try Fixture()
+        let hub = "\(home)/hub"
+        try fixture.write("hf-hub", hub + "/")
+        let local = try fixture.write("\(hub)/models--local/weight").deletingLastPathComponent()
+        let shared = try fixture.write("\(hub)/blobs/weight").deletingLastPathComponent()
+        let mounted = try fixture.write("\(hub)/models--remote/volume/weight").deletingLastPathComponent()
+        let bound = try fixture.write("\(hub)/datasets--remote/data").deletingLastPathComponent()
+        try fixture.write("\(hub)/notes/unrelated")
+        try fixture.mount(mounted)
+        try fixture.inspect(mounts: [["bind", bound.path, ""]])
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        try fixture.write("hf-home", home + "/")
+        let after = await fixture.service.scan(target, deep: true)
+        #expect(before.items.totalBytes == after.items.totalBytes)
+        for report in [before, after] {
+            #expect(report.warnings.isEmpty && report.items.count == 2)
+            #expect(Set(report.items.map(\.path)) == [local.path, shared.path])
+            #expect(report.items.allSatisfy { $0.tool == "Hugging Face" && $0.protection != nil && $0.fingerprint.isEmpty })
+            for excluded in [mounted.deletingLastPathComponent(), bound] {
+                #expect(report.coverage.contains { $0.path == excluded.path && $0.state == .excluded })
+            }
+        }
+    }
+
+    @Test("A new direct model root protects an enclosing scratch item and stale transcripts")
+    func staleDirectModels() async throws {
+        let fixture = try Fixture()
+        let model = try fixture.write("tmp/codex/job/cache/blobs/data")
+        let transcript = try fixture.write("root/.codex/sessions/shared/models--demo/data.jsonl")
+        let neighbor = try fixture.write("root/.codex/sessions/plain.jsonl")
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        let scratch = try #require(before.items.first { $0.path.hasSuffix("/tmp/codex/job") })
+        let stale = try #require(before.items.first { $0.path == transcript.path })
+        try fixture.write("ollama-models", "tmp/codex/job/cache")
+        try fixture.write("hf-hub", "root/.codex/sessions/shared")
+        let after = await fixture.service.scan(target)
+        #expect(Set(after.items.map(\.path)) == [scratch.path, transcript.deletingLastPathComponent().path, neighbor.path])
+        #expect(after.items.filter { $0.blockedReason == nil }.map(\.path) == [neighbor.path])
+        for item in [scratch, stale] {
+            #expect(item.blockedReason == nil)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+        }
+        #expect(FileManager.default.fileExists(atPath: model.path))
+        #expect(FileManager.default.fileExists(atPath: transcript.path))
+    }
+
+    @Test("Explicit default homes avoid duplicate scans and retain mount checks at each measured store")
+    func exactDefaultHomes() async throws {
+        let fixture = try Fixture()
+        let probes = try fixture.write("probes", "")
+        try fixture.write("defaults")
+        try fixture.write("ollama-models", "root/.ollama/models/")
+        try fixture.write("hf-hub", "root/.cache/huggingface/hub")
+        let stores = [".codex/log", ".claude/debug", ".cache/opencode", ".cache/huggingface/hub", ".ollama/models"]
+        for store in stores { try fixture.write("root/\(store)/models--demo/data") }
+        try fixture.write("app/repo/AGENTS.md")
+        try fixture.write("app/repo/Package.swift")
+        try fixture.write("app/repo/.build/build.db")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(report.items.count == stores.count + 1)
+        #expect(report.items.filter { $0.blockedReason == nil }.count == stores.count)
+        let paths = try String(contentsOf: probes, encoding: .utf8).split(separator: "\n").map(String.init)
+        for path in stores.map({ "root/" + $0 }) + ["app/repo/.build"] {
+            #expect(paths.filter { $0 == fixture.root.path + "/" + path }.count == 1)
+        }
+        for name in ["Package.swift", "AGENTS.md", "turbo.json", "pyproject.toml", "worktrees"] {
+            #expect(!paths.contains(fixture.root.path + "/app/repo/" + name))
+        }
+    }
+
+    @Test("Relocated homes exclude nested transcripts, aliases and mounts from cleanup")
+    func nestedDataHome() async throws {
+        let fixture = try Fixture()
+        let previous = try fixture.write("root/.codex/sessions/team/old.jsonl")
+        let log = try fixture.write("root/.codex/sessions/team/opencode/log/run")
+        try fixture.write("tmp/codex/job/models/hub/models--demo")
+        try fixture.write("mounted/hub/checkpoints/model")
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        let stale = try #require(before.items.first { $0.path == previous.path })
+        let job = try #require(before.items.first { $0.path.hasSuffix("/tmp/codex/job") })
+        try fixture.write("data-home", "root/.codex/sessions/team")
+        try fixture.write("hf-home", "alias")
+        try fixture.link("alias", to: fixture.root.appendingPathComponent("tmp/codex/job/models"))
+        try fixture.write("torch-home", "mounted")
+        try fixture.mount(fixture.root.appendingPathComponent("mounted/hub/checkpoints"))
+        let report = await fixture.service.scan(target)
+        #expect(report.items.map(\.path) == [log.path])
+        #expect(report.items.first?.protection != nil && report.items.first?.fingerprint == "")
+        for item in [stale, job] {
+            #expect(item.blockedReason == nil)
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: item.path))
+        }
+    }
+
     @Test("A generic override and renamed agent scratch are visible but cannot be removed")
     func customWorkspaces() async throws {
         let fixture = try Fixture()
@@ -558,6 +1230,28 @@ struct DockerAIServiceTests {
             await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
         }
         for file in [hidden, visible, mounted] { #expect(FileManager.default.fileExists(atPath: file.path)) }
+    }
+
+    @Test("A mounted worker does not hide separate local scratch in the same group")
+    func mountedWorkerSiblings() async throws {
+        let fixture = try Fixture()
+        for name in ["local", "mounted", "partial", "linked"] {
+            try fixture.write("tmp/jobs/\(name)/worktrees/project")
+            try fixture.write("tmp/jobs/\(name)/scratch/output")
+        }
+        let local = fixture.root.appendingPathComponent("tmp/jobs/local/scratch")
+        let mounted = fixture.root.appendingPathComponent("tmp/jobs/mounted")
+        try fixture.mount(mounted)
+        let nested = try fixture.write("tmp/jobs/partial/scratch/volume/entry").deletingLastPathComponent()
+        let worktrees = fixture.root.appendingPathComponent("tmp/jobs/linked/worktrees")
+        try fixture.inspect(mounts: [["volume", nested.path, "partial"], ["bind", worktrees.path, ""]])
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty)
+        #expect(report.items.map(\.path) == [local.path])
+        #expect(report.items.first?.protection != nil && report.items.first?.fingerprint == "")
+        for excluded in [mounted, nested, worktrees] {
+            #expect(report.coverage.contains { $0.path == excluded.path && $0.state == .excluded })
+        }
     }
 
     @Test("The temporary search reports its depth limit without losing measured workspaces")
@@ -788,19 +1482,21 @@ struct DockerAIServiceTests {
     }
 
     @Test("An interrupted inventory preserves complete batches without authorizing removal",
-          arguments: ["timeout", "overflow", "failure", "truncated", "corrupt", "bad batch"])
+          arguments: ["timeout", "overflow", "failure", "truncated", "corrupt", "bad batch", "open", "mismatch"])
     func interruptedInventory(_ reason: String) async throws {
         let fixture = try Fixture()
         let first = "/root/.codex/sessions/one.jsonl"
         let second = "/root/.codex/sessions/two.jsonl"
         let row = "1 2 81a4 1 8 5 1600000000 1600000000\n"
-        let complete = "0\02\0\(first)\0\(second)\0\(row)\(row)\0"
+        let complete = "0\02\0\(first)\0\(second)\0\(row)\(row)\0workspace\0/app\0"
         var tail = "0\01\0/root/.codex/sessions/unfinished.jsonl\0\(row)"
         switch reason {
         case "timeout": try fixture.write("stall")
         case "failure":
             try fixture.write("failure")
-            tail = "end\0"
+            tail = "quick\0/app\0end\0"
+        case "open": tail = "end\0"
+        case "mismatch": tail = "deep\0/src\0end\0"
         case "corrupt": tail += "bad row\n\0end\0"
         case "bad batch":
             tail = "0\02\0/root/.codex/sessions/unpaired.jsonl\0\(first)\0\(row)bad row\n\0end\0"
@@ -816,10 +1512,86 @@ struct DockerAIServiceTests {
         #expect(report.items.allSatisfy { $0.bytes == 4096 && $0.blockedReason != nil && $0.fingerprint.isEmpty })
         #expect(!report.warnings.isEmpty)
         let limited = reason == "timeout" || reason == "overflow"
-        #expect(report.coverage.contains { $0.state == (limited ? .limited : .unavailable) })
+        #expect(report.coverage.last?.state == (limited ? .limited : .unavailable))
+        #expect(report.coverage.last?.path == (reason == "failure" ? target.name : "/app"))
         for item in report.items {
             await #expect(throws: (any Error).self) { try await service.remove(item) }
         }
+    }
+
+    @Test("Stopping a workspace scan preserves completed rows and identifies the unfinished root")
+    @MainActor
+    func stoppedWorkspace() async throws {
+        let fixture = try Fixture()
+        try fixture.write("mac/.codex/history.jsonl")
+        let mac = MacAIService(home: fixture.root.appendingPathComponent("mac").path, temporaryDirectories: []) {
+            _ in Issue.record("Unexpected Mac cleanup")
+        }
+        let workspace = AIWorkspace(mac: mac, docker: fixture.service)
+        let first = "/root/.codex/sessions/one.jsonl"
+        let finished = "0\01\0\(first)\01 2 81a4 1 8 5 1600000000 1600000000\n\0"
+        // Exceed pipe capacity so the reader has consumed the first batch before the CLI signals.
+        try fixture.write("batches", finished + "workspace\0/src\0!0\01\0/src/unfinished\0"
+                          + String(repeating: "x", count: 1024 * 1024))
+        try fixture.write("stall")
+        workspace.start()
+        let signal = fixture.root.appendingPathComponent("waiting")
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !FileManager.default.fileExists(atPath: signal.path) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        workspace.stop()
+        while workspace.busy && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(!workspace.busy && workspace.cancelled)
+        #expect(workspace.lastScan == nil && workspace.preferences.history.samples.isEmpty)
+        let report = try #require(workspace.reports[target])
+        #expect(report.items.map(\.path) == [first])
+        #expect(report.items.first?.fingerprint == "" && report.items.first?.protection != nil)
+        #expect(report.coverage.last?.path == "/src" && report.coverage.last?.state == .limited)
+        #expect(report.warnings.first?.contains("stopped") == true)
+        workspace.select(report.items, enabled: true)
+        #expect(workspace.chosen.isEmpty)
+
+        try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("stall"))
+        try fixture.write("batches", finished + "end\0")
+        for location in [AITarget.mac, target] {
+            workspace.retry(location)
+            let limit = ContinuousClock.now + .seconds(10)
+            while workspace.busy && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+            try #require(!workspace.busy)
+            if location == .mac {
+                #expect(workspace.cancelled && !workspace.shareReport.complete)
+                #expect(workspace.preferences.history.samples.isEmpty)
+            }
+        }
+        #expect(!workspace.cancelled && workspace.shareReport.complete)
+        #expect(workspace.lastScan != nil)
+        #expect(workspace.preferences.history.samples.count == 2)
+        #expect(workspace.reports[target]?.items.first?.blockedReason == nil)
+    }
+
+    @Test("Unsupported Linux names leave following coverage and session metadata aligned")
+    func unsupportedNames() async throws {
+        let fixture = try Fixture()
+        var stream = Data("workspace\0/src\0".utf8)
+        for tag in ["checked", "skip", "denied"] {
+            stream.append(contentsOf: "\(tag)\0/src/".utf8)
+            stream.append(contentsOf: [0xff, 0])
+        }
+        let valid = "/src/repo/.codex/sessions/valid.jsonl"
+        stream.append(contentsOf: "!0\02\0/src/".utf8)
+        stream.append(0xff)
+        stream.append(contentsOf: "\0\(valid)\01 2 81a4 1 8 5 1600000000 1600000000\n".utf8)
+        stream.append(contentsOf: "1 3 81a4 1 16 5 1600000000 1600000000\n\0deep\0/src\0end\0".utf8)
+        try stream.write(to: fixture.root.appendingPathComponent("batches"))
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.items.map(\.path) == [valid])
+        #expect(report.items.first?.bytes == 8192 && report.items.first?.fingerprint == "")
+        #expect(report.warnings.count == 1 && report.warnings.first?.contains("UTF-8") == true)
+        #expect(report.coverage.last?.path == "/src" && report.coverage.last?.state == .checked)
+        #expect(!AIHistory.complete(report))
     }
 
     @Test("The decoder handles batch and metadata boundaries across pipe reads")
@@ -896,7 +1668,7 @@ struct DockerAIServiceTests {
                 [ "$5" = /bin/sh ] && [ "$6" = -c ] || exit 1
             if [ -f "$fixture/batches" ]; then
                 cat "$fixture/batches"
-                if [ -f "$fixture/stall" ]; then exec sleep 10; fi
+                if [ -f "$fixture/stall" ]; then touch "$fixture/waiting"; exec sleep 10; fi
                 [ ! -f "$fixture/failure" ] || exit 1
                 exit 0
             fi
@@ -904,6 +1676,19 @@ struct DockerAIServiceTests {
             export HOME="$fixture/custom user"
             export CODEX_HOME="$fixture/codex state" CLAUDE_CONFIG_DIR="$fixture/claude state"
             export XDG_CACHE_HOME="$fixture/caches"
+            HF_HOME= TORCH_HOME= XDG_DATA_HOME= HF_HUB_CACHE= OLLAMA_MODELS=
+            if [ -f "$fixture/hf-home" ]; then HF_HOME="$fixture/$(cat "$fixture/hf-home")"; fi
+            if [ -f "$fixture/torch-home" ]; then TORCH_HOME="$fixture/$(cat "$fixture/torch-home")"; fi
+            if [ -f "$fixture/data-home" ]; then XDG_DATA_HOME="$fixture/$(cat "$fixture/data-home")"; fi
+            if [ -f "$fixture/hf-hub" ]; then HF_HUB_CACHE="$fixture/$(cat "$fixture/hf-hub")"; fi
+            if [ -f "$fixture/ollama-models" ]; then OLLAMA_MODELS="$fixture/$(cat "$fixture/ollama-models")"; fi
+            export HF_HOME TORCH_HOME XDG_DATA_HOME HF_HUB_CACHE OLLAMA_MODELS
+            if [ -f "$fixture/defaults" ]; then
+                HOME="$fixture/root/"
+                CODEX_HOME="$HOME.codex/"
+                CLAUDE_CONFIG_DIR="$HOME.claude"
+                XDG_CACHE_HOME="$HOME.cache/"
+            fi
             if [ -f "$fixture/unsafe" ]; then CODEX_HOME=$HOME; fi
             if [ -f "$fixture/generic" ]; then CODEX_HOME="$fixture/workspace"; fi
             if [ -f "$fixture/temporary" ]; then CODEX_HOME="$fixture/tmp/codex"; fi
@@ -921,7 +1706,17 @@ struct DockerAIServiceTests {
             body=$(printf '%s' "$1" | sed -e 's|/proc/self/mountinfo|$fixture/mountinfo|g' \
                 -e 's|/tmp|$fixture/tmp|g' -e 's|/root|$fixture/root|g' -e 's|/home|$fixture/home|g' \
                 -e 's|/workspace|$fixture/workspace|g' -e 's|/projects|$fixture/projects|g' \
+                -e 's| /app| $fixture/app|g' -e 's| /src| $fixture/src|g' -e 's| /code| $fixture/code|g' \
                 -e 's|PATH=/bin|PATH=$fixture/bin:/bin|')
+            if [ -f "$fixture/probes" ]; then
+                body=$(printf '%s' "$body" | sed 's@^unmounted() {@unmounted() { echo "$1" >> "$fixture/probes";@')
+            fi
+            if [ -f "$fixture/model-limit" ]; then
+                body=$(printf '%s' "$body" | sed 's/models_remaining=4096/models_remaining=1/')
+            fi
+            if [ -f "$fixture/editor-limit" ]; then
+                body=$(printf '%s' "$body" | sed 's/editor_remaining=4096/editor_remaining=1/')
+            fi
             shift
             exec /bin/sh -c "$body" "$@"
             """#)

@@ -6,8 +6,16 @@ import Observation
 final class AIPreferences {
     private let defaults: UserDefaults?
     var plan: AIPlan { didSet { save(plan, "plan") } }
+    private(set) var presets: [String: AIPlan] { didSet { save(presets, "presets") } }
+    var sort: AIResultSort { didSet { save(sort, "sort") } }
     var roots: [String] { didSet { save(roots, "roots") } }
-    private(set) var keep: AIKeepRules { didSet { save(keep, "keep") } }
+    private(set) var keepIndex: AIKeepRules.Index
+    private(set) var keep: AIKeepRules {
+        didSet {
+            keepIndex = AIKeepRules.Index(keep)
+            if !keep.isUnreadable { save(keep, "keep") }
+        }
+    }
     var history: AIHistory { didSet { save(history, "history") } }
     var trackHistory: Bool {
         didSet {
@@ -19,6 +27,8 @@ final class AIPreferences {
     var thresholdMB: Int { didSet { save(thresholdMB, "threshold") } }
     var hourly: Bool { didSet { save(hourly, "hourly") } }
     var menuBar: Bool { didSet { save(menuBar, "menuBar") } }
+    var scanOnLaunch: Bool { didSet { save(scanOnLaunch, "scanOnLaunch") } }
+    var includeDocker: Bool { didSet { save(includeDocker, "includeDocker") } }
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
@@ -28,8 +38,13 @@ final class AIPreferences {
             return value
         }
         plan = read("plan", AIPlan())
+        presets = read("presets", [:])
+        sort = read("sort", AIResultSort.largest)
         roots = read("roots", [])
-        keep = read("keep", AIKeepRules())
+        let decoded = defaults?.object(forKey: "ai.keep") == nil ? AIKeepRules() : read("keep", .unreadable)
+        let rules = decoded.valid ? decoded : AIKeepRules.unreadable
+        keep = rules
+        keepIndex = AIKeepRules.Index(rules)
         let enabled = read("trackHistory", true)
         var savedHistory = enabled ? read("history", AIHistory()) : AIHistory()
         savedHistory.prune()
@@ -39,10 +54,25 @@ final class AIPreferences {
         thresholdMB = read("threshold", 1000)
         hourly = read("hourly", false)
         menuBar = read("menuBar", false)
+        scanOnLaunch = read("scanOnLaunch", true)
+        includeDocker = read("includeDocker", true)
         if defaults?.data(forKey: "ai.history") != nil { save(savedHistory, "history") }
     }
 
     func setKeep(_ rules: AIKeepRules) { keep = rules }
+
+    func presetName(_ input: String) -> String? {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        return presets.keys.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? name
+    }
+
+    func savePreset(_ input: String) {
+        guard let name = presetName(input) else { return }
+        presets[name] = plan
+    }
+
+    func removePreset(_ name: String) { presets[name] = nil }
 
     private func save<Value: Encodable>(_ value: Value, _ key: String) {
         guard let defaults, let data = try? JSONEncoder().encode(value) else { return }

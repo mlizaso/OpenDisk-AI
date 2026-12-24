@@ -6,6 +6,15 @@ enum AIDuplicates {
     struct Group: Identifiable, Hashable, Sendable {
         let items: [AIItem]
         var id: String { items[0].id }
+        var newest: AIItem {
+            items.max { $0.modified == $1.modified ? $0.id > $1.id : $0.modified < $1.modified } ?? items[0]
+        }
+    }
+
+    enum Progress: Sendable, Equatable {
+        case inspecting(Int, total: Int)
+        case comparing(Int, total: Int)
+        case rechecking
     }
 
     // Only content-verified groups reach this policy. It lives for the current
@@ -17,6 +26,8 @@ enum AIDuplicates {
             groups.formUnion(result.groups)
         }
 
+        func contains(_ group: Group) -> Bool { groups.contains(group) }
+
         func preserveOne(in proposed: inout [String: AIItem], previous: [String: AIItem]) {
             for group in groups where group.items.allSatisfy({ proposed[$0.id] != nil }) {
                 // Prefer a previously unchecked file when a bulk selection
@@ -26,14 +37,17 @@ enum AIDuplicates {
             }
         }
 
-        func protectedIDs(in selection: [String: AIItem]) -> Set<String> {
-            guard !selection.isEmpty else { return [] }
-            var protected = Set<String>()
+        func limits(in selection: [String: AIItem]) -> SelectionLimits {
+            var result = SelectionLimits()
             for group in groups {
-                let remaining = group.items.lazy.filter { selection[$0.id] == nil }.prefix(2)
-                if remaining.count == 1, let copy = remaining.first { protected.insert(copy.id) }
+                let remaining = group.items.compactMap { selection[$0.id] == nil ? $0.id : nil }
+                if remaining.count == 1 {
+                    result.protectedIDs.insert(remaining[0])
+                } else if !remaining.isEmpty {
+                    result.choices.append(remaining)
+                }
             }
-            return protected
+            return result
         }
 
         func checks(removing reviewed: [AIItem]) -> [String: [SurvivorCheck]] {
@@ -46,6 +60,33 @@ enum AIDuplicates {
                 }
             }
             return checks
+        }
+    }
+
+    // Any one unchecked copy may be selected by itself. Bulk actions need
+    // to reserve a survivor only if they would select every remaining copy.
+    struct SelectionLimits: Equatable, Sendable {
+        fileprivate(set) var protectedIDs = Set<String>()
+        fileprivate var choices = [[String]]()
+
+        func reservations(for available: [AIGroup.ID: [AIItem]]) -> (group: Set<String>, total: Set<String>) {
+            guard !choices.isEmpty else { return ([], []) }
+            var sources = [String: AIGroup.ID]()
+            for (source, items) in available {
+                for item in items { sources[item.id] = source }
+            }
+            var group = Set<String>(), total = Set<String>()
+            for remaining in choices {
+                guard let first = remaining.first, let source = sources[first] else { continue }
+                // Use the same order and first unchecked survivor as preserveOne.
+                if remaining.allSatisfy({ sources[$0] == source && !group.contains($0) }) {
+                    group.insert(first)
+                }
+                if remaining.allSatisfy({ sources[$0] != nil && !total.contains($0) }) {
+                    total.insert(first)
+                }
+            }
+            return (group, total)
         }
     }
 
@@ -76,7 +117,10 @@ enum AIDuplicates {
 
     private static func groups(_ values: some Sequence<[AIItem]>) -> [Group] {
         values.filter { $0.count > 1 }.map { Group(items: $0.sorted { $0.id < $1.id }) }
-            .sorted { $0.items[0].bytes > $1.items[0].bytes }
+            .sorted { lhs, rhs in
+                let a = lhs.items[0].bytes, b = rhs.items[0].bytes
+                return a == b ? lhs.id < rhs.id : a > b
+            }
     }
 
     struct Result: Sendable {
@@ -113,13 +157,18 @@ enum AIDuplicates {
 
     // Only called by the explicit file comparison button. Never inspect folders,
     // protected stores or container contents. Hash only repeated logical sizes.
-    static func verify(_ items: [AIItem], keep: AIKeepRules) async throws -> Result {
+    static func verify(_ items: [AIItem], keep: AIKeepRules, includeSessions: Bool = true,
+                       progress: (@MainActor @Sendable (Progress) -> Void)? = nil) async throws -> Result {
+        let protections = AIKeepRules.Index(keep)
         var sizes: [off_t: [(AIItem, stat)]] = [:]
         var seen: Set<MacAIService.Entry.Identity> = []
         var checked = 0, skipped = 0
-        for item in items where item.target == .mac {
+        let local = items.filter { $0.target == .mac }
+        for (index, item) in local.enumerated() {
             try Task.checkCancellation()
-            guard !keep.protects(item), let entry = currentFile(item),
+            if index.isMultiple(of: 128) { await progress?(.inspecting(index, total: local.count)) }
+            guard (includeSessions || item.kind != .sessions),
+                  !protections.protects(item), let entry = currentFile(item),
                   seen.insert(entry.identity).inserted else {
                 skipped += 1
                 continue
@@ -127,15 +176,23 @@ enum AIDuplicates {
             sizes[entry.info.st_size, default: []].append((item, entry.info))
         }
         var matches: [Data: [AIItem]] = [:]
+        let total = sizes.values.reduce(0) { $0 + ($1.count > 1 ? $1.count : 0) }
+        var processed = 0
         for entries in sizes.values where entries.count > 1 {
             for (item, info) in entries {
                 try Task.checkCancellation()
+                if processed.isMultiple(of: 32) || info.st_size >= 16 * 1024 * 1024 {
+                    await progress?(.comparing(processed, total: total))
+                }
                 if let digest = try digest(item.path, info) {
                     matches[digest, default: []].append(item)
                     checked += 1
                 } else { skipped += 1 }
+                processed += 1
             }
         }
+        try Task.checkCancellation()
+        await progress?(.rechecking)
         return try Result(groups: groups(matches.values), checked: checked, skipped: skipped).revalidated()
     }
 

@@ -16,10 +16,62 @@ trap cleanup EXIT
 swiftc -parse-as-library OpenDisk/Models/AIInventory.swift OpenDisk/Services/DockerAIService.swift \
     IntegrationTests/DockerScan.swift -o "$work/check"
 container=$(docker --host "$host" run --pull=never --rm -d --network none \
-    --tmpfs /workspaces/team/mounted ubuntu:22.04 sleep 120)
+    --workdir /app/team --tmpfs /app/team/mounted --tmpfs /workspaces/team/mounted \
+    --tmpfs /tmp/jobs/mounted --env HF_HOME=/app --env TORCH_HOME=/opt/models/pt \
+    --env OLLAMA_MODELS=/app/team/ --env HF_HUB_CACHE=/app/team --tmpfs /app/team/models--mounted \
+    --env XDG_DATA_HOME=/opt/data ubuntu:22.04 sleep 120)
 docker --host "$host" exec "$container" /bin/sh -ec '
+    invalid=$(printf "\377")
+    results=/app/team/repo/.claude/projects/other/01234567-89ab-cdef-0123-456789abcdef/tool-results
+    editor=/root/.vscode-server/data/User/workspaceStorage/abc
+    mkdir -p "$editor/chatSessions" "$editor/GitHub.copilot-chat/transcripts" /root/.copilot/history-session-state/session
+    echo fixture > "$editor/chatSessions/chat.json"
+    echo fixture > "$editor/GitHub.copilot-chat/transcripts/log"
+    echo unrelated > "$editor/state.vscdb"
+    echo fixture > /root/.copilot/history-session-state/session/events.jsonl
     mkdir -p /workspaces/team/.repo/.codex/log /workspaces/team/mounted/.codex/log \
-        /root/.codex/log /tmp/codex/job/.cursor/rules
+        "/workspaces/team/.bad-$invalid/.codex/log" \
+        /app/team/.codex /app/team/repo/.codex/log /app/team/.hidden/.claude \
+        /app/team/blobs /app/team/manifests /app/team/models--demo/.codex/log \
+        "$results" /app/team/repo/.github /app/team/repo/.build \
+        /app/team/mounted/.codex/log /app/team/node_modules/repo/.codex/log \
+        /src/client/.claude /code/lib /app/hub /opt/models/pt/hub/checkpoints /opt/data/opencode/log \
+        /tmp/jobs/local/worktrees /tmp/jobs/local/scratch /tmp/jobs/mounted/worktrees /tmp/jobs/mounted/scratch \
+        /root/.codex/log /tmp/codex/job/.cursor/rules /root/.cache/huggingface/hub/.locks
+    echo fixture > /tmp/jobs/local/scratch/output
+    echo excluded > /tmp/jobs/mounted/scratch/output
+    echo fixture > /app/hub/models--demo
+    echo excluded > /app/token
+    echo fixture > /root/.cache/huggingface/hub/.locks/lock
+    echo fixture > /opt/models/pt/hub/checkpoints/model.pt
+    echo fixture > /opt/data/opencode/log/run
+    echo excluded > /opt/data/opencode/auth.json
+    echo fixture > /app/team/.codex/history.jsonl
+    echo fixture > /app/team/blobs/weights
+    echo fixture > /app/team/manifests/model
+    echo fixture > /app/team/models--demo/.codex/log/inside
+    echo excluded > /app/team/models--mounted/weights
+    echo unrelated > /app/team/models--file
+    echo fixture > /app/team/repo/.codex/log/run
+    echo weights > /app/team/repo/standalone.gguf
+    echo weights > /app/team/repo/weights.SAFETENSORS
+    echo unrelated > /app/team/repo/manifest.safetensors.json
+    echo excluded > /app/team/mounted/ignored.safetensors
+    ln -s /app/team/repo/standalone.gguf /app/team/repo/linked.gguf
+    echo included-in-store > /app/team/models--demo/shard.safetensors
+    echo fixture > /app/team/repo/.github/copilot-instructions.md
+    echo fixture > /app/team/repo/Package.swift
+    echo fixture > /app/team/repo/.build/build.db
+    echo fixture > "$results/output.jsonl"
+    echo fixture > "$results/output.txt"
+    echo fixture > /app/team/.hidden/.claude/history.jsonl
+    echo excluded > /app/team/mounted/.codex/log/run
+    echo excluded > /app/team/node_modules/repo/.codex/log/run
+    echo excluded > /app/team/node_modules/repo/hidden.gguf
+    echo fixture > /src/client/.claude/history.jsonl
+    echo fixture > /code/lib/.aider.chat.history.md
+    ln -s /src /app/team/alias
+    echo unsupported > "/workspaces/team/.bad-$invalid/.codex/log/example"
     echo fixture > /workspaces/team/.repo/.codex/log/example
     echo excluded > /workspaces/team/mounted/.codex/log/example
     echo instruction > /tmp/codex/job/.cursor/rules/team.mdc

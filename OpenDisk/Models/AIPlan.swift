@@ -45,15 +45,75 @@ struct AIPlan: Codable, Equatable, Sendable {
 }
 
 struct AIKeepRules: Codable, Equatable, Sendable {
+    // A failed read is different from a first launch. Never persist the fallback
+    // or treat the affected files as eligible while saved rules cannot be read.
+    private enum CodingKeys: CodingKey { case projects, locations, scratchPaths }
+    private(set) var isUnreadable = false
+    static let unreadable = Self(isUnreadable: true)
+
+    // Linux permits different names with canonically equivalent Unicode.
+    // Keep the saved path as a string and use its bytes only for matching.
+    private enum PathKey: Hashable, Sendable {
+        case mac(String)
+        case container(Data)
+
+        init(_ path: String, target: String) {
+            self = target == AITarget.mac.id ? .mac(path) : .container(Data(path.utf8))
+        }
+
+        // Compare complete components, including the root slash. Reuse the
+        // container bytes for each prefix without resolving the path on disk.
+        func containsPrefix(where matches: (Self) -> Bool) -> Bool {
+            switch self {
+            case .mac(let path):
+                let bytes = path.utf8
+                for slash in bytes.indices where bytes[slash] == UInt8(ascii: "/") {
+                    if matches(.mac(String(decoding: bytes[...slash], as: UTF8.self))) { return true }
+                }
+            case .container(let bytes):
+                for slash in bytes.indices where bytes[slash] == UInt8(ascii: "/") {
+                    if matches(.container(bytes[...slash])) { return true }
+                }
+            }
+            return false
+        }
+    }
+
     struct Location: Codable, Hashable, Identifiable {
         let targetID: String
         let name: String
         let path: String
-        var id: String { targetID + ":" + path }
+        private var key: PathKey { PathKey(path, target: targetID) }
+        var id: String {
+            switch key {
+            case .mac(let path): targetID + ":" + path
+            case .container(let bytes): targetID + ":" + bytes.base64EncodedString()
+            }
+        }
+
+        // A Docker rename changes the display label, not the protected
+        // location. Keep a single removable rule for each target and path.
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.targetID == rhs.targetID && lhs.key == rhs.key
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(targetID)
+            hasher.combine(key)
+        }
+
+        var valid: Bool {
+            !targetID.isEmpty && path.hasPrefix("/") && !path.utf8.contains(0)
+                && !path.split(separator: "/").contains { $0 == "." || $0 == ".." }
+        }
         init(_ item: AIItem) {
-            targetID = item.target.id
-            name = item.target.name
-            path = item.path
+            self.init(target: item.target, path: item.path)
+        }
+
+        init(target: AITarget, path: String) {
+            targetID = target.id
+            name = target.name
+            self.path = path
         }
     }
 
@@ -66,6 +126,11 @@ struct AIKeepRules: Codable, Equatable, Sendable {
     // Older saved rules contain only projects and locations.
     private(set) var scratchPaths: [String: Set<Location>]?
 
+    var valid: Bool {
+        !isUnreadable && locations.allSatisfy(\.valid) &&
+            (scratchPaths?.values.allSatisfy { $0.allSatisfy(\.valid) } ?? true)
+    }
+
     mutating func rememberScratch(in items: [AIItem]) {
         guard !projects.isEmpty else { return }
         for item in items where item.kind == .scratch {
@@ -76,25 +141,59 @@ struct AIKeepRules: Codable, Equatable, Sendable {
         }
     }
 
-    func protects(_ item: AIItem) -> Bool {
-        if !projects.isEmpty, let project = item.projectName, projects.contains(project) { return true }
-        guard !locations.isEmpty || scratchPaths?.isEmpty == false else { return false }
-        // A larger item may subsume a previously listed path after a scan rule changes.
-        func normalized(_ path: String) -> String {
-            guard item.target == .mac else { return path }
-            let lower = path.lowercased()
-            return lower.hasPrefix("/tmp/") || lower.hasPrefix("/var/") ? "/private" + lower : lower
+    // Build once per edit, rather than comparing every scan row with every
+    // remembered scratch path. A larger item may itself contain a kept file.
+    struct Index: Equatable, Sendable {
+        private struct Paths: Equatable, Sendable {
+            var kept = Set<PathKey>()
+            var parents = Set<PathKey>()
         }
-        let candidate = normalized(item.path)
-        func overlaps(_ location: Location) -> Bool {
-            guard location.targetID == item.target.id else { return false }
-            let kept = normalized(location.path)
-            return candidate == kept || candidate.hasPrefix(kept + "/") || kept.hasPrefix(candidate + "/")
+        private var paths = [String: Paths]()
+        private let projects: Set<String>
+        private let isUnreadable: Bool
+
+        init(_ rules: AIKeepRules) {
+            projects = rules.projects
+            isUnreadable = rules.isUnreadable
+            for location in rules.locations { add(location) }
+            if let scratch = rules.scratchPaths {
+                for locations in scratch.values {
+                    for location in locations { add(location) }
+                }
+            }
         }
-        return locations.contains(where: overlaps) || scratchPaths?.values.contains {
-            $0.contains(where: overlaps)
-        } == true
+
+        private static func normalized(_ path: String, target: String) -> String {
+            guard target == AITarget.mac.id else { return path }
+            let data = "/system/volumes/data"
+            var lower = path.lowercased()
+            if lower == data { return "/" }
+            if lower.hasPrefix(data + "/") { lower.removeFirst(data.count) }
+            return MacAIService.physicalPath(lower)
+        }
+
+        private mutating func add(_ location: Location) {
+            let id = location.targetID
+            let path = Self.normalized(location.path, target: id).directoryPrefix
+            let key = PathKey(path, target: id)
+            guard paths[id, default: Paths()].kept.insert(key).inserted else { return }
+            _ = key.containsPrefix { prefix in
+                if prefix != key { paths[id, default: Paths()].parents.insert(prefix) }
+                return false
+            }
+        }
+
+        func protects(_ item: AIItem) -> Bool {
+            if isUnreadable { return true }
+            if !projects.isEmpty, let name = item.projectName, projects.contains(name) { return true }
+            guard let location = paths[item.target.id] else { return false }
+            let path = Self.normalized(item.path, target: item.target.id).directoryPrefix
+            let key = PathKey(path, target: item.target.id)
+            return location.parents.contains(key) || key.containsPrefix(where: location.kept.contains)
+        }
     }
+
+    func protects(_ item: AIItem) -> Bool { Index(self).protects(item) }
 }
 
 extension AIItem {

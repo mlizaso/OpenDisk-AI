@@ -8,14 +8,17 @@ struct AIItemList: View {
     @FocusState private var searching: Bool
 
     var body: some View {
+        @Bindable var preferences = workspace.preferences
         let groups = results?.groups ?? []
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("Results").font(.system(size: 17, weight: .semibold))
-                if let project = workspace.projectFilter {
-                    Button { workspace.projectFilter = nil } label: {
-                        Label(project, systemImage: "xmark.circle").lineLimit(1).truncationMode(.middle)
-                    }.buttonStyle(.link)
+                if let focus = workspace.focus {
+                    Button { workspace.focus = nil } label: {
+                        Label(focus.title, systemImage: "xmark.circle").lineLimit(1).truncationMode(.middle)
+                    }
+                    .buttonStyle(.link)
+                    .help("Clear \(focus.title) and resume saved filters")
                 }
                 if let filter = workspace.category {
                     Button {
@@ -32,16 +35,30 @@ struct AIItemList: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
-                Button {
-                    planning.toggle()
+                Menu {
+                    Picker("Sort results", selection: $preferences.sort) {
+                        ForEach(AIResultSort.allCases, id: \.self) { sort in Text(sort.rawValue).tag(sort) }
+                    }
                 } label: {
-                    Label(workspace.preferences.plan == AIPlan() ? "Filters" :
-                            workspace.preferences.plan.profile.rawValue, systemImage: "line.3.horizontal.decrease.circle")
-                        .lineLimit(1)
+                    Label("Sort results", systemImage: "arrow.up.arrow.down")
                 }
-                .popover(isPresented: $planning) {
-                    let saved = workspace.preferences.plan.tool.map { [$0] } ?? []
-                    AIPlanner(preferences: workspace.preferences, tools: Set(workspace.allItems.map(\.tool) + saved).sorted())
+                .labelStyle(.iconOnly)
+                .fixedSize()
+                .help("Sort sources and their items · \(workspace.preferences.sort.rawValue)")
+                if workspace.focus == nil {
+                    Button {
+                        planning.toggle()
+                    } label: {
+                        Label(preferences.plan == AIPlan() ? "Filters" :
+                                preferences.plan.profile.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                            .lineLimit(1)
+                    }
+                    .popover(isPresented: $planning) {
+                        AIPlanner(preferences: preferences, tools: Set(workspace.allItems.map(\.tool)).sorted())
+                    }
+                } else if preferences.plan != AIPlan() {
+                    Button("Resume filters") { workspace.focus = nil }
+                        .help("Saved filters are paused while inspecting these items.")
                 }
                 HStack(spacing: 7) {
                     Button("Search items", systemImage: "magnifyingglass") { searching = true }
@@ -67,11 +84,11 @@ struct AIItemList: View {
             } else if groups.isEmpty {
                 VStack {
                     Text("No items match these filters.")
-                    Button("Clear filters") {
-                        workspace.preferences.plan = AIPlan()
+                    Button(workspace.focus == nil ? "Clear filters" : "Leave focused results") {
+                        if workspace.focus == nil { preferences.plan = AIPlan() }
                         workspace.search = ""
                         workspace.category = nil
-                        workspace.projectFilter = nil
+                        workspace.focus = nil
                     }
                 }.frame(maxHeight: .infinity)
             } else {
@@ -228,11 +245,13 @@ struct AIItemList: View {
         .contextMenu {
             Button("Always keep this path") {
                 workspace.updateKeep { _ = $0.locations.insert(.init(item)) }
-            }.disabled(workspace.busy || workspace.preferences.keep.protects(item))
+            }.disabled(workspace.busy || workspace.preferences.keep.isUnreadable ||
+                       workspace.preferences.keep.locations.contains(.init(item)))
             if let project = item.projectName {
                 Button("Always keep project “\(project)”") {
                     workspace.updateKeep { _ = $0.projects.insert(project) }
-                }.disabled(workspace.busy || workspace.preferences.keep.projects.contains(project))
+                }.disabled(workspace.busy || workspace.preferences.keep.isUnreadable ||
+                           workspace.preferences.keep.projects.contains(project))
             }
             Button("Copy path") {
                 NSPasteboard.general.clearContents()

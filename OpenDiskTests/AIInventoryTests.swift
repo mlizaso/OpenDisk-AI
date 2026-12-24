@@ -4,6 +4,37 @@ import Testing
 
 @Suite("AI inventory")
 struct AIInventoryTests {
+    @Test("Editor discovery requires a known root, one workspace ID and a dedicated chat folder")
+    func editorLocations() throws {
+        for storage in [AIRule.macEditorStorage, AIRule.linuxEditorStorage] {
+            for editor in storage {
+                let root = "/home/person/" + editor.relativePath
+                let sessions = try #require(AIRule.editorChatRule(at: root + "/id/chatSessions", storage: storage))
+                #expect(sessions.kind == .sessions && sessions.tool == editor.tool && sessions.reviewOnly)
+                let logs = try #require(AIRule.editorChatRule(at: root + "/id/GitHub.copilot-chat/debug-logs", storage: storage))
+                #expect(logs.kind == .logs && logs.tool == "GitHub Copilot" && logs.reviewOnly)
+                for path in ["/chatSessions", "/id/current/chatSessions", "/id/github.other/debug-logs",
+                             "/id/transcripts", "/id/storage.json", "/id/GitHub.copilot-chat/globalState"] {
+                    #expect(AIRule.editorChatRule(at: root + path, storage: storage) == nil)
+                }
+            }
+        }
+    }
+
+    @Test("Standalone weights require a complete model filename and are always inventory-only")
+    func standaloneModels() throws {
+        for name in ["model.gguf", "Résumé.GgUf", "weights-0002.SAFETENSORS", "模型.safetensors"] {
+            let rule = try #require(AIRule.standaloneModel(named: name))
+            #expect(rule.tool == "Standalone models")
+            #expect(rule.kind == .models && rule.layout == .file && rule.reviewOnly)
+            #expect(rule.relativePath == name)
+        }
+        for name in ["", ".gguf", ".safetensors", "filegguf", "file\u{e}gguf", "file.gguf.part",
+                     "model.safetensors.index.json", "file.bin", "file.pt", "/folder/a.gguf", "a\0b.gguf"] {
+            #expect(AIRule.standaloneModel(named: name) == nil)
+        }
+    }
+
     @Test func rulesHaveDistinctScopedRoots() {
         for rules in [AIRule.homeRules + AIRule.macRules, AIRule.temporaryRules] {
             let paths = rules.map(\.relativePath)

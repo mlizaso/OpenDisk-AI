@@ -24,21 +24,27 @@ struct AIGroup: Identifiable, Sendable {
     let items: [AIItem]
     let bytes: Int64
 
-    static func make(from items: [AIItem], query: String, kind: AIKind?, allocation: AIAllocation? = nil) -> [Self] {
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = items.filter { item in
-            (kind == nil || item.kind == kind) &&
-            (search.isEmpty || [item.tool, item.target.name, item.path, item.kind.title, item.projectName ?? ""].contains {
-                $0.localizedCaseInsensitiveContains(search)
-            })
+    static func make(from items: [AIItem], query: String, kind: AIKind?, allocation: AIAllocation? = nil,
+                     sort: AIResultSort = .largest) -> [Self] {
+        var search = AIItemSearch(query)
+        let filtered = search.term.isEmpty && kind == nil ? items : items.filter { item in
+            (kind == nil || item.kind == kind) && search.matches(item)
         }
         let groups = Dictionary(grouping: filtered) { ID(target: $0.target, tool: $0.tool, kind: $0.kind) }
         let sizes = allocation ?? AIAllocation(filtered)
-        return groups.map { key, values in
-            AIGroup(id: key, items: values.sorted {
-                $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes
-            }, bytes: sizes.total(values))
-        }.sorted { $0.bytes == $1.bytes ? $0.id.tool < $1.id.tool : $0.bytes > $1.bytes }
+        var result = [AIGroup]()
+        for (key, values) in groups {
+            guard !Task.isCancelled else { return [] }
+            var comparisons = 0
+            let ordered = try? values.sorted { lhs, rhs in
+                comparisons += 1
+                if comparisons.isMultiple(of: 4096) { try Task.checkCancellation() }
+                return sort.precedes(lhs, rhs)
+            }
+            guard let ordered else { return [] }
+            result.append(AIGroup(id: key, items: ordered, bytes: sizes.total(values)))
+        }
+        return result.sorted(by: sort.precedes)
     }
 }
 
@@ -61,11 +67,6 @@ extension AIKind {
     }
 }
 
-struct AIReceipt {
-    let item: AIItem
-    let failure: String?
-}
-
 @MainActor
 @Observable
 final class AIWorkspace {
@@ -83,9 +84,14 @@ final class AIWorkspace {
 
     private(set) var targets: [AITarget] = [.mac]
     private(set) var reports: [AITarget: AIReport] = [:]
+    @ObservationIgnored private var completedTargets = Set<AITarget>()
     private(set) var dockerError: String?
     private(set) var discovering = false
     private(set) var discovered = false
+    private(set) var scannedWithDocker: Bool?
+    private(set) var refreshingDocker = false
+    private(set) var checkedDockerAt: Date?
+    @ObservationIgnored private var passID = 0
     private(set) var retrying: AITarget?
     private(set) var checkedAt: [AITarget: Date] = [:]
     private(set) var scanRoots: [String] = []
@@ -94,24 +100,43 @@ final class AIWorkspace {
     @ObservationIgnored private var indexed: [String: AIItem] = [:]
     private(set) var lastScan: Date?
     private(set) var cancelled = false
+    @ObservationIgnored private var fullScanPending = false
     @ObservationIgnored private var duplicates = AIDuplicates.Safeguards()
-    private(set) var protectedDuplicateIDs = Set<String>()
+    private(set) var duplicateLimits = AIDuplicates.SelectionLimits()
+    var protectedDuplicateIDs: Set<String> { duplicateLimits.protectedIDs }
+    private(set) var selectionBytes: Int64 = 0
     private(set) var selection: [String: AIItem] = [:] {
-        didSet { protectedDuplicateIDs = duplicates.protectedIDs(in: selection) }
+        didSet {
+            duplicateLimits = duplicates.limits(in: selection)
+            selectionBytes = Array(selection.values).totalBytes
+        }
     }
     private(set) var receipts: [AIReceipt] = []
     private(set) var removalCount = 0
+    private(set) var stoppingCleanup = false
     private(set) var scanning = false
     private(set) var deepScan = false
     private(set) var foldersChecked = 0
     private var task: Task<Void, Never>?
-    var scope = AIScope.all
-    var projectFilter: String?
+    var scope = AIScope.all {
+        didSet {
+            if oldValue != scope, case .location = focus { focus = nil }
+        }
+    }
+    var focus: AIResultFocus?
     var panel: AIPanel?
     var search = ""
     var category: AIKind?
 
+    func inspect(_ focus: AIResultFocus, in scope: AIScope = .all) {
+        self.scope = scope
+        category = nil
+        search = ""
+        self.focus = focus
+    }
+
     var dockerStatus: String {
+        if !(scannedWithDocker ?? preferences.includeDocker) { return "Docker excluded" }
         if discovering { return "Finding containers…" }
         if dockerError != nil { return "Docker unavailable" }
         if !discovered { return "Docker not checked" }
@@ -121,8 +146,13 @@ final class AIWorkspace {
 
     var busy: Bool { scanning || removalCount > 0 }
     var allItems: [AIItem] { targets.flatMap { reports[$0]?.items ?? [] } }
+    var visibleCount: Int {
+        targets.reduce(0) { $0 + (scope.includes($1) ? reports[$1]?.items.count ?? 0 : 0) }
+    }
     var visibleItems: [AIItem] {
-        targets.filter(scope.includes).flatMap { reports[$0]?.items ?? [] }
+        if case .target(let target) = scope { return reports[target]?.items ?? [] }
+        if targets.count == 1 { return scope.includes(.mac) ? reports[.mac]?.items ?? [] : [] }
+        return targets.filter(scope.includes).flatMap { reports[$0]?.items ?? [] }
     }
     var visibleWarning: String? {
         if scope == .all { return notices.first }
@@ -136,18 +166,32 @@ final class AIWorkspace {
         for target in targets {
             result += reports[target]?.warnings.map { target.name + " • " + $0 } ?? []
         }
-        if cancelled { result.insert("Scan stopped. Results cover only completed locations.", at: 0) }
+        if cancelled { result.insert("Scan stopped. Partial results are read-only.", at: 0) }
         return result
     }
 
+    var shareReport: AIShareReport {
+        // Describe the inventory on screen, even if settings have since changed.
+        let discovery: AIShareReport.DockerDiscovery
+        if scannedWithDocker == false { discovery = .excluded }
+        else if discovered { discovery = .listed }
+        else if dockerError != nil { discovery = .unavailable }
+        else { discovery = .notChecked }
+        return AIShareReport(reports: Array(reports.values),
+                             incomplete: busy || cancelled || reports.count != targets.count,
+                             deep: deepScan, dockerDiscovery: discovery)
+    }
+
     func protection(_ item: AIItem, at now: Date = .now) -> String? {
-        if preferences.keep.protects(item) { return "Always keep" }
+        if preferences.keep.isUnreadable { return "Check Always keep settings" }
+        if preferences.keepIndex.protects(item) { return "Always keep" }
         if protectedDuplicateIDs.contains(item.id) { return "Keep one verified copy" }
         return item.blockedReason(at: now)
     }
 
     func registerVerified(_ result: AIDuplicates.Result) -> Bool {
         guard !busy, result.groups.allSatisfy({ group in
+            group.items.count > 1 &&
             group.items.allSatisfy { indexed[$0.id] == $0 }
         }) else { return false }
         duplicates.register(result)
@@ -157,15 +201,39 @@ final class AIWorkspace {
         return true
     }
 
+    func selectOlderCopies(in group: AIDuplicates.Group) {
+        guard !busy, duplicates.contains(group) else { return }
+        let newest = group.newest
+        // First release any old choice of survivor. Other duplicate groups
+        // and all normal protections still apply to the resulting selection.
+        select(group.items, enabled: false)
+        select(group.items.filter { $0.id != newest.id }, enabled: true)
+    }
+
     func updateKeep(_ edit: (inout AIKeepRules) -> Void) {
-        guard !busy else { return }
+        guard !busy, !preferences.keep.isUnreadable else { return }
         var rules = preferences.keep
         edit(&rules)
         if !rules.projects.isSubset(of: preferences.keep.projects) {
             rules.rememberScratch(in: allItems)
         }
         preferences.setKeep(rules)
-        selection = selection.filter { !rules.protects($0.value) }
+        selection = selection.filter { !preferences.keepIndex.protects($0.value) }
+    }
+
+    func keepMacLocations(_ urls: [URL]) {
+        updateKeep { rules in
+            for url in urls where url.isFileURL {
+                let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+                rules.locations.insert(.init(target: .mac, path: path))
+            }
+        }
+    }
+
+    func resetUnreadableKeepRules() {
+        guard !busy, preferences.keep.isUnreadable else { return }
+        clear()
+        preferences.setKeep(AIKeepRules())
     }
 
     func select(_ items: [AIItem], enabled: Bool) {
@@ -180,12 +248,27 @@ final class AIWorkspace {
 
     func clear() { selection.removeAll() }
 
+    // Match paths in the current inventory. The new contents may differ from
+    // the old receipt, so returning to these results must never reselect them.
+    func unfinishedIDs(in shown: [AIReceipt]) -> Set<String> {
+        guard !busy else { return [] }
+        return Set(shown.compactMap { receipt in
+            let id = receipt.item.id
+            return receipt.outcome != .completed && indexed[id] != nil ? id : nil
+        })
+    }
+
     func cleanSubset(_ reviewed: [AIItem], from original: [AIItem]) {
         guard !busy, !reviewed.isEmpty, original == chosen else { return }
         let included = Set(reviewed.map(\.id))
         guard original.filter({ included.contains($0.id) }) == reviewed else { return }
         selection = selection.filter { included.contains($0.key) }
         clean(reviewed)
+    }
+
+    func scanOnFirstAppearance() {
+        guard preferences.scanOnLaunch, lastScan == nil, !cancelled else { return }
+        start()
     }
 
     func start(deep: Bool = false) {
@@ -200,20 +283,77 @@ final class AIWorkspace {
         if scanning { task?.cancel() }
     }
 
+    var canRefreshDocker: Bool {
+        !busy && preferences.includeDocker && completedTargets.contains(.mac)
+            && !selection.values.contains { $0.target != .mac }
+    }
+
+    // Re-list running containers after Docker starts or the user changes
+    // projects. Leave the potentially expensive Mac pass and its review intact.
+    func refreshDocker() {
+        guard canRefreshDocker else { return }
+        scanning = true
+        refreshingDocker = true
+        task = Task { await scan(dockerOnly: true) }
+    }
+
+    func stopCleanup() {
+        // Don't interrupt an in-flight move or container command. Its receipt
+        // must describe what actually happened, and the refresh must still run.
+        if removalCount > 0 { stoppingCleanup = true }
+    }
+
+    func canRetry(_ target: AITarget) -> Bool {
+        guard !busy, targets.contains(target) else { return false }
+        if target == .mac {
+            // A new Mac inventory invalidates verified duplicate groups. Preserve
+            // pending Mac choices until the user explicitly reviews or clears them.
+            return (lastScan != nil || cancelled) && !selection.values.contains { $0.target == .mac }
+        }
+        return preferences.includeDocker
+    }
+
     func retry(_ target: AITarget) {
-        guard !busy, target != .mac, targets.contains(target) else { return }
+        guard canRetry(target) else { return }
         retrying = target
         scanning = true
+        let roots = preferences.roots
         task = Task {
-            let result = await docker.scan(target, deep: deepScan)
+            let result: AIReport
+            if target == .mac {
+                result = await mac.scan(deep: deepScan, additionalRoots: roots)
+            } else {
+                result = await docker.scan(target, deep: deepScan)
+            }
             if !Task.isCancelled {
-                let previouslyChosen = selection.values.filter { $0.target == target }
+                if target == .mac {
+                    scanRoots = roots
+                    duplicates = AIDuplicates.Safeguards()
+                    duplicateLimits = AIDuplicates.SelectionLimits()
+                }
                 for item in reports[target]?.items ?? [] { indexed[item.id] = nil }
                 record(result)
-                for item in previouslyChosen where indexed[item.id] != item || protection(item) != nil {
-                    selection[item.id] = nil
+                if !selection.isEmpty {
+                    selection = selection.filter { id, item in
+                        item.target != target || (indexed[id] == item && protection(item) == nil)
+                    }
                 }
-                finishHistory([target])
+                if cancelled {
+                    // A target retry cannot replace interrupted Docker discovery.
+                    // Publish history only once the requested pass is accounted for.
+                    let listed = scannedWithDocker != true || discovered || dockerError != nil
+                    if listed && targets.allSatisfy(completedTargets.contains) {
+                        cancelled = false
+                        if fullScanPending {
+                            lastScan = .now
+                            fullScanPending = false
+                        }
+                        if discovered { checkedDockerAt = .now }
+                        finishHistory(targets)
+                    }
+                } else {
+                    finishHistory([target])
+                }
             } else {
                 finishHistory([])
             }
@@ -223,7 +363,8 @@ final class AIWorkspace {
         }
     }
 
-    private func record(_ report: AIReport) {
+    private func record(_ report: AIReport, completed: Bool = true) {
+        if completed { completedTargets.insert(report.target) }
         var rules = preferences.keep
         rules.rememberScratch(in: report.items)
         if rules != preferences.keep { preferences.setKeep(rules) }
@@ -235,7 +376,8 @@ final class AIWorkspace {
 
     func historyKey(_ target: AITarget) -> String {
         let excluded = reports[target]?.coverage.compactMap { $0.state == .excluded ? $0.path : nil } ?? []
-        return AIHistory.key(for: target, deep: deepScan, roots: scanRoots, excluded: excluded)
+        return AIHistory.key(for: target, deep: deepScan, roots: scanRoots, excluded: excluded,
+                             overrides: mac.historyOverrides)
     }
 
     private func finishHistory(_ completed: [AITarget]) {
@@ -245,8 +387,10 @@ final class AIWorkspace {
         history.prune()
         var growth: Int64 = 0
         for target in completed {
-            guard let report = reports[target], let time = checkedAt[target],
-                  let delta = history.record(report, key: historyKey(target), time: time) else { continue }
+            guard let report = reports[target], let time = checkedAt[target] else { continue }
+            let key = historyKey(target)
+            guard history.comparison(key: key, days: 0)?.current.time != time,
+                  let delta = history.record(report, key: key, time: time) else { continue }
             if delta > 0 { growth += min(Int64.max - growth, delta) }
         }
         preferences.history = history
@@ -257,54 +401,95 @@ final class AIWorkspace {
         }
     }
 
-    private func scan() async {
+    private func scan(dockerOnly: Bool = false) async {
+        // A stopped Docker refresh leaves the previous Mac pass intact.
+        // Only a full pass or its recovery can advance the full-scan clock.
+        if !dockerOnly { fullScanPending = true }
+        passID &+= 1
+        let pass = passID
         defer {
             scanning = false
             discovering = false
+            refreshingDocker = false
             cancelled = Task.isCancelled
             if !cancelled {
-                lastScan = .now
-                finishHistory(targets)
+                let full = fullScanPending
+                fullScanPending = false
+                if full { lastScan = .now }
+                if discovered { checkedDockerAt = .now }
+                finishHistory(full ? targets : Array(targets.dropFirst()))
             } else {
                 finishHistory([])
             }
-            if case .target(let target) = scope, !targets.contains(target) { scope = .all }
+            if case .target(let target) = scope, !targets.contains(target) {
+                scope = dockerOnly ? .containers : .all
+            }
             task = nil
         }
-        reports = [:]
-        duplicates = AIDuplicates.Safeguards()
-        checkedAt = [:]
-        indexed.removeAll(keepingCapacity: true)
+        if dockerOnly {
+            for target in targets where target != .mac {
+                for item in reports.removeValue(forKey: target)?.items ?? [] { indexed[item.id] = nil }
+                checkedAt[target] = nil
+            }
+            completedTargets = [.mac]
+        } else {
+            reports = [:]
+            completedTargets.removeAll(keepingCapacity: true)
+            duplicates = AIDuplicates.Safeguards()
+            duplicateLimits = AIDuplicates.SelectionLimits()
+            checkedAt = [:]
+            indexed.removeAll(keepingCapacity: true)
+            scanRoots = preferences.roots
+            foldersChecked = 0
+        }
         revision += 1
         discovered = false
-        foldersChecked = 0
+        checkedDockerAt = nil
         targets = [.mac]
         dockerError = nil
-        discovering = true
+        let includeDocker = dockerOnly || preferences.includeDocker
+        scannedWithDocker = includeDocker
+        discovering = includeDocker
         cancelled = false
         let mac = self.mac
         let docker = self.docker
         let deep = deepScan
-        let roots = preferences.roots
-        scanRoots = roots
+        let roots = scanRoots
         await withTaskGroup(of: ScanResult.self) { group in
-            group.addTask {
-                .report(await mac.scan(deep: deep, additionalRoots: roots) { count in
-                    Task { @MainActor in
-                        if self.scanning && self.deepScan && self.reports[.mac] == nil {
-                            self.foldersChecked = count
+            if !dockerOnly {
+                group.addTask {
+                    .report(await mac.scan(deep: deep, additionalRoots: roots) { count in
+                        Task { @MainActor in
+                            if self.scanning && self.passID == pass && self.deepScan && self.reports[.mac] == nil {
+                                self.foldersChecked = max(count, self.foldersChecked)
+                            }
                         }
-                    }
-                })
+                    })
+                }
             }
-            group.addTask {
-                do { return .list(try await docker.containers()) }
-                catch { return .unavailable(error.localizedDescription) }
+            if includeDocker {
+                group.addTask {
+                    do { return .list(try await docker.containers()) }
+                    catch { return .unavailable(error.localizedDescription) }
+                }
             }
             var queued = [AITarget]()
             var activeContainers = 0
             while let result = await group.next() {
-                guard !Task.isCancelled else { return }
+                if Task.isCancelled {
+                    // Drain only work already in flight. A stopped scan must not
+                    // schedule new containers or publish partial totals as history.
+                    if case .report(var partial) = result, !partial.items.isEmpty {
+                        let reason = "Scan stopped. Rescan this location before cleanup."
+                        if partial.target == .mac || AIHistory.complete(partial) {
+                            partial.warnings.insert(reason, at: 0)
+                            partial.coverage.append(AICoverage(path: partial.target.name, state: .limited, detail: reason))
+                        }
+                        partial.protectItems(reason: reason)
+                        record(partial, completed: false)
+                    }
+                    continue
+                }
                 switch result {
                 case .unavailable(let reason):
                     dockerError = reason
@@ -335,11 +520,17 @@ final class AIWorkspace {
         guard !busy, !reviewed.isEmpty, reviewed == chosen,
               reviewed.allSatisfy({ indexed[$0.id] == $0 && protection($0) == nil }) else { return }
         removalCount = reviewed.count
+        stoppingCleanup = false
+        if case .unfinished = focus { focus = nil }
         receipts = []
         let checks = duplicates.checks(removing: reviewed)
         clear()
         task = Task {
-            for item in reviewed {
+            for (index, item) in reviewed.enumerated() {
+                if stoppingCleanup {
+                    receipts.append(contentsOf: reviewed[index...].map { AIReceipt(item: $0, outcome: .skipped) })
+                    break
+                }
                 do {
                     if item.target == .mac {
                         try await mac.remove(item) {
@@ -348,11 +539,12 @@ final class AIWorkspace {
                     } else {
                         try await docker.remove(item)
                     }
-                    receipts.append(AIReceipt(item: item, failure: nil))
+                    receipts.append(AIReceipt(item: item, outcome: .completed))
                 } catch {
-                    receipts.append(AIReceipt(item: item, failure: error.localizedDescription))
+                    receipts.append(AIReceipt(item: item, outcome: .failed(error.localizedDescription)))
                 }
             }
+            stoppingCleanup = false
             removalCount = 0
             scanning = true
             await scan()

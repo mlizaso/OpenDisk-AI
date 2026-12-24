@@ -26,6 +26,27 @@ struct AIRule: Hashable, Sendable {
         layout != .files || path.hasSuffix(".jsonl")
     }
 
+    static let standaloneModelTool = "Standalone models"
+
+    // A name is a hint, never proof of contents. Keep the common rejection
+    // path cheap because a deep scan sees every filename in the directory.
+    static func standaloneModel(named name: String) -> Self? {
+        let bytes = name.utf8
+        let suffix: String
+        switch bytes.last {
+        case UInt8(ascii: "f"), UInt8(ascii: "F"): suffix = ".gguf"
+        case UInt8(ascii: "s"), UInt8(ascii: "S"): suffix = ".safetensors"
+        default: return nil
+        }
+        let length = suffix.utf8.count
+        guard bytes.count > length,
+              bytes.suffix(length).elementsEqual(suffix.utf8, by: { actual, expected in
+                  actual == expected || ((65...90).contains(actual) && actual + 32 == expected)
+              }),
+              !bytes.contains(UInt8(ascii: "/")), !bytes.contains(0) else { return nil }
+        return AIRule(standaloneModelTool, .models, name, .file, reviewOnly: true)
+    }
+
     // Only dedicated artifact locations. Never offer a tool's home, credentials or configuration.
     static let homeRules: [Self] = [
         AIRule("Codex", .sessions, ".codex/sessions", .files),
@@ -81,6 +102,7 @@ struct AIRule: Hashable, Sendable {
               AIRule(tool, .caches, ".config/\(tool)/\($0)", .directory, reviewOnly: true)
           }
       }
+      + [AIRule("GitHub Copilot", .sessions, ".copilot/history-session-state", reviewOnly: true)]
 
     // A removable workspace can contain a copy of a read-only store.
     static let protectedStoreNames = homeRules
@@ -98,6 +120,43 @@ struct AIRule: Hashable, Sendable {
         }
     }
 
+    private static let macEditors = [
+        (folder: "Code", tool: "VS Code"), (folder: "Code - Insiders", tool: "VS Code"),
+        (folder: "Cursor", tool: "Cursor"), (folder: "Windsurf", tool: "Windsurf")
+    ]
+
+    private static let serverEditorStorage: [Self] = [".vscode-server", ".vscode-server-insiders"].map {
+        AIRule("VS Code", .sessions, "\($0)/data/User/workspaceStorage", reviewOnly: true)
+    }
+
+    // Only the named chat folders under each workspace ID are AI data.
+    static let macEditorStorage: [Self] = macEditors.map { editor in
+        AIRule(editor.tool, .sessions, "Library/Application Support/\(editor.folder)/User/workspaceStorage",
+               reviewOnly: true)
+    } + serverEditorStorage
+    static let linuxEditorStorage: [Self] = ["Code", "Code - Insiders"].map {
+        AIRule("VS Code", .sessions, ".config/\($0)/User/workspaceStorage", reviewOnly: true)
+    } + serverEditorStorage
+    static let editorChatFolders = ["chatSessions", "chatEditingSessions"]
+    static let copilotChatFolders: [String: AIKind] = [
+        "transcripts": .sessions, "chat-session-resources": .sessions, "debug-logs": .logs
+    ]
+
+    static func editorChatRule(at path: String, storage: [Self]) -> Self? {
+        let name = (path as NSString).lastPathComponent
+        let copilotKind = copilotChatFolders[name]
+        guard copilotKind != nil || editorChatFolders.contains(name) else { return nil }
+        var workspace = (path as NSString).deletingLastPathComponent
+        if copilotKind != nil {
+            guard workspace.lowercased().hasSuffix("/github.copilot-chat") else { return nil }
+            workspace = (workspace as NSString).deletingLastPathComponent
+        }
+        let root = (workspace as NSString).deletingLastPathComponent
+        guard let editor = storage.first(where: { root.hasSuffix("/" + $0.relativePath) }) else { return nil }
+        return AIRule(copilotKind != nil ? "GitHub Copilot" : editor.tool, copilotKind ?? .sessions,
+                      name, .directory, reviewOnly: true)
+    }
+
     static let macRules: [Self] = [
         AIRule("ChatGPT", .caches, "Library/Caches/com.openai.chat", .directory),
         AIRule("ChatGPT", .caches, "Library/Containers/com.openai.chat/Data/Library/Caches", .directory),
@@ -108,8 +167,6 @@ struct AIRule: Hashable, Sendable {
         AIRule("Claude", .logs, "Library/Logs/Claude"),
         AIRule("Claude", .caches, "Library/Caches/com.anthropic.claudefordesktop", .directory),
         AIRule("Claude", .sessions, "Library/Application Support/Claude/claude-code-sessions", .children, reviewOnly: true),
-        AIRule("Cline", .sessions, "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"),
-        AIRule("Roo Code", .sessions, "Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks"),
         AIRule("Windsurf", .logs, "Library/Application Support/Windsurf/logs"),
         AIRule("Cursor", .logs, "Library/Application Support/Cursor/logs"),
         AIRule("Ollama", .caches, "Library/Caches/com.electron.ollama", .directory),
@@ -117,6 +174,15 @@ struct AIRule: Hashable, Sendable {
         ["Cache", "Code Cache", "GPUCache"].map {
             AIRule(tool, .caches, "Library/Application Support/\(tool)/\($0)", .directory)
         }
+    } + macEditors.flatMap { editor -> [Self] in
+        let base = "Library/Application Support/\(editor.folder)/User/globalStorage"
+        let reviewOnly = editor.folder != "Code"
+        return [
+            AIRule("Cline", .sessions, "\(base)/saoudrizwan.claude-dev/tasks", reviewOnly: reviewOnly),
+            AIRule("Roo Code", .sessions, "\(base)/rooveterinaryinc.roo-cline/tasks", reviewOnly: reviewOnly),
+            AIRule(editor.tool, .sessions, "\(base)/emptyWindowChatSessions", .directory, reviewOnly: true),
+            AIRule(editor.tool, .sessions, "\(base)/transferredChatSessions", .directory, reviewOnly: true)
+        ]
     }
 
     static let projectMarkers: Set<String> = [
@@ -222,6 +288,19 @@ struct AIReport: Hashable, Sendable {
     var items: [AIItem] = []
     var warnings: [String] = []
     var coverage: [AICoverage] = []
+
+    // Interrupted scans may still supply useful measurements. They must not
+    // supply a removal fingerprint or an eligible row from the unfinished target.
+    mutating func protectItems(reason: String) {
+        for index in items.indices {
+            let item = items[index]
+            if item.protection != nil && item.fingerprint.isEmpty { continue }
+            items[index] = AIItem(target: item.target, tool: item.tool, kind: item.kind, path: item.path,
+                                  bytes: item.bytes, modified: item.modified, fingerprint: "",
+                                  protection: item.protection ?? reason, project: item.project,
+                                  discovery: item.discovery, linkedBytes: item.linkedBytes)
+        }
+    }
 }
 
 struct AICoverage: Hashable, Sendable {

@@ -33,10 +33,17 @@ struct AIHistory: Codable, Sendable {
         try container.encode(samples, forKey: .samples)
     }
 
-    static func key(for target: AITarget, deep: Bool, roots: [String], excluded: [String] = []) -> String {
+    static func key(for target: AITarget, deep: Bool, roots: [String], excluded: [String] = [],
+                    overrides: [String] = []) -> String {
         let scope = target == .mac ? [deep ? "deep" : "quick"] + roots.sorted() : (deep ? ["deep"] : [])
-        let input = ([target.id] + scope).joined(separator: "\0")
+        // Change only when discovery coverage changes. New catalog matches
+        // can predate the upgrade and must not trigger a growth notification.
+        let input = (["inventory-v2", target.id] + scope).joined(separator: "\0")
         var bytes = Data(input.utf8)
+        if target == .mac && !overrides.isEmpty {
+            bytes.append(contentsOf: "\0overrides\0".utf8)
+            bytes.append(contentsOf: overrides.sorted().joined(separator: "\0").utf8)
+        }
         if !excluded.isEmpty {
             bytes.append(contentsOf: "\0excluded\0".utf8)
             // Linux paths may have canonically equivalent spellings with different bytes.
@@ -95,16 +102,56 @@ struct AIHistory: Codable, Sendable {
         }
     }
 
-    func comparison(key: String, days: Int) -> (current: Sample, previous: Sample?)? {
+    struct Comparison: Sendable {
+        let current: Sample
+        let previous: Sample?
+        let readings: [Sample]
+
+        var change: Int64? { previous.map { current.bytes - $0.bytes } }
+
+        func nearest(to time: Date?) -> Sample {
+            guard let time else { return current }
+            return readings.min {
+                abs($0.time.timeIntervalSince(time)) < abs($1.time.timeIntervalSince(time))
+            } ?? current
+        }
+    }
+
+    func comparison(key: String, days: Int) -> Comparison? {
         guard let readings = series[key], let current = readings.last else { return nil }
         let cutoff = current.time.addingTimeInterval(-Double(days) * 86_400)
         let previous = readings.last { $0.time < current.time && $0.time <= cutoff }
-        return (current, previous)
+        return Comparison(current: current, previous: previous, readings: readings)
     }
 }
 
 // Deliberately whitelist aggregates. Even warnings and tool names can contain user-provided strings.
 struct AIShareReport: Encodable {
+    enum Mode: String, Encodable { case quick, deep }
+    enum DockerDiscovery: String, Encodable { case excluded, listed, unavailable, notChecked }
+
+    struct Coverage: Encodable {
+        var checked = 0
+        var excluded = 0
+        var denied = 0
+        var limited = 0
+        var unavailable = 0
+
+        init(_ reports: [AIReport]) {
+            for report in reports {
+                for entry in report.coverage {
+                    switch entry.state {
+                    case .checked: checked += 1
+                    case .excluded: excluded += 1
+                    case .denied: denied += 1
+                    case .limited: limited += 1
+                    case .unavailable: unavailable += 1
+                    }
+                }
+            }
+        }
+    }
+
     struct Summary: Encodable {
         let platform: String
         let category: AIKind
@@ -113,10 +160,17 @@ struct AIShareReport: Encodable {
     }
     let complete: Bool
     let checkedTargets: Int
+    let mode: Mode
+    let dockerDiscovery: DockerDiscovery
+    let coverage: Coverage
     let summaries: [Summary]
 
-    init(reports: [AIReport], incomplete: Bool) {
-        complete = !incomplete && !reports.isEmpty && reports.allSatisfy(AIHistory.complete)
+    init(reports: [AIReport], incomplete: Bool, deep: Bool, dockerDiscovery: DockerDiscovery) {
+        mode = deep ? .deep : .quick
+        self.dockerDiscovery = dockerDiscovery
+        coverage = Coverage(reports)
+        let accountedFor = dockerDiscovery == .excluded || dockerDiscovery == .listed
+        complete = accountedFor && !incomplete && !reports.isEmpty && reports.allSatisfy(AIHistory.complete)
         checkedTargets = reports.count
         summaries = [true, false].flatMap { local -> [Summary] in
             let items = reports.filter { ($0.target == .mac) == local }.flatMap(\.items)

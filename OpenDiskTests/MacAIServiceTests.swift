@@ -36,11 +36,41 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Project instructions count only in the right folders, including during removal rechecks")
+    func nestedProjectMarkers() async throws {
+        try await withFixture { root, service in
+            try write(root, ".claude/rules/personal.md")
+            let plain = try write(root, "plain/.codex/history.jsonl")
+            try write(root, "plain/.github/README.md")
+            try write(root, "plain/Package.swift")
+            try write(root, "plain/.build/build.db")
+            let paths = ["first/.github/copilot-instructions.md", "second/.claude/rules/swift.md"]
+            for project in ["first", "second"] {
+                try write(root, "\(project)/.codex/history.jsonl")
+                try write(root, "\(project)/Package.swift")
+                try write(root, "\(project)/.build/build.db")
+            }
+            let before = await service.scan(deep: true)
+            #expect(before.items.count == 3 && before.items.allSatisfy { $0.blockedReason == nil })
+            for path in paths { try write(root, path) }
+            let after = await service.scan(deep: true)
+            #expect(after.items.count == 5)
+            #expect(after.items.filter { $0.protection == nil }.map(\.path) == [plain.path])
+            for project in ["first", "second"] {
+                let items = after.items.filter { $0.project == project }
+                #expect(Set(items.map(\.tool)) == ["Codex", "Swift build"])
+            }
+            for item in before.items where item.path != plain.path {
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+        }
+    }
+
     @Test("Every catalog root reaches the Mac inventory exactly once in both modes")
     func catalogCoverage() async throws {
         try await withFixture { root, service in
             var expected: [String: AIRule] = [:]
-            for rule in AIRule.homeRules + AIRule.macRules + AIRule.temporaryRules {
+            for rule in AIRule.homeRules + AIRule.macRules + AIRule.projectRules + AIRule.temporaryRules {
                 let suffix = switch rule.layout {
                 case .file: ""
                 case .files: "/year/session.jsonl"
@@ -60,6 +90,101 @@ struct MacAIServiceTests {
                     #expect(item.tool == rule.tool && item.kind == rule.kind)
                     #expect(item.bytes == 4096)
                     #expect((item.protection != nil) == rule.reviewOnly)
+                }
+            }
+        }
+    }
+
+    @Test("Editor workspaces report chat data without the surrounding project state or duplicate deep matches")
+    func editorChatStorage() async throws {
+        try await withFixture { root, service in
+            let support = root.appendingPathComponent("Library/Application Support")
+            let folders = [
+                "Code/User/workspaceStorage/abc/chatSessions",
+                "Code - Insiders/User/workspaceStorage/no-workspace/chatEditingSessions",
+                "Cursor/User/workspaceStorage/xyz/chatSessions",
+                "Windsurf/User/workspaceStorage/xyz/chatEditingSessions",
+                "Code/User/workspaceStorage/abc/GitHub.copilot-chat/transcripts",
+                "Code/User/workspaceStorage/def/github.copilot-chat/debug-logs",
+                "Code/User/workspaceStorage/def/github.copilot-chat/chat-session-resources",
+                "Code/User/globalStorage/emptyWindowChatSessions"
+            ]
+            var expected = try folders.map { try write(support, $0 + "/data").deletingLastPathComponent().path }
+            let server = root.appendingPathComponent(".vscode-server/data/User/workspaceStorage/abc")
+            let insiders = root.appendingPathComponent(".vscode-server-insiders/data/User/workspaceStorage/def")
+            let session = try write(server, "chatSessions/data").deletingLastPathComponent()
+            let edits = try write(insiders, "chatEditingSessions/data").deletingLastPathComponent()
+            let archived = try write(root, ".copilot/history-session-state/previous/events.jsonl").deletingLastPathComponent()
+            expected += [session.path, edits.path, archived.path]
+            try write(server, "chatEditingSessions")
+            try write(insiders, "state.vscdb")
+            try write(root, ".copilot/history-session-state-copy/other")
+            let workspace = support.appendingPathComponent("Code/User/workspaceStorage/abc")
+            try write(workspace, "state.vscdb")
+            try write(workspace, "transcripts/private")
+            try write(workspace, "other/chatSessions/unrelated")
+            try write(workspace, "GitHub.copilot-chat/settings.json")
+            try write(support, "Unrelated/User/workspaceStorage/abc/chatSessions/message")
+            let alias = workspace.appendingPathComponent("chatEditingSessions")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: workspace)
+            let nested = try write(workspace, "extension/.codex/history.jsonl")
+            let copied = try write(root, "copy/Library/Application Support/Code/User/workspaceStorage/id/chatSessions/session")
+                .deletingLastPathComponent()
+            let remote = root.appendingPathComponent("copy/.vscode-server/data/User/workspaceStorage/id")
+            let transcripts = try write(remote, "GitHub.copilot-chat/transcripts/data").deletingLastPathComponent()
+            try write(remote, "GitHub.copilot-chat/settings.json")
+            let normal = await service.scan()
+            #expect(Set(normal.items.map(\.path)) == Set(expected))
+            #expect(normal.items.totalBytes == Int64(expected.count * 4096))
+            #expect(normal.coverage.contains { $0.path == alias.path && $0.state == .excluded })
+            #expect(normal.items.allSatisfy { $0.protection != nil })
+            #expect(normal.items.first { $0.kind == .logs }?.tool == "GitHub Copilot")
+            #expect(normal.items.first { $0.path == archived.path }?.tool == "GitHub Copilot")
+            for folder in [session, edits] {
+                #expect(normal.items.first { $0.path == folder.path }?.tool == "VS Code")
+            }
+            let roots = [copied.path, workspace.path, remote.path, transcripts.path, server.path]
+            let added = await service.scan(additionalRoots: roots)
+            let deep = await service.scan(deep: true)
+            let both = await service.scan(deep: true, additionalRoots: roots)
+            for report in [added, deep, both] {
+                #expect(Set(report.items.map(\.path)) == Set(expected + [nested.path, copied.path, transcripts.path]))
+                #expect(report.items.count == expected.count + 3 && report.warnings.isEmpty)
+                #expect(report.items.first { $0.path == transcripts.path }?.tool == "GitHub Copilot")
+                for item in report.items where item.path != nested.path {
+                    #expect(item.protection != nil)
+                    await #expect(throws: (any Error).self) { try await service.remove(item) }
+                }
+            }
+        }
+    }
+
+    @Test("Claude session tool output is grouped once, separate from transcripts and personal memory")
+    func claudeToolResults() async throws {
+        try await withFixture { root, _ in
+            let id = UUID().uuidString
+            let home = root.appendingPathComponent(".claude/projects/team")
+            let custom = root.appendingPathComponent("alternate")
+            let transcript = try write(home, id + ".jsonl")
+            let results = try write(home, "\(id)/tool-results/output.txt").deletingLastPathComponent()
+            try write(results, "structured.jsonl")
+            let alternate = try write(custom, "projects/other/\(id)/tool-results/debug.txt").deletingLastPathComponent()
+            try write(home, "memory/tool-results/private.md")
+            try write(home, "not-a-session/tool-results/unrelated.txt")
+            try write(home, "\(id)/other.txt")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["CLAUDE_CONFIG_DIR": custom.path]) { _ in
+                Issue.record("Saved tool results are read-only.")
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(Set(report.items.map(\.path)) == [transcript.path, results.path, alternate.path])
+                #expect(report.items.count == 3 && report.items.totalBytes == 4 * 4096)
+                #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [transcript.path])
+                for item in report.items where item.path != transcript.path {
+                    #expect(item.tool == "Claude Code" && item.protection != nil)
+                    #expect(item.project == (item.path == results.path ? "team" : "other"))
+                    await #expect(throws: (any Error).self) { try await service.remove(item) }
                 }
             }
         }
@@ -92,6 +217,8 @@ struct MacAIServiceTests {
             let missing = String(repeating: "b", count: 64)
             try write(models, "blobs/sha256-\(shared)")
             try write(models, "blobs/sha256-\(missing)-partial-0")
+            try write(models, "blobs/sha256-\(missing)-partial-notes")
+            try write(models, "blobs/name-partial-1")
             for tag in ["latest", "small"] {
                 let config = String(repeating: tag == "latest" ? "c" : "d", count: 64)
                 try write(models, "blobs/sha256-\(config)")
@@ -201,10 +328,92 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Hugging Face shared weights are allocated once and never included in version savings")
+    func sharedHubModels() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let hub = root.appendingPathComponent(".cache/huggingface/hub")
+            let digest = String(repeating: "a", count: 64)
+            let blob = try write(hub, "blobs/aa/\(digest)")
+            try write(hub, ".locks/models--team--one/lease.lock")
+            for folder in ["blobs/aa", "blobs", ".locks/models--team--one", ".locks"] {
+                try age(hub.appendingPathComponent(folder))
+            }
+            for repo in ["one", "two"] {
+                let model = hub.appendingPathComponent("models--team--\(repo)")
+                try fm.createDirectory(at: model.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+                try fm.createSymbolicLink(atPath: model.path + "/blobs/etag",
+                                          withDestinationPath: "../../blobs/aa/\(digest)")
+                try write(model, "snapshots/alpha/local.bin")
+                for revision in ["alpha", "beta"] {
+                    let snapshot = model.appendingPathComponent("snapshots/\(revision)")
+                    try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+                    try fm.createSymbolicLink(atPath: snapshot.path + "/weights.bin", withDestinationPath: "../../blobs/etag")
+                }
+            }
+            let report = await service.scan()
+            #expect(report.items.count == 4 && report.items.totalBytes == 4 * 4096)
+            let stores = await AIModelService.inspect(Array(report.items.reversed()))
+            #expect(stores.map(\.item).totalBytes == report.items.totalBytes)
+            for name in ["Shared blobs", "Hub locks"] {
+                let store = try #require(stores.first { $0.name == name })
+                #expect(store.item.protection != nil && store.versions.isEmpty && store.warning == nil)
+                await #expect(throws: (any Error).self) { try await service.remove(store.item) }
+            }
+            for name in ["team/one", "team/two"] {
+                let store = try #require(stores.first { $0.name == name })
+                #expect(store.item.bytes == 4096 && store.sharedBytes == 0 && store.externalSharedBytes == 4096)
+                #expect(store.versions.map(\.bytes) == [8192, 4096])
+                #expect(store.versions.map(\.sharedBytes) == [4096, 4096])
+                #expect(store.versions.map(\.exclusiveBytes) == [4096, 0])
+                #expect(store.versions.allSatisfy { $0.missingFiles == 0 })
+            }
+            let omitted = await AIModelService.inspect(report.items.filter { !$0.path.hasSuffix("/blobs") })
+            try Data(repeating: 1, count: 4096).write(to: blob, options: .atomic)
+            let changed = await AIModelService.inspect(report.items)
+            #expect(changed.first { $0.name == "Shared blobs" }?.warning?.contains("rescan") == true)
+            for store in (omitted + changed) where store.name.hasPrefix("team/") {
+                #expect(store.externalSharedBytes == 0)
+                #expect(store.versions.map(\.missingFiles) == [1, 1])
+                #expect(store.versions.allSatisfy { $0.exclusiveBytes == nil })
+            }
+        }
+    }
+
+    @Test("Shared model references cannot borrow from another hub or use malformed or linked targets")
+    func invalidSharedHubModels() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let hub = root.appendingPathComponent(".cache/huggingface/hub")
+            let model = hub.appendingPathComponent("models--team--demo")
+            let digest = String(repeating: "a", count: 64)
+            let outside = try write(root, "other/.cache/huggingface/hub/blobs/aa/\(digest)")
+            try write(hub, "blobs/bb/\(digest)")
+            try write(hub, "blobs/aa/aa")
+            try fm.createSymbolicLink(at: hub.appendingPathComponent("blobs/aa/\(digest)"), withDestinationURL: outside)
+            try fm.createDirectory(at: model.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: model.appendingPathComponent("snapshots/alpha"), withIntermediateDirectories: true)
+            let targets = ["../../blobs/bb/\(digest)", "../../blobs/aa/aa", "../../blobs/aa/\(digest)", outside.path]
+            for (index, target) in targets.enumerated() {
+                try fm.createSymbolicLink(atPath: model.path + "/blobs/\(index)", withDestinationPath: target)
+                try fm.createSymbolicLink(atPath: model.path + "/snapshots/alpha/\(index)",
+                                          withDestinationPath: "../../blobs/\(index)")
+            }
+            let report = await service.scan(deep: true)
+            let stores = await AIModelService.inspect(report.items)
+            #expect(stores.filter { $0.name == "Shared blobs" }.count == 2)
+            let store = try #require(stores.first { $0.name == "team/demo" })
+            #expect(store.externalSharedBytes == 0 && store.versions.first?.bytes == 0)
+            #expect(store.versions.first?.missingFiles == targets.count)
+            #expect(store.versions.first?.exclusiveBytes == nil)
+        }
+    }
+
     @Test("LM Studio files and PyTorch checkpoints use only names and file metadata")
     func localCheckpoints() async throws {
         try await withFixture { root, service in
             try write(root, ".lmstudio/models/acme/demo/small.gguf")
+            try write(root, ".lmstudio/models/acme/demo/model-partial-eval.gguf")
             try write(root, ".lmstudio/models/acme/demo/large.gguf.partial")
             try write(root, ".cache/torch/hub/checkpoints/model.pt")
             try write(root, ".cache/torch/hub/checkpoints/other.pth.part")
@@ -214,8 +423,14 @@ struct MacAIServiceTests {
             #expect(stores.count == 3)
             #expect(stores.allSatisfy { $0.warning == nil })
             let lm = try #require(stores.first { $0.item.tool == "LM Studio" })
-            #expect(lm.versions.map(\.name) == ["demo/small.gguf"])
+            #expect(lm.versions.map(\.name) == ["demo/model-partial-eval.gguf", "demo/small.gguf"])
             #expect(lm.incompleteFiles == 1 && lm.incompleteBytes == 4096)
+            let limited = await AIModelService.inspect([lm.item], entryLimit: 2)
+            #expect(limited.first?.warning?.contains("2 entries") == true)
+            #expect(limited.first?.versions.isEmpty == true && limited.first?.item.bytes == lm.item.bytes)
+            let checkpoint = try #require(stores.first { $0.name == "model.pt" })
+            #expect(checkpoint.versions.map(\.name) == ["model.pt"])
+            #expect(checkpoint.versions.first?.exclusiveBytes == 4096)
             #expect(stores.contains { $0.name == "other.pth.part" && $0.incompleteBytes == 4096 })
             let docker = AIItem(target: AITarget(id: "docker", name: "container", image: nil),
                 tool: lm.item.tool, kind: .models, path: lm.item.path, bytes: lm.item.bytes,
@@ -234,7 +449,13 @@ struct MacAIServiceTests {
             let scratch = root.appendingPathComponent(".codex/tmp")
             let stores = [
                 "database/.codex/state_5.sqlite", "companion/opencode.db-wal",
-                "backup/.codex/db-backups/recovery", "desktop/Library/Application Support/com.openai.chat/data"
+                "backup/.codex/db-backups/recovery", "desktop/Library/Application Support/com.openai.chat/data",
+                "editor/Library/Application Support/Code/User/workspaceStorage/abc/chatSessions/session.jsonl",
+                "server/.vscode-server-insiders/data/User/workspaceStorage/id/chatEditingSessions/session.jsonl",
+                "archived/.copilot/history-session-state/old/events.jsonl",
+                "outputs/.claude/projects/team/\(UUID().uuidString)/tool-results/answer.txt",
+                "copilot/.github/copilot-instructions.md", "claude/.claude/rules/project.md",
+                "shared/.cache/huggingface/hub/blobs/ab/weights", "locks/.cache/huggingface/hub/.locks/models--demo/lease"
             ]
             var protected = Set<String>()
             for store in stores {
@@ -262,6 +483,29 @@ struct MacAIServiceTests {
                     #expect(reviewed.blockedReason == nil)
                     await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
                 }
+            }
+        }
+    }
+
+    @Test("Sibling transcript checks match individual files across ordinary and protected parents")
+    func transcriptParents() async throws {
+        try await withFixture { root, service in
+            let sessions = root.appendingPathComponent(".codex/sessions")
+            let folders = ["team", "team/.codex/db-backups", "team/.codex/db-backups/nested",
+                           "team/.codex/db-backups-copy", "team/.claude/projects/test/tool-results"]
+            for folder in folders {
+                for name in ["first.jsonl", "final-π.jsonl"] { try write(sessions, "\(folder)/\(name)") }
+            }
+            let report = await service.scan()
+            #expect(report.items.count == 10 && report.warnings.isEmpty)
+            #expect(report.items.filter { $0.protection != nil }.count == 6)
+            let rule = AIRule("Codex", .sessions, ".codex/sessions", .files)
+            for item in report.items {
+                let file = try MacAIService.Entry.read(item.path)
+                let individual = try file.item(rule: rule, revalidating: true, excluding: []) {
+                    Issue.record("A synthetic transcript could not be checked.")
+                }
+                #expect(item.protection == individual.protection && item.fingerprint == individual.fingerprint)
             }
         }
     }
@@ -362,6 +606,365 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Configured model and data homes report only the named stores, without duplicates")
+    func moreConfiguredHomes() async throws {
+        try await withFixture { root, _ in
+            let models = root.appendingPathComponent("models")
+            let hub = try write(models, "hf/hub/models--team--demo/config.json").deletingLastPathComponent()
+            let checkpoint = try write(models, "pt/hub/checkpoints/demo.pt")
+            let database = try write(root, "data/opencode/opencode.db")
+            let journal = try write(root, "data/opencode/opencode.db-wal")
+            let log = try write(root, "data/opencode/log/run.log")
+            try write(models, "hf/token")
+            try write(models, "pt/hub/unrelated.txt")
+            try write(root, "data/opencode/auth.json")
+            try write(root, "data/unrelated/cache")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["HF_HOME": models.path + "/hf", "TORCH_HOME": models.path + "/pt",
+                                                     "XDG_DATA_HOME": root.path + "/data"]) { _ in
+                Issue.record("Configured stores must stay read-only.")
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.warnings.isEmpty)
+                #expect(Set(report.items.map(\.path)) == [hub.path, checkpoint.path, database.path, journal.path, log.path])
+                #expect(report.items.count == 5 && report.items.totalBytes == 5 * 4096)
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+        }
+    }
+
+    @Test("Overlapping model homes count each checkpoint once and keep surrounding scratch protected")
+    func overlappingModelHomes() async throws {
+        try await withFixture { root, _ in
+            let models = root.appendingPathComponent("relocated")
+            try write(models, "hub/checkpoints/model.pt")
+            let scratch = root.appendingPathComponent(".codex/tmp/job")
+            try write(scratch, "hf/hub/model")
+            try age(scratch.appendingPathComponent("hf/hub"))
+            try age(scratch.appendingPathComponent("hf"))
+            try age(scratch)
+            for hf in [models, scratch.appendingPathComponent("hf")] {
+                let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                           environment: ["HF_HOME": hf.path, "TORCH_HOME": models.path]) { _ in
+                    Issue.record("Configured model homes must stay read-only.")
+                }
+                let report = await service.scan(deep: true)
+                #expect(report.items.count == 2 && report.items.totalBytes == 8192)
+                if hf != models {
+                    let protected = try #require(report.items.first { $0.path == scratch.path })
+                    #expect(protected.protection != nil)
+                    await #expect(throws: (any Error).self) { try await service.remove(protected) }
+                }
+            }
+        }
+    }
+
+    @Test("Direct model overrides measure only dedicated stores without reading arbitrary manifests")
+    func directModelCaches() async throws {
+        try await withFixture { root, _ in
+            let ollama = root.appendingPathComponent("models/llm")
+            let hub = root.appendingPathComponent("models/remote")
+            let blob = String(repeating: "a", count: 64)
+            try write(ollama, "blobs/sha256-\(blob)")
+            try write(ollama, "blobs/sha256-\(blob)-partial-0")
+            try write(ollama, "manifests/registry/team/example/tag.part")
+            try write(ollama, "private.txt")
+            try write(ollama, "documents/other.bin")
+            try write(hub, "models--team--demo/snapshots/abc/model.bin")
+            try write(hub, "datasets--team--data/refs/main")
+            try write(hub, "blobs/ab/weights")
+            try write(hub, ".locks/models--team--demo/lease.lock")
+            try write(hub, "token")
+            try write(hub, "models--/unrelated")
+            try write(hub, "models--file")
+            try write(hub, "other/private")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["HF_HUB_CACHE": hub.path, "OLLAMA_MODELS": ollama.path + "/"]) { _ in
+                Issue.record("A configured model store must stay read-only.")
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep, additionalRoots: [ollama.path, hub.path + "/blobs"])
+                #expect(report.warnings.isEmpty && report.items.count == 6)
+                #expect(report.items.totalBytes == 7 * 4096)
+                #expect(report.items.allSatisfy { $0.kind == .models && $0.protection != nil })
+                for item in report.items {
+                    await #expect(throws: (any Error).self) { try await service.remove(item) }
+                }
+                let stores = await AIModelService.inspect(report.items)
+                let blobs = try #require(stores.first { $0.name == "Ollama blobs" })
+                #expect(blobs.incompleteFiles == 1 && blobs.incompleteBytes == 4096)
+                let tags = try #require(stores.first { $0.name == "Ollama manifests" })
+                #expect(tags.incompleteFiles == 0 && tags.warning != nil && tags.versions.isEmpty)
+                let model = try #require(stores.first { $0.name == "team/demo" })
+                #expect(model.versions.map(\.name) == ["abc"] && model.versions.first?.bytes == 4096)
+            }
+        }
+    }
+
+    @Test("Deep and added folders discover standalone model filenames without reading files or duplicating stores")
+    func standaloneModels() async throws {
+        try await withFixture { root, service in
+            let fm = FileManager.default
+            let folder = root.appendingPathComponent("Downloads")
+            let first = try write(folder, "demo.GGUF")
+            let second = try write(folder, "nested/weights.SafeTensors")
+            let linked = folder.appendingPathComponent("nested/another.gguf")
+            try fm.linkItem(at: first, to: linked)
+            try fm.createSymbolicLink(at: folder.appendingPathComponent("alias.gguf"), withDestinationURL: first)
+            let nested = second.deletingLastPathComponent()
+            try fm.createSymbolicLink(at: folder.appendingPathComponent("alias"), withDestinationURL: nested)
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: second.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: second.path) }
+            for path in [".gguf", ".safetensors", "model.gguf.partial", "model.safetensors.json", "model.bin",
+                         "folder.gguf/readme", "repo/.git/internal.gguf", ".Trash/discarded.safetensors"] {
+                try write(folder, path)
+            }
+            let catalog = try write(root, ".lmstudio/models/team/known.gguf").deletingLastPathComponent()
+            let quick = await service.scan()
+            #expect(quick.items.map(\.path) == [catalog.path])
+            let added = [nested.path, folder.path, catalog.path]
+            for (deep, roots) in [(false, added), (true, []), (true, added)] {
+                let report = await service.scan(deep: deep, additionalRoots: roots)
+                #expect(report.warnings.isEmpty)
+                #expect(report.items.count == 4 && report.items.totalBytes == 3 * 4096)
+                #expect(report.items.first { $0.path == catalog.path }?.tool == "LM Studio")
+                let standalone = report.items.filter { $0.tool == "Standalone models" }
+                #expect(Set(standalone.map(\.path)) == [first.path, second.path, linked.path])
+                #expect(standalone.totalBytes == 2 * 4096)
+                #expect(standalone.allSatisfy {
+                    $0.kind == .models && $0.protection != nil && $0.fingerprint.isEmpty &&
+                        $0.discovery?.contains("filename extension only") == true
+                })
+                let item = try #require(standalone.first { $0.path == second.path })
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+                // Even a stale selection without the review-only label must fail revalidation.
+                let stale = AIItem(target: item.target, tool: item.tool, kind: item.kind, path: item.path,
+                                   bytes: item.bytes, modified: item.modified, fingerprint: item.fingerprint,
+                                   protection: nil, project: item.project, discovery: item.discovery)
+                try #require(stale.blockedReason == nil)
+                await #expect(throws: (any Error).self) { try await service.remove(stale) }
+                #expect(fm.fileExists(atPath: second.path))
+            }
+        }
+    }
+
+    @Test("Two direct model overrides can share a directory without counting the blob store twice")
+    func sharedDirectModelCache() async throws {
+        try await withFixture { root, _ in
+            let cache = root.appendingPathComponent("mixed")
+            try write(cache, "models--team--demo/model.bin")
+            try write(cache, "blobs/weights")
+            try write(cache, "manifests/registry/team/example/tag")
+            try write(cache, "notes.md")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["HF_HUB_CACHE": MacAIService.physicalPath(cache.path),
+                                                     "OLLAMA_MODELS": cache.path + "/"]) { _ in
+                Issue.record("The shared model store is read-only.")
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.items.count == 3 && report.items.totalBytes == 3 * 4096)
+                #expect(report.items.allSatisfy { $0.protection != nil })
+                #expect(report.items.first { $0.path.hasSuffix("/models--team--demo") }?.tool == "Hugging Face")
+                #expect(report.items.first { $0.path.hasSuffix("/manifests") }?.tool == "Ollama")
+                #expect(report.items.filter { $0.path.hasSuffix("/blobs") }.count == 1)
+            }
+        }
+    }
+
+    @Test("An opposite model override narrows each standard store to named read-only children", arguments: [false, true])
+    func sharedDefaultModelCache(_ ollamaDefault: Bool) async throws {
+        try await withFixture { root, original in
+            let cache = root.appendingPathComponent(ollamaDefault ? ".ollama/models" : ".cache/huggingface/hub")
+            let stores = ["blobs": "Ollama", "manifests": "Ollama", "models--demo": "Hugging Face", ".locks": "Hugging Face"]
+            for name in Array(stores.keys) + ["documents"] {
+                try write(cache, "\(name)/data")
+                try age(cache.appendingPathComponent(name))
+            }
+            try write(cache, "models--file")
+            try age(cache)
+            let before = await original.scan()
+            let previous = ollamaDefault ? cache.path : cache.path + "/manifests"
+            let stale = try #require(before.items.first { $0.path == previous })
+            try #require(stale.blockedReason == nil)
+            var overrides = [ollamaDefault ? "HF_HUB_CACHE" : "OLLAMA_MODELS": cache.path]
+            for both in [false, true] {
+                if both { overrides[ollamaDefault ? "OLLAMA_MODELS" : "HF_HUB_CACHE"] = cache.path + "/" }
+                let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                           environment: overrides) { _ in Issue.record("Shared models must stay read-only.") }
+                for deep in [false, true] {
+                    let report = await service.scan(deep: deep)
+                    #expect(report.warnings.isEmpty)
+                    #expect(report.items.count == stores.count && report.items.totalBytes == 4 * 4096)
+                    #expect(report.items.allSatisfy { $0.kind == .models && $0.protection != nil })
+                    for (name, tool) in stores {
+                        #expect(report.items.first { $0.path == cache.path + "/" + name }?.tool == tool)
+                    }
+                }
+                await #expect(throws: (any Error).self) { try await service.remove(stale) }
+            }
+        }
+    }
+
+    @Test("Nested direct stores coexist in either order with other tools sharing the outer folder")
+    func nestedDirectModelCaches() async throws {
+        for ollamaOutside in [false, true] {
+            try await withFixture { root, _ in
+                let shared = root.appendingPathComponent("shared")
+                let nested = shared.appendingPathComponent("nested")
+                let ollama = ollamaOutside ? shared : nested
+                let hub = ollamaOutside ? nested : shared
+                try write(ollama, "blobs/weight")
+                try write(hub, "models--team--demo/weights")
+                let database = try write(shared, "opencode/opencode.db")
+                let notes = try write(shared, "notes.txt")
+                try write(nested, "ordinary/private")
+                let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                           environment: ["OLLAMA_MODELS": ollama.path, "HF_HUB_CACHE": hub.path,
+                                                         "XDG_DATA_HOME": shared.path]) { _ in
+                    Issue.record("Mixed stores must be read-only.")
+                }
+                for deep in [false, true] {
+                    let report = await service.scan(deep: deep, additionalRoots: deep ? [nested.path, shared.path] : [])
+                    #expect(Set(report.items.map(\.path)) == [
+                        ollama.path + "/blobs", hub.path + "/models--team--demo", database.path
+                    ])
+                    #expect(report.items.count == 3 && report.items.totalBytes == 3 * 4096)
+                    #expect(report.items.allSatisfy { $0.protection != nil })
+                }
+                #expect(FileManager.default.fileExists(atPath: notes.path))
+            }
+        }
+    }
+
+    @Test("A model override beneath another store's measured child adds no duplicate bytes")
+    func modelRootInsideBlobs() async throws {
+        try await withFixture { root, _ in
+            let cache = root.appendingPathComponent("stores")
+            let blobs = cache.appendingPathComponent("blobs")
+            try write(blobs, "models--demo/model.bin")
+            try write(blobs, "manifests/tag")
+            for (ollama, hub) in [(cache, blobs), (blobs, cache)] {
+                let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                           environment: ["OLLAMA_MODELS": ollama.path, "HF_HUB_CACHE": hub.path]) { _ in
+                    Issue.record("Overlapping stores must be read-only.")
+                }
+                let report = await service.scan(deep: true, additionalRoots: [cache.path, blobs.path])
+                #expect(report.items.map(\.path) == [blobs.path])
+                #expect(report.items.first?.protection != nil && report.items.totalBytes == 8192)
+            }
+        }
+    }
+
+    @Test("Case variants count aliases once and retain distinct model caches on case-sensitive volumes")
+    func caseVariantModelCaches() async throws {
+        try await withFixture { root, _ in
+            let upper = root.appendingPathComponent("Caches")
+            let lower = root.appendingPathComponent("caches")
+            try write(upper, "huggingface/hub/models--team--demo/model.bin")
+            let distinct = !FileManager.default.fileExists(atPath: lower.path)
+            if distinct { try write(lower, "huggingface/hub/models--team--other/model.bin") }
+            try write(upper, "blobs/first")
+            try write(lower, "blobs/second")
+            for (first, second) in [(upper, lower), (lower, upper)] {
+                let ordinary = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                            environment: ["XDG_CACHE_HOME": first.path,
+                                                          "HF_HOME": second.path + "/huggingface"]) { _ in
+                    Issue.record("Relocated caches must be read-only.")
+                }
+                let direct = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                          environment: ["OLLAMA_MODELS": first.path, "HF_HUB_CACHE": second.path]) { _ in
+                    Issue.record("Direct caches must be read-only.")
+                }
+                for deep in [false, true] {
+                    let hubs = await ordinary.scan(deep: deep)
+                    #expect(hubs.items.count == (distinct ? 2 : 1))
+                    #expect(hubs.items.totalBytes == (distinct ? 8192 : 4096))
+                    let blobs = await direct.scan(deep: deep)
+                    #expect(blobs.items.count == (distinct ? 2 : 1))
+                    #expect(blobs.items.totalBytes == 8192)
+                    #expect((hubs.items + blobs.items).allSatisfy { $0.protection != nil })
+                }
+            }
+        }
+    }
+
+    @Test("A mixed model location keeps sibling projects visible and protects earlier selections")
+    func mixedModelRoot() async throws {
+        try await withFixture { root, original in
+            let cache = root.appendingPathComponent("shared")
+            let model = cache.appendingPathComponent("models--team--demo")
+            try write(model, ".codex/history.jsonl")
+            let history = try write(cache, "project/.codex/history.jsonl")
+            try write(cache, "unrelated/notes.md")
+            let before = await original.scan(deep: true)
+            let reviewed = try #require(before.items.first { $0.path == history.path })
+            #expect(reviewed.blockedReason == nil)
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["HF_HUB_CACHE": cache.path]) { _ in
+                Issue.record("A mixed model root must remain read-only.")
+            }
+            let regular = await service.scan()
+            #expect(regular.items.map(\.path) == [model.path])
+            let added = await service.scan(additionalRoots: [cache.path, model.path])
+            let deep = await service.scan(deep: true)
+            let both = await service.scan(deep: true, additionalRoots: [cache.path, model.path])
+            for report in [added, deep, both] {
+                #expect(Set(report.items.map(\.path)) == [history.path, model.path])
+                #expect(report.items.count == 2 && report.items.totalBytes == 8192)
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+            await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
+        }
+    }
+
+    @Test("Direct model overrides respect existing stores and protect an enclosing scratch item")
+    func directModelOverlaps() async throws {
+        try await withFixture { root, original in
+            let ollama = root.appendingPathComponent(".ollama/models")
+            let hub = root.appendingPathComponent(".cache/huggingface/hub")
+            let scratch = root.appendingPathComponent(".codex/tmp/job")
+            try write(ollama, "blobs/data")
+            let model = try write(hub, "models--demo/blob").deletingLastPathComponent()
+            try write(scratch, "cache/blobs/data")
+            for dir in ["cache/blobs", "cache", ""] { try age(scratch.appendingPathComponent(dir)) }
+            let before = await original.scan()
+            let reviewed = try #require(before.items.first { $0.path == scratch.path })
+            #expect(reviewed.blockedReason == nil)
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["HF_HUB_CACHE": MacAIService.physicalPath(hub.path),
+                                                     "OLLAMA_MODELS": scratch.path + "/cache"]) { _ in
+                Issue.record("A configured model home must protect the scratch item.")
+            }
+            let report = await service.scan(deep: true)
+            #expect(Set(report.items.map(\.path)) == [ollama.path, model.path, scratch.path])
+            #expect(report.items.totalBytes == 3 * 4096)
+            #expect(report.items.first { $0.path == scratch.path }?.protection != nil)
+            await #expect(throws: (any Error).self) { try await service.remove(reviewed) }
+        }
+    }
+
+    @Test("A linked, parent or broad model override cannot redirect or include unrelated data")
+    func invalidModelOverrides() async throws {
+        try await withFixture { root, _ in
+            let outside = root.appendingPathComponent("elsewhere")
+            let link = root.appendingPathComponent("alias")
+            try write(outside, "blobs/data")
+            try write(outside, "models--demo/blob")
+            try write(root, "models--example/file")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+            for path in [link.path, root.path, "/", "relative", root.path + "/other/../elsewhere"] {
+                let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                           environment: ["HF_HUB_CACHE": path, "OLLAMA_MODELS": path]) { _ in
+                    Issue.record("Invalid model overrides must not reach Trash.")
+                }
+                let report = await service.scan(deep: true)
+                #expect(report.items.isEmpty)
+            }
+        }
+    }
+
     @Test("Added roots work in both modes and do not duplicate nested, known or already measured items")
     func addedRoots() async throws {
         try await withFixture { root, _ in
@@ -391,6 +994,85 @@ struct MacAIServiceTests {
                 for item in report.items where item.path != standard.path {
                     #expect(item.protection != nil && item.discovery != nil)
                     await #expect(throws: (any Error).self) { try await service.remove(item) }
+                }
+            }
+        }
+    }
+
+    @Test("An explicitly added project inside a custom home stays read-only without recounting catalog stores")
+    func addedProjectInCustomHome() async throws {
+        try await withFixture { root, original in
+            let shared = root.appendingPathComponent("shared")
+            let project = shared.appendingPathComponent("project")
+            let history = try write(project, ".codex/history.jsonl")
+            let database = try write(shared, "opencode/opencode.db")
+            let log = try write(shared, "opencode/log/current")
+            let before = await original.scan(deep: true)
+            let stale = try #require(before.items.first { $0.path == history.path })
+            try #require(stale.blockedReason == nil)
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["XDG_DATA_HOME": shared.path]) { _ in
+                Issue.record("An explicitly added project must never reach Trash.")
+            }
+            let logRoot = log.deletingLastPathComponent().path
+            for deep in [false, true] {
+                let ordinary = await service.scan(deep: deep)
+                #expect(Set(ordinary.items.map(\.path)) == [database.path, log.path])
+                for roots in [[project.path], [shared.path], [project.path, shared.path, logRoot]] {
+                    let report = await service.scan(deep: deep, additionalRoots: roots)
+                    #expect(report.warnings.isEmpty)
+                    #expect(Set(report.items.map(\.path)) == [database.path, log.path, history.path])
+                    #expect(report.items.count == 3 && report.items.totalBytes == 3 * 4096)
+                    #expect(report.items.allSatisfy { $0.protection != nil })
+                    #expect(report.coverage.contains { roots.contains($0.path) && $0.state == .checked })
+                }
+            }
+            await #expect(throws: (any Error).self) { try await service.remove(stale) }
+        }
+    }
+
+    @Test("Adding an override with a catalog-like name does not reinterpret unrelated transcripts")
+    func addedCustomHomeLayout() async throws {
+        try await withFixture { root, _ in
+            let shared = root.appendingPathComponent("relocated/.claude/projects")
+            let database = try write(shared, "opencode/opencode.db")
+            let history = try write(shared, "project/.codex/history.jsonl")
+            try write(shared, "unrelated.jsonl")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["XDG_DATA_HOME": shared.path]) { _ in
+                Issue.record("A custom home must stay read-only.")
+            }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep, additionalRoots: [shared.path])
+                #expect(Set(report.items.map(\.path)) == [database.path, history.path])
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+        }
+    }
+
+    @Test("Overlapping added roots retain case-distinct project paths and count aliases once")
+    func caseVariantAddedProjects() async throws {
+        try await withFixture { root, service in
+            let projects = root.appendingPathComponent("drive")
+            let upper = projects.appendingPathComponent("Team")
+            let lower = projects.appendingPathComponent("team")
+            let history = try write(upper, ".codex/history.jsonl")
+            let log = try write(upper, ".codex/log/run")
+            var expected: Set<String> = [history.path, log.path]
+            let distinct = !FileManager.default.fileExists(atPath: lower.path)
+            if distinct {
+                expected.insert(try write(lower, ".codex/log/run").path)
+                let linked = lower.appendingPathComponent(".codex/history.jsonl")
+                try FileManager.default.linkItem(at: history, to: linked)
+                expected.insert(linked.path)
+            }
+            let roots = [projects.path, upper.path, lower.path, upper.path + "/.codex/log", lower.path + "/.codex/log"]
+            for deep in [false, true] {
+                for added in [roots, Array(roots.reversed())] {
+                    let report = await service.scan(deep: deep, additionalRoots: added)
+                    #expect(report.items.count == expected.count && Set(report.items.map(\.path)) == expected)
+                    #expect(report.items.totalBytes == (distinct ? 3 : 2) * 4096)
+                    #expect(report.items.allSatisfy { $0.protection != nil })
                 }
             }
         }
@@ -852,7 +1534,7 @@ struct MacAIServiceTests {
             var history = AIHistory()
             history.record(report, key: "test")
             #expect(history.samples.first?.bytes == 4096)
-            let summary = AIShareReport(reports: [report], incomplete: false)
+            let summary = AIShareReport(reports: [report], incomplete: false, deep: false, dockerDiscovery: .excluded)
             #expect(summary.summaries.map(\.allocatedBytes).reduce(0, +) == 4096)
         }
     }
@@ -951,7 +1633,8 @@ struct MacAIServiceTests {
             #expect(report.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/sessions/project") })
             #expect(AIHistory.complete(report))
             let item = try #require(report.items.first)
-            try write(root, ".codex/sessions/live/.git")
+            try write(root, ".codex/sessions/live/src-sibling/other.jsonl")
+            try write(root, ".codex/sessions/live/.GiT")
             let changed = await service.scan()
             #expect(changed.coverage.contains { $0.state == .excluded && $0.path.hasSuffix("/sessions/live") })
             await #expect(throws: (any Error).self) { try await service.remove(item) }

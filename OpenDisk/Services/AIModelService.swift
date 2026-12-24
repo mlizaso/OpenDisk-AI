@@ -12,15 +12,19 @@ struct AIModelStore: Identifiable, Sendable {
 
     let item: AIItem
     var id: String { item.id }
+    var isStandalone: Bool { item.tool == AIRule.standaloneModelTool }
     var versions: [Version] = []
     var sharedBytes: Int64 = 0
+    var externalSharedBytes: Int64 = 0
     var incompleteBytes: Int64 = 0
     var incompleteFiles = 0
     var warning: String?
 
     var name: String {
         let name = (item.path as NSString).lastPathComponent
-        if item.tool == "Ollama" { return "Ollama" }
+        if item.tool == "Ollama" { return name == "models" ? "Ollama" : "Ollama " + name }
+        if item.tool == "Hugging Face", name == "blobs" { return "Shared blobs" }
+        if item.tool == "Hugging Face", name == ".locks" { return "Hub locks" }
         if item.tool == "Hugging Face", name.hasPrefix("models--") {
             return String(name.dropFirst("models--".count)).replacingOccurrences(of: "--", with: "/")
         }
@@ -30,6 +34,7 @@ struct AIModelStore: Identifiable, Sendable {
 
 enum AIModelService {
     private typealias Entry = MacAIService.Entry
+    private typealias Entries = [String: Entry]
     private struct Manifest: Decodable {
         struct Blob: Decodable {
             let digest: String
@@ -39,47 +44,80 @@ enum AIModelService {
         let layers: [Blob]
     }
 
-    static func inspect(_ items: [AIItem]) async -> [AIModelStore] {
+    static func inspect(_ items: [AIItem], entryLimit: Int = .max) async -> [AIModelStore] {
+        let limit = min(50_000, max(1, entryLimit))
         var stores: [AIModelStore] = []
-        for item in items where item.kind == .models {
-            if Task.isCancelled { break }
-            guard item.target == .mac else {
-                stores.append(AIModelStore(item: item, warning: "Container inventory only"))
-                continue
+        // Keep one verified shared-blob index at a time. Entries from another
+        // hub, an omitted sibling or an unchecked container cannot supply files.
+        let groups = Dictionary(grouping: items.filter { $0.kind == .models }) { item in
+            guard item.target == .mac, item.tool == "Hugging Face" else { return "" }
+            return MacAIService.physicalPath((item.path as NSString).deletingLastPathComponent)
+        }
+        for (hub, group) in groups {
+            var siblings = group
+            if !hub.isEmpty, let index = siblings.firstIndex(where: { $0.path.hasSuffix("/blobs") }) {
+                siblings.swapAt(0, index)
             }
-            do {
-                stores.append(try inspect(item))
-            } catch {
-                stores.append(AIModelStore(item: item, warning: "Details unavailable. Check access and rescan."))
+            var hubBlobs: Entries = [:]
+            for item in siblings {
+                if Task.isCancelled { return stores }
+                // Filename matches have no store to inspect. Avoid opening
+                // them or turning the observed size into a savings estimate.
+                if item.tool == AIRule.standaloneModelTool {
+                    stores.append(AIModelStore(item: item))
+                    continue
+                }
+                guard item.target == .mac else {
+                    stores.append(AIModelStore(item: item, warning: "Container inventory only"))
+                    continue
+                }
+                do {
+                    let (root, entries) = try verifiedEntries(item, limit: limit)
+                    stores.append(try inspect(item, root: root, entries: entries, hubBlobs: hubBlobs))
+                    if !hub.isEmpty, root.name == "blobs", root.isDirectory, item.protection != nil {
+                        hubBlobs = entries
+                    }
+                } catch POSIXError.EFBIG {
+                    stores.append(AIModelStore(item: item, warning: "Inspection is limited to \(limit.formatted()) entries per store."))
+                } catch {
+                    stores.append(AIModelStore(item: item, warning: "Details unavailable. Check access and rescan."))
+                }
             }
         }
-        return stores.sorted { $0.item.bytes > $1.item.bytes }
+        return stores.sorted {
+            $0.item.bytes == $1.item.bytes ? $0.id < $1.id : $0.item.bytes > $1.item.bytes
+        }
     }
 
-    private static func inspect(_ item: AIItem) throws -> AIModelStore {
+    private static func verifiedEntries(_ item: AIItem, limit: Int) throws -> (Entry, Entries) {
         guard item.path.hasPrefix("/"), !item.path.utf8.contains(0),
               !item.path.split(separator: "/").contains("..") else { throw POSIXError(.EINVAL) }
         let root = try Entry.read(item.path)
-        var entries: [String: Entry] = [:]
+        var entries: Entries = [:]
         var incomplete = false
         // Reuse the scanner's no-follow walk and fingerprint. Never treat a replaced
         // folder, unreadable branch or nested mount as authoritative model metadata.
         let current = try root.item(rule: AIRule(item.tool, .models, root.name), revalidating: true,
-                                    excluding: [], observe: { entry in
-            guard entries.count < 50_000 else { throw POSIXError(.EFBIG) }
+                                    excluding: [], entryLimit: limit, observe: { entry in
             let relative = entry.path == root.path ? "" : String(entry.path.dropFirst(root.path.count + 1))
             entries[relative] = entry
         }) { incomplete = true }
         guard !incomplete, current.fingerprint == item.fingerprint, current.bytes == item.bytes else {
             throw POSIXError(.ESTALE)
         }
+        return (root, entries)
+    }
 
+    private static func inspect(_ item: AIItem, root: Entry, entries: Entries, hubBlobs: Entries) throws -> AIModelStore {
         var store = AIModelStore(item: item)
+        let splitOllama = item.tool == "Ollama" && !item.path.hasSuffix("/.ollama/models")
+        if splitOllama { store.warning = "Configured Ollama location. Version details unavailable." }
         var sizes: [Entry.Identity: Int64] = [:]
         var versions: [String: Set<Entry.Identity>] = [:]
         var missing: [String: Int] = [:]
         var partial = Set<Entry.Identity>()
         var linked = Set<Entry.Identity>()
+        var external = Set<Entry.Identity>()
         var budget = 16 * 1024 * 1024
         for (relative, entry) in entries {
             try Task.checkCancellation()
@@ -87,14 +125,14 @@ enum AIModelService {
             let parts = relative.split(separator: "/")
             // An Ollama tag may itself end in ".part" or contain "-partial-".
             // Only blob downloads use these names as transfer markers.
-            if entry.isFile, item.tool != "Ollama" || parts.first == "blobs", isIncomplete(entry.name) {
+            let downloads = item.tool != "Ollama" || (splitOllama ? root.name == "blobs" : parts.first == "blobs")
+            if entry.isFile, downloads, isIncomplete(entry.name, ollama: item.tool == "Ollama") {
                 if partial.insert(entry.identity).inserted { store.incompleteBytes += entry.info.st_blocks * 512 }
                 continue
             }
             switch item.tool {
             case "Ollama":
-                guard item.path.hasSuffix("/.ollama/models"), parts.first == "manifests",
-                      !entry.isDirectory else { continue }
+                guard !splitOllama, parts.first == "manifests", !entry.isDirectory else { continue }
                 guard parts.count == 5, let manifest = try? readManifest(entry, budget: &budget) else {
                     store.warning = "Some manifests could not be verified. Shared sizes may be incomplete."
                     continue
@@ -103,8 +141,7 @@ enum AIModelService {
                 versions[name] = []
                 for blob in [manifest.config] + manifest.layers {
                     let digest = blob.digest.dropFirst(7)
-                    guard blob.digest.hasPrefix("sha256:"), digest.utf8.count == 64,
-                          digest.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                    guard blob.digest.hasPrefix("sha256:"), validDigest(digest),
                           let file = entries["blobs/sha256-" + digest], file.isFile,
                           blob.size == nil || blob.size == file.info.st_size else {
                         missing[name, default: 0] += 1
@@ -114,26 +151,29 @@ enum AIModelService {
                     sizes[file.identity] = file.info.st_blocks * 512
                 }
             case "Hugging Face":
-                guard parts.first == "snapshots", parts.count >= 2 else { continue }
+                guard root.name != "blobs", root.name != ".locks", parts.first == "snapshots", parts.count >= 2 else { continue }
                 let revision = String(parts[1])
                 if entry.isDirectory {
                     if parts.count == 2, versions[revision] == nil { versions[revision] = [] }
                     continue
                 }
-                // Resolve only the literal relative reference to this store's known
-                // blobs. No filesystem traversal through a snapshot link is needed.
-                let file = entry.isFile ? entry : snapshotBlob(entry, depth: parts.count - 1, entries: entries)
-                guard let file else {
+                let file: Entry
+                if entry.isFile {
+                    file = entry
+                } else if let blob = snapshotBlob(entry, depth: parts.count - 1, entries: entries, hubBlobs: hubBlobs) {
+                    file = blob.entry
+                    if blob.external { external.insert(file.identity) }
+                } else {
                     missing[revision, default: 0] += 1
                     continue
                 }
                 versions[revision, default: []].insert(file.identity)
                 sizes[file.identity] = file.info.st_blocks * 512
             default:
-                guard entry.isFile, !relative.isEmpty else { continue }
+                guard entry.isFile else { continue }
                 let ext = (entry.name as NSString).pathExtension.lowercased()
                 guard ["gguf", "safetensors", "bin", "pt", "pth", "ckpt", "onnx"].contains(ext) else { continue }
-                versions[relative] = [entry.identity]
+                versions[relative.isEmpty ? entry.name : relative] = [entry.identity]
                 sizes[entry.identity] = entry.info.st_blocks * 512
             }
         }
@@ -142,8 +182,10 @@ enum AIModelService {
         for files in versions.values {
             for file in files { references[file, default: 0] += 1 }
         }
-        let shared = sizes.filter { references[$0.key, default: 0] > 1 }
-        store.sharedBytes = shared.values.reduce(0, +)
+        let shared = sizes.filter { references[$0.key, default: 0] > 1 || external.contains($0.key) }
+        // The sibling store already accounts for these bytes in inventory totals.
+        store.externalSharedBytes = external.reduce(0) { $0 + sizes[$1, default: 0] }
+        store.sharedBytes = shared.values.reduce(0, +) - store.externalSharedBytes
         // An unreadable tag could reference any blob, even one appearing unique.
         // Hard links can also hold storage outside this store.
         let canEstimate = store.warning == nil && missing.isEmpty
@@ -157,11 +199,20 @@ enum AIModelService {
         return store
     }
 
-    private static func isIncomplete(_ name: String) -> Bool {
+    private static func isIncomplete(_ name: String, ollama: Bool = false) -> Bool {
         let lower = name.lowercased()
-        return [".incomplete", ".partial", ".part", ".crdownload", ".download", "-partial"].contains {
-            lower.hasSuffix($0)
-        } || lower.contains("-partial-")
+        if [".incomplete", ".partial", ".part", ".crdownload", ".download"].contains(where: lower.hasSuffix) {
+            return true
+        }
+        guard ollama, lower.hasPrefix("sha256-"), validDigest(lower.dropFirst(7).prefix(64)) else { return false }
+        let suffix = lower.dropFirst(7 + 64)
+        if suffix == "-partial" { return true }
+        let part = suffix.dropFirst("-partial-".count)
+        return suffix.hasPrefix("-partial-") && !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    private static func validDigest(_ digest: Substring) -> Bool {
+        digest.utf8.count == 64 && digest.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     // Only small single-link Ollama manifests are eligible to be opened. Never
@@ -187,7 +238,7 @@ enum AIModelService {
         return try JSONDecoder().decode(Manifest.self, from: data)
     }
 
-    private static func snapshotBlob(_ link: Entry, depth: Int, entries: [String: Entry]) -> Entry? {
+    private static func linkValue(_ link: Entry) -> String? {
         guard link.info.st_mode & S_IFMT == S_IFLNK else { return nil }
         let directory = (link.path as NSString).deletingLastPathComponent
         let fd = open(MacAIService.physicalPath(directory), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
@@ -197,10 +248,25 @@ enum AIModelService {
         let count = readlinkat(fd, link.name, &bytes, Int(PATH_MAX))
         guard count > 0, count < bytes.count, (try? link.verifyUnchanged()) != nil,
               let value = String(bytes: bytes.prefix(count), encoding: .utf8) else { return nil }
+        return value
+    }
+
+    // Resolve literal references only against previously verified entries. Never
+    // traverse a link, open a .refs manifest or read any model weights.
+    private static func snapshotBlob(_ link: Entry, depth: Int, entries: Entries,
+                                     hubBlobs: Entries) -> (entry: Entry, external: Bool)? {
+        guard let value = linkValue(link) else { return nil }
         let prefix = String(repeating: "../", count: depth) + "blobs/"
         let filename = value.dropFirst(prefix.count)
         guard value.hasPrefix(prefix), !filename.contains("/"),
-              let blob = entries["blobs/" + filename], blob.isFile, !isIncomplete(blob.name) else { return nil }
-        return blob
+              let blob = entries["blobs/" + filename], !isIncomplete(blob.name) else { return nil }
+        if blob.isFile { return (blob, false) }
+        guard !hubBlobs.isEmpty, let target = linkValue(blob), target.hasPrefix("../../blobs/") else { return nil }
+        let path = target.dropFirst("../../blobs/".count)
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, validDigest(parts[1]), parts[0] == parts[1].prefix(2),
+              let shared = hubBlobs[String(path)], shared.isFile, shared.info.st_dev == link.info.st_dev,
+              (try? shared.verifyUnchanged()) != nil else { return nil }
+        return (shared, true)
     }
 }

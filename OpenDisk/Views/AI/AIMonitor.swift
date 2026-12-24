@@ -21,6 +21,12 @@ struct AIMonitorSettings: View {
     @State private var requesting = false
 
     var body: some View {
+        Section("AI scans") {
+            Toggle("Scan when OpenDisk AI opens", isOn: $preferences.scanOnLaunch)
+            Toggle("Include running Docker containers in new scans", isOn: $preferences.includeDocker)
+            Text("Changes apply to future scans, including hourly checks. They don’t clear current results or selections.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         Section("Storage monitoring") {
             Toggle("Show storage in the menu bar", isOn: $preferences.menuBar)
             Toggle("Rescan every hour while OpenDisk AI is running", isOn: $preferences.hourly)

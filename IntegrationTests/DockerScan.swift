@@ -6,16 +6,46 @@ struct DockerScan {
     static func main() async {
         let target = AITarget(id: CommandLine.arguments[1], name: "fixture", image: "ubuntu:22.04")
         let service = DockerAIService(executable: URL(fileURLWithPath: CommandLine.arguments[2]))
-        let nested = "/workspaces/team/.repo/.codex/log/example"
         for deep in [false, true] {
             let report = await service.scan(target, deep: deep)
-            var expected: Set<String> = ["/tmp/codex/job", "/root/.codex/log/one", "/root/.codex/log/two"]
-            if deep { expected.insert(nested) }
-            let links = report.items.filter { $0.path.hasPrefix("/root/") }
-            guard report.warnings.isEmpty, report.items.count == expected.count,
+            var expected: Set<String> = [
+                "/tmp/codex/job", "/root/.codex/log/one", "/root/.codex/log/two",
+                "/app/team/.codex/history.jsonl", "/app/team/repo/.codex/log/run",
+                "/app/team/blobs", "/app/team/manifests", "/app/team/models--demo",
+                "/app/team/repo/.claude/projects/other/01234567-89ab-cdef-0123-456789abcdef/tool-results",
+                "/app/team/repo/.build", "/root/.cache/huggingface/hub/.locks",
+                "/src/client/.claude/history.jsonl", "/code/lib/.aider.chat.history.md",
+                "/tmp/jobs/local/scratch", "/app/hub/models--demo",
+                "/opt/models/pt/hub/checkpoints/model.pt", "/opt/data/opencode/log/run",
+                "/root/.vscode-server/data/User/workspaceStorage/abc/chatSessions",
+                "/root/.vscode-server/data/User/workspaceStorage/abc/GitHub.copilot-chat/transcripts",
+                "/root/.copilot/history-session-state/session",
+            ]
+            if deep {
+                expected.insert("/workspaces/team/.repo/.codex/log/example")
+                expected.insert("/app/team/.hidden/.claude/history.jsonl")
+                expected.insert("/app/team/repo/standalone.gguf")
+                expected.insert("/app/team/repo/weights.SAFETENSORS")
+            }
+            let standalone = report.items.filter { $0.tool == "Standalone models" }
+            let links = report.items.filter { $0.path.hasPrefix("/root/.codex/log/") }
+            func coveredOnce(_ path: String, _ state: AICoverage.State) -> Bool {
+                report.coverage.filter { $0.path == path && $0.state == state }.count == 1
+            }
+            let unsupported = report.warnings.filter { $0.contains("UTF-8") }
+            guard unsupported.count == (deep ? 1 : 0), report.warnings == unsupported,
+                  report.items.count == expected.count,
                   Set(report.items.map(\.path)) == expected,
+                  standalone.count == (deep ? 2 : 0),
+                  standalone.allSatisfy({ $0.kind == .models && $0.project == "repo" && $0.bytes > 0 }),
                   report.items.allSatisfy({ $0.protection != nil && $0.fingerprint.isEmpty }),
-                  report.coverage.contains(where: { $0.path == "/workspaces/team/mounted" && $0.state == .excluded }),
+                  report.items.contains(where: { $0.path == "/app/team/blobs" && $0.tool == "Ollama" }),
+                  report.items.contains(where: { $0.path == "/app/team/models--demo" && $0.tool == "Hugging Face" }),
+                  coveredOnce("/workspaces/team/mounted", .excluded), coveredOnce("/app/team/mounted", .excluded),
+                  coveredOnce("/app/team/models--mounted", .excluded),
+                  coveredOnce("/tmp/jobs/mounted", .excluded),
+                  coveredOnce("/app/team", .checked), coveredOnce("/app/team/repo", .checked),
+                  coveredOnce("/app/team/alias", .excluded),
                   let first = links.first, first.bytes > 0, AIAllocation(links).total(links) == first.bytes else {
                 print("Unexpected inventory for deep=\(deep)", report)
                 exit(EXIT_FAILURE)

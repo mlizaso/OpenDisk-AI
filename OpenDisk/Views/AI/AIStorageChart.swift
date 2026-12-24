@@ -43,6 +43,24 @@ struct AIStorageChart: View {
 
     private static let diameter: CGFloat = 212
 
+    struct Source: Equatable, Sendable {
+        let revision: Int
+        let scope: AIScope
+    }
+
+    struct Snapshot: Sendable {
+        let source: Source
+        let total: Int64
+        let groups: [Slice]
+
+        init(source: Source, items: [AIItem]) {
+            self.source = source
+            let allocation = AIAllocation(items)
+            total = allocation.total(items)
+            groups = AIStorageChart.slices(for: items, total: total, allocation: allocation)
+        }
+    }
+
     struct Slice: Identifiable {
         let id: AIKind
         let count: Int
@@ -52,8 +70,8 @@ struct AIStorageChart: View {
         let end: Double
     }
 
-    nonisolated static func slices(for items: [AIItem], total: Int64) -> [Slice] {
-        let sizes = AIAllocation(items)
+    nonisolated static func slices(for items: [AIItem], total: Int64, allocation: AIAllocation? = nil) -> [Slice] {
+        let sizes = allocation ?? AIAllocation(items)
         let groups = Dictionary(grouping: items, by: \.kind).map {
             (kind: $0.key, items: $0.value, bytes: sizes.total($0.value))
         }

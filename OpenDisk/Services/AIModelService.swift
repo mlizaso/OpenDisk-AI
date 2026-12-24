@@ -18,6 +18,8 @@ struct AIModelStore: Identifiable, Sendable {
     var externalSharedBytes: Int64 = 0
     var incompleteBytes: Int64 = 0
     var incompleteFiles = 0
+    var unlistedBytes: Int64 = 0
+    var unlistedFiles = 0
     var warning: String?
 
     var name: String {
@@ -69,6 +71,10 @@ enum AIModelService {
                 }
                 guard item.target == .mac else {
                     stores.append(AIModelStore(item: item, warning: "Container inventory only"))
+                    continue
+                }
+                guard !item.fingerprint.isEmpty else {
+                    stores.append(AIModelStore(item: item, warning: "Inventory only. Run a full scan for store details."))
                     continue
                 }
                 do {
@@ -138,6 +144,10 @@ enum AIModelService {
                     continue
                 }
                 let name = "\(parts[1])/\(parts[2])/\(parts[3]):\(parts[4])"
+                guard versions[name] == nil else {
+                    store.warning = "Some manifest names overlap. Shared sizes may be incomplete."
+                    continue
+                }
                 versions[name] = []
                 for blob in [manifest.config] + manifest.layers {
                     let digest = blob.digest.dropFirst(7)
@@ -189,6 +199,17 @@ enum AIModelService {
         // An unreadable tag could reference any blob, even one appearing unique.
         // Hard links can also hold storage outside this store.
         let canEstimate = store.warning == nil && missing.isEmpty
+        if item.tool == "Ollama", canEstimate, !versions.isEmpty {
+            // Name and manifest evidence only. These files can still be in
+            // use outside the observed tags, including by an active pull.
+            for (relative, entry) in entries where entry.isFile && entry.info.st_nlink == 1 {
+                guard relative.hasPrefix("blobs/sha256-"),
+                      validDigest(relative.dropFirst("blobs/sha256-".count)),
+                      references[entry.identity] == nil else { continue }
+                store.unlistedFiles += 1
+                store.unlistedBytes += entry.info.st_blocks * 512
+            }
+        }
         store.versions = versions.map { name, files in
             let exclusive = files.filter { shared[$0] == nil && !linked.contains($0) && !partial.contains($0) }
             return AIModelStore.Version(name: name, bytes: files.reduce(0) { $0 + sizes[$1, default: 0] },

@@ -2,20 +2,22 @@ import Foundation
 
 struct AIItemSearch {
     let term: String
+    private let macPrefix: String?
     private let words: [String]
     private var sources = [AIGroup.ID: [String]]()
 
     init(_ input: String) {
         // Terminal and Finder paths may have trailing spaces in the name.
-        let trimmed = input.trimmingCharacters(in: input.hasPrefix("/") ? .newlines : .whitespacesAndNewlines)
-        // Quoting a path with spaces must still restrict it to file paths.
-        term = trimmed.hasPrefix("\"/") && trimmed.hasSuffix("\"") ? String(trimmed.dropFirst().dropLast()) : trimmed
-        // A pasted absolute path can contain spaces. Preserve it as a single
-        // substring so it cannot broaden a cleanup review unexpectedly.
-        if term.count > 2, term.first == "\"", term.last == "\"" {
-            words = [String(term.dropFirst().dropLast())]
-        } else if term.hasPrefix("/") {
-            words = [term]
+        func isPath(_ text: String) -> Bool { text.hasPrefix("/") || text.hasPrefix("~/") }
+        let trimmed = input.trimmingCharacters(in: isPath(input) ? .newlines : .whitespacesAndNewlines)
+        let quoted = trimmed.first == "\"" && trimmed.last == "\"" && trimmed.count > 2
+        let value = quoted ? String(trimmed.dropFirst().dropLast()) : trimmed
+        // Only expand ~/ for Mac item paths. Keep the user's original query
+        // in duplicate verification results, including phrase quotes.
+        term = trimmed
+        macPrefix = value.hasPrefix("~/") ? UserHome.path + value.dropFirst() : nil
+        if quoted || isPath(value) {
+            words = [value]
         } else {
             words = term.split(whereSeparator: \.isWhitespace).map(String.init)
         }
@@ -23,13 +25,14 @@ struct AIItemSearch {
 
     mutating func matches(_ item: AIItem, extra: (String) -> Bool = { _ in false }) -> Bool {
         guard !term.isEmpty else { return true }
-        if term.hasPrefix("/") {
-            if item.path.localizedCaseInsensitiveContains(term) { return true }
+        if let macPrefix { return item.target == .mac && item.path.hasPrefix(macPrefix) }
+        if let path = words.first, words.count == 1, path.hasPrefix("/") {
+            if item.path.localizedCaseInsensitiveContains(path) { return true }
             // A Docker image name can contain a path-like substring. A
             // pasted path must match the item's own path, never its image.
-            guard item.target == .mac, term.hasPrefix("/private/"),
+            guard item.target == .mac, path.hasPrefix("/private/"),
                   item.path.hasPrefix("/tmp/") || item.path.hasPrefix("/var/") else { return false }
-            return MacAIService.physicalPath(item.path).localizedCaseInsensitiveContains(term)
+            return MacAIService.physicalPath(item.path).localizedCaseInsensitiveContains(path)
         }
         let id = AIGroup.ID(target: item.target, tool: item.tool, kind: item.kind)
         // Inferred project names are already part of the unmodified path.

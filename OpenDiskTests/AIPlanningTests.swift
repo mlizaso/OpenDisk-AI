@@ -165,6 +165,22 @@ struct AIPlanningTests {
         #expect(review.shownSelectedIDs == [local.id] && review.hiddenSelected == 2)
     }
 
+    @Test("Home-relative paths match only the Mac home, including quoted folders and trailing spaces")
+    func homeRelativePaths() {
+        let local = sample(UserHome.path + "/Work folder/log ")
+        let similar = sample(UserHome.path + "/Work folder/log")
+        let backup = sample("/backup" + local.path)
+        let remote = sample(local.path, target: docker)
+        let rows = [local, similar, backup, remote]
+        for term in ["~/Work folder/log \n", "\"~/Work folder/log \""] {
+            var search = AIItemSearch(term)
+            #expect(rows.filter { search.matches($0) } == [local])
+            #expect(AIReview(original: rows).matches(term).hiddenSelected == 3)
+        }
+        var folder = AIItemSearch("~/Work folder/")
+        #expect(rows.filter { folder.matches($0) } == [local, similar])
+    }
+
     @Test("Project search and inspection keep a source tied to its project, target and category")
     @MainActor
     func projectSources() async throws {

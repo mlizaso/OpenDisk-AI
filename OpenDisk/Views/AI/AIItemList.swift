@@ -67,7 +67,7 @@ struct AIItemList: View {
                     TextField("Search items", text: $workspace.search)
                         .focused($searching)
                         .textFieldStyle(.plain)
-                        .help("Combine words from a path, tool, category, project or container. Put a phrase in double quotes to match it exactly.")
+                        .help("Search paths, tools, categories, projects or containers. Quote a phrase or start with ~/ for a path in your Mac home folder.")
                     if !workspace.search.isEmpty {
                         Button { workspace.search = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)

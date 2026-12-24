@@ -66,6 +66,91 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Nested project instructions protect related sessions and identify the containing project")
+    func projectInstructionVariants() async throws {
+        try await withFixture { root, service in
+            let instructions = [
+                "anthropic/.claude/CLAUDE.md", "windsurf/.windsurf/rules/team.md",
+                "cline/.clinerules/team.md", "github/.github/instructions/swift.instructions.md"
+            ]
+            try write(root, ".claude/CLAUDE.md")
+            try write(root, "plain/.windsurf/rules")
+            try write(root, "plain/.github/instructions.md")
+            let plain = try write(root, "plain/.codex/history.jsonl")
+            let projects = instructions.map { String($0.prefix { $0 != "/" }) }
+            for project in projects {
+                try write(root, "\(project)/.codex/history.jsonl")
+                try write(root, "\(project)/Package.swift")
+                try write(root, "\(project)/.build/cache")
+            }
+            let before = await service.scan(deep: true)
+            try #require(before.items.count == projects.count + 1 && before.items.allSatisfy { $0.blockedReason == nil })
+            for path in instructions { try write(root, path) }
+            let claude = try write(root, "anthropic/.claude/projects/team/message.jsonl")
+            let after = await service.scan(deep: true)
+            #expect(after.items.count == 2 * projects.count + 2)
+            #expect(after.items.filter { $0.protection == nil }.map(\.path) == [plain.path])
+            #expect(after.items.first { $0.path == claude.path }?.project == "anthropic")
+            for project in projects {
+                #expect(after.items.contains { $0.project == project && $0.tool == "Swift build" })
+            }
+            for item in before.items where item.path != plain.path {
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+                #expect(FileManager.default.fileExists(atPath: item.path))
+            }
+        }
+    }
+
+    @Test("Instructions in a transcript tree protect only that project's branch, including on recheck")
+    func projectsInTranscriptTrees() async throws {
+        try await withFixture { root, service in
+            let sessions = root.appendingPathComponent(".codex/sessions")
+            let nested = try write(sessions, "example/year/data.jsonl")
+            let direct = try write(sessions, "example/data.jsonl")
+            let sibling = try write(sessions, "ordinary/data.jsonl")
+            let deep = try write(sessions, "example/child/data.jsonl")
+            let before = await service.scan()
+            try #require(before.items.count == 4 && before.items.allSatisfy { $0.blockedReason == nil })
+            try write(sessions, "example/.github/instructions/project.instructions.md")
+            try write(sessions, "example/child/AGENTS.md")
+            for mode in [false, true] {
+                let report = await service.scan(deep: mode)
+                #expect(report.items.count == 4 && report.warnings.isEmpty)
+                #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [sibling.path])
+                #expect(Set(report.items.filter { $0.project == "example" }.map(\.path)) == [nested.path, direct.path])
+                #expect(report.items.first { $0.path == deep.path }?.project == "child")
+            }
+            for item in before.items where item.path != sibling.path {
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+                #expect(FileManager.default.fileExists(atPath: item.path))
+            }
+        }
+    }
+
+    @Test("Project folders group relocated Claude transcripts and Cursor data without changing eligibility")
+    func projectFolders() async throws {
+        try await withFixture { root, _ in
+            let custom = root.appendingPathComponent("custom")
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: ["CLAUDE_CONFIG_DIR": custom.path]) { _ in
+                Issue.record("A configured or editor project reached Trash.")
+            }
+            let a = try write(custom, "projects/alpha/session.jsonl")
+            let b = try write(custom, "projects/beta/session/subagents/worker.jsonl")
+            let loose = try write(custom, "projects/loose.jsonl")
+            let editor = try write(root, ".cursor/projects/beta/data").deletingLastPathComponent()
+            let normal = try write(root, ".claude/projects/alpha/message.jsonl")
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.items.count == 5 && report.warnings.isEmpty)
+                #expect(Set(report.items.filter { $0.project == "alpha" }.map(\.path)) == [a.path, normal.path])
+                #expect(Set(report.items.filter { $0.project == "beta" }.map(\.path)) == [b.path, editor.path])
+                #expect(report.items.filter { $0.project == nil }.map(\.path) == [loose.path])
+                #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [normal.path])
+            }
+        }
+    }
+
     @Test("Every catalog root reaches the Mac inventory exactly once in both modes")
     func catalogCoverage() async throws {
         try await withFixture { root, service in
@@ -112,10 +197,17 @@ struct MacAIServiceTests {
             var expected = try folders.map { try write(support, $0 + "/data").deletingLastPathComponent().path }
             let server = root.appendingPathComponent(".vscode-server/data/User/workspaceStorage/abc")
             let insiders = root.appendingPathComponent(".vscode-server-insiders/data/User/workspaceStorage/def")
+            let cursor = root.appendingPathComponent(".cursor-server/data/User")
             let session = try write(server, "chatSessions/data").deletingLastPathComponent()
             let edits = try write(insiders, "chatEditingSessions/data").deletingLastPathComponent()
             let archived = try write(root, ".copilot/history-session-state/previous/events.jsonl").deletingLastPathComponent()
-            expected += [session.path, edits.path, archived.path]
+            let chat = try write(cursor, "workspaceStorage/id/chatSessions/message").deletingLastPathComponent()
+            let tasks = "globalStorage/kilocode.kilo-code/tasks"
+            let task = try write(cursor, "\(tasks)/run/data").deletingLastPathComponent()
+            let local = try write(support, "Code/User/\(tasks)/local/data").deletingLastPathComponent()
+            expected += [session.path, edits.path, archived.path, chat.path, task.path, local.path]
+            try write(cursor, "globalStorage/kilocode.kilo-code/settings.json")
+            try write(cursor, "workspaceStorage/id/other/chatSessions/session.json")
             try write(server, "chatEditingSessions")
             try write(insiders, "state.vscdb")
             try write(root, ".copilot/history-session-state-copy/other")
@@ -140,6 +232,8 @@ struct MacAIServiceTests {
             #expect(normal.items.allSatisfy { $0.protection != nil })
             #expect(normal.items.first { $0.kind == .logs }?.tool == "GitHub Copilot")
             #expect(normal.items.first { $0.path == archived.path }?.tool == "GitHub Copilot")
+            #expect(normal.items.first { $0.path == chat.path }?.tool == "Cursor")
+            #expect(Set(normal.items.filter { $0.tool == "Kilo Code" }.map(\.path)) == [task.path, local.path])
             for folder in [session, edits] {
                 #expect(normal.items.first { $0.path == folder.path }?.tool == "VS Code")
             }
@@ -611,6 +705,8 @@ struct MacAIServiceTests {
         try await withFixture { root, _ in
             let models = root.appendingPathComponent("models")
             let hub = try write(models, "hf/hub/models--team--demo/config.json").deletingLastPathComponent()
+            let datasets = try write(models, "hf/datasets/data.arrow").deletingLastPathComponent()
+            let xet = try write(models, "hf/xet/part.gguf").deletingLastPathComponent()
             let checkpoint = try write(models, "pt/hub/checkpoints/demo.pt")
             let database = try write(root, "data/opencode/opencode.db")
             let journal = try write(root, "data/opencode/opencode.db-wal")
@@ -627,8 +723,11 @@ struct MacAIServiceTests {
             for deep in [false, true] {
                 let report = await service.scan(deep: deep)
                 #expect(report.warnings.isEmpty)
-                #expect(Set(report.items.map(\.path)) == [hub.path, checkpoint.path, database.path, journal.path, log.path])
-                #expect(report.items.count == 5 && report.items.totalBytes == 5 * 4096)
+                let expected = [hub, checkpoint, database, journal, log, datasets, xet].map(\.path)
+                #expect(Set(report.items.map(\.path)) == Set(expected))
+                #expect(report.items.count == 7 && report.items.totalBytes == 7 * 4096)
+                let caches = report.items.filter { $0.tool == "Hugging Face" && $0.kind == .caches }
+                #expect(Set(caches.map(\.path)) == [datasets.path, xet.path])
                 #expect(report.items.allSatisfy { $0.protection != nil })
             }
         }
@@ -1187,20 +1286,21 @@ struct MacAIServiceTests {
         }
     }
 
-    @Test("Cursor rules alone protect a surrounding scratch folder, even if added after review")
-    func cursorRulesInScratch() async throws {
+    @Test("Project instructions protect a surrounding scratch folder, even if added after review",
+          arguments: AIRule.projectInstructionDirectories.map { $0 + "/team.md" } + AIRule.projectInstructionFiles)
+    func nestedInstructionsInScratch(_ path: String) async throws {
         try await withFixture { root, service in
             let scratch = try write(root, ".codex/tmp/job/log").deletingLastPathComponent()
             try age(scratch)
             let previous = await service.scan()
             let candidate = try #require(previous.items.first)
             #expect(candidate.blockedReason == nil)
-            let instructions = try write(root, ".codex/tmp/job/.cursor/rules/team.mdc")
+            let instructions = try write(scratch, path)
             try age(scratch)
             for deep in [false, true] {
                 let report = await service.scan(deep: deep)
                 let job = try #require(report.items.first { $0.path == scratch.path })
-                #expect(job.protection != nil)
+                #expect(job.protection != nil && job.project == "job")
                 await #expect(throws: (any Error).self) { try await service.remove(job) }
             }
             await #expect(throws: (any Error).self) { try await service.remove(candidate) }

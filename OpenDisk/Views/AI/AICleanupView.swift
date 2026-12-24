@@ -6,7 +6,6 @@ struct AICleanupView: View {
     let openDisks: () -> Void
 
     @State private var results: AIResults?
-    @State private var displayed: AIResults.Request?
     @State private var wakeRevision = 0
     @State private var chart: AIStorageChart.Snapshot?
     private struct Review: Identifiable {
@@ -53,12 +52,12 @@ struct AICleanupView: View {
                     } else {
                         ProgressView("Summarizing storage…").frame(height: 212)
                     }
-                    AIItemList(workspace: workspace, results: displayed == request ? results : nil)
+                    AIItemList(workspace: workspace, results: results?.request == request ? results : nil)
                         .padding(.top, 25)
                         .padding(.horizontal, 30)
                 }
                 Divider()
-                footer(displayed == request ? results : nil)
+                footer(results?.request == request ? results : nil)
             }
             .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea())
         }
@@ -88,7 +87,6 @@ struct AICleanupView: View {
                 let filtered = await AIResults.prepare(items: items, request: request)
                 guard !Task.isCancelled else { return }
                 results = filtered
-                displayed = request
                 guard let next = filtered.nextRefresh else { return }
                 // Don't convert an arbitrarily large custom age to an unbounded sleep.
                 let delay = min(86_400, max(0, next.timeIntervalSinceNow))
@@ -99,6 +97,9 @@ struct AICleanupView: View {
             wakeRevision &+= 1
         }
         .onChange(of: workspace.scope) { workspace.category = nil; workspace.search = "" }
+        .onChange(of: workspace.preferences.history.pinned?.id) {
+            if case .changes = workspace.focus { workspace.focus = nil }
+        }
         .onChange(of: workspace.scanning) {
             if workspace.scanning && workspace.retrying == nil && !workspace.refreshingDocker { workspace.category = nil }
         }
@@ -273,8 +274,20 @@ struct AICleanupView: View {
     private func footer(_ filtered: AIResults?) -> some View {
         HStack(spacing: 10) {
             if let filtered {
-                Text("\(ByteFormatter.formatFileSize(filtered.eligibleBytes)) eligible here")
-                    .foregroundStyle(.secondary)
+                Menu {
+                    Button("Select \(filtered.eligibleIDs.count) eligible here") {
+                        workspace.selectVisible(filtered, enabled: true)
+                    }.disabled(filtered.eligibleIDs.isEmpty)
+                    Button("Deselect visible items") {
+                        workspace.selectVisible(filtered, enabled: false)
+                    }.disabled(workspace.selection.keys.allSatisfy { !filtered.visibleIDs.contains($0) })
+                } label: {
+                    Label("\(ByteFormatter.formatFileSize(filtered.eligibleBytes)) eligible here",
+                          systemImage: "checklist")
+                }
+                .fixedSize()
+                .disabled(workspace.busy)
+                .help("Select or deselect matching items across groups. Hidden selections stay unchanged.")
             }
             if workspace.selection.isEmpty {
                 if filtered == nil {

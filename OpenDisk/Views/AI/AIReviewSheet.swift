@@ -35,7 +35,7 @@ struct AIReviewSheet: View {
                 Label("Docker · \(totals.dockerCount) selected · \(ByteFormatter.formatFileSize(totals.dockerBytes)). Permanent deletion cannot be undone.",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
-                Button("Keep all Docker items") {
+                Button("Exclude Docker from this cleanup") {
                     review.include(false, ids: Set(items.filter { $0.target != .mac }.map(\.id)))
                 }
             }
@@ -43,11 +43,11 @@ struct AIReviewSheet: View {
                 TextField("Find a path, tool or container", text: $query)
                 if !query.isEmpty {
                     Button("Clear search") { query = "" }.buttonStyle(.link)
-                    Button("Keep shown items") { review.include(false, ids: matches.shownSelectedIDs) }
+                    Button("Exclude shown") { review.include(false, ids: matches.shownSelectedIDs) }
                         .disabled(matches.shownSelectedIDs.isEmpty)
                         .help("Remove the visible matches from this cleanup")
                     if matches.hiddenSelected > 0 {
-                        Button("Keep hidden items") {
+                        Button("Exclude hidden") {
                             review.include(false, ids: Set(items.map(\.id)).subtracting(matches.shownSelectedIDs))
                         }.help("Remove all items outside the search from this cleanup")
                     }

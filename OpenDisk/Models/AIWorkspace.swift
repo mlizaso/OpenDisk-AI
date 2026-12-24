@@ -120,7 +120,12 @@ final class AIWorkspace {
     private var task: Task<Void, Never>?
     var scope = AIScope.all {
         didSet {
-            if oldValue != scope, case .location = focus { focus = nil }
+            if oldValue != scope {
+                switch focus {
+                case .location, .projectSource: focus = nil
+                default: break
+                }
+            }
         }
     }
     var focus: AIResultFocus?
@@ -248,6 +253,17 @@ final class AIWorkspace {
 
     func clear() { selection.removeAll() }
 
+    // An open menu may still refer to the previous search or scan. Only
+    // apply the batch that produced the displayed eligibility estimate.
+    func selectVisible(_ result: AIResults, enabled: Bool) {
+        guard !busy, result.request == AIResults.Request(self, wakeRevision: result.request.wakeRevision) else { return }
+        if enabled {
+            select(result.eligibleIDs.compactMap { indexed[$0] }, enabled: true)
+        } else {
+            selection = selection.filter { !result.visibleIDs.contains($0.key) }
+        }
+    }
+
     // Match paths in the current inventory. The new contents may differ from
     // the old receipt, so returning to these results must never reselect them.
     func unfinishedIDs(in shown: [AIReceipt]) -> Set<String> {
@@ -364,6 +380,7 @@ final class AIWorkspace {
     }
 
     private func record(_ report: AIReport, completed: Bool = true) {
+        if case .changes = focus { focus = nil }
         if completed { completedTargets.insert(report.target) }
         var rules = preferences.keep
         rules.rememberScratch(in: report.items)
@@ -378,6 +395,21 @@ final class AIWorkspace {
         let excluded = reports[target]?.coverage.compactMap { $0.state == .excluded ? $0.path : nil } ?? []
         return AIHistory.key(for: target, deep: deepScan, roots: scanRoots, excluded: excluded,
                              overrides: mac.historyOverrides)
+    }
+
+    var comparisonLocations: [AIPinnedScan.Location] {
+        guard preferences.trackHistory, !busy, !cancelled else { return [] }
+        return targets.compactMap { target in
+            guard let report = reports[target], AIHistory.complete(report),
+                  let time = checkedAt[target] else { return nil }
+            return AIPinnedScan.Location(target: target, scope: historyKey(target), checked: time, items: report.items)
+        }
+    }
+
+    func pinScan() {
+        let locations = comparisonLocations
+        guard !locations.isEmpty else { return }
+        preferences.history.pinned = AIPinnedScan(deep: deepScan, locations: locations)
     }
 
     private func finishHistory(_ completed: [AITarget]) {
@@ -402,6 +434,7 @@ final class AIWorkspace {
     }
 
     private func scan(dockerOnly: Bool = false) async {
+        if case .changes = focus { focus = nil }
         // A stopped Docker refresh leaves the previous Mac pass intact.
         // Only a full pass or its recovery can advance the full-scan clock.
         if !dockerOnly { fullScanPending = true }

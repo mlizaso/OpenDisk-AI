@@ -89,6 +89,9 @@ struct AIRule: Hashable, Sendable {
         AIRule("OpenCode", .caches, ".cache/opencode"),
         AIRule("Cursor", .logs, ".cursor-server/data/logs"),
         AIRule("Hugging Face", .models, ".cache/huggingface/hub"),
+        AIRule("Hugging Face", .caches, ".cache/huggingface/datasets", .directory, reviewOnly: true),
+        AIRule("Hugging Face", .caches, ".cache/huggingface/xet", .directory, reviewOnly: true),
+        AIRule("vLLM", .caches, ".cache/vllm/torch_compile_cache", .directory, reviewOnly: true),
         AIRule("LM Studio", .models, ".lmstudio/models"),
         AIRule("Ollama", .models, ".ollama/models", .directory),
         AIRule("Ollama", .logs, ".ollama/logs"),
@@ -103,6 +106,7 @@ struct AIRule: Hashable, Sendable {
           }
       }
       + [AIRule("GitHub Copilot", .sessions, ".copilot/history-session-state", reviewOnly: true)]
+      + servers.flatMap { editorData(tool: $0.tool, base: $0.path + "/globalStorage") }
 
     // A removable workspace can contain a copy of a read-only store.
     static let protectedStoreNames = homeRules
@@ -110,7 +114,7 @@ struct AIRule: Hashable, Sendable {
         .map { ($0.relativePath as NSString).lastPathComponent }
     static let protectedDirectoryPaths = (homeRules + projectRules)
         .filter { $0.reviewOnly && $0.layout != .file }
-        .map(\.relativePath) + [".cursor/rules"]
+        .map(\.relativePath) + projectInstructionDirectories
 
     // A database's recent writes can still be in its journal. Match only
     // the named stores and keep every part out of cleanup.
@@ -120,22 +124,27 @@ struct AIRule: Hashable, Sendable {
         }
     }
 
-    private static let macEditors = [
+    private static let editors = [
         (folder: "Code", tool: "VS Code"), (folder: "Code - Insiders", tool: "VS Code"),
         (folder: "Cursor", tool: "Cursor"), (folder: "Windsurf", tool: "Windsurf")
     ]
 
-    private static let serverEditorStorage: [Self] = [".vscode-server", ".vscode-server-insiders"].map {
-        AIRule("VS Code", .sessions, "\($0)/data/User/workspaceStorage", reviewOnly: true)
+    private static let servers = [
+        (path: ".vscode-server/data/User", tool: "VS Code"),
+        (path: ".vscode-server-insiders/data/User", tool: "VS Code"),
+        (path: ".cursor-server/data/User", tool: "Cursor")
+    ]
+    private static let serverEditorStorage: [Self] = servers.map {
+        AIRule($0.tool, .sessions, $0.path + "/workspaceStorage", reviewOnly: true)
     }
 
     // Only the named chat folders under each workspace ID are AI data.
-    static let macEditorStorage: [Self] = macEditors.map { editor in
+    static let macEditorStorage: [Self] = editors.map { editor in
         AIRule(editor.tool, .sessions, "Library/Application Support/\(editor.folder)/User/workspaceStorage",
                reviewOnly: true)
     } + serverEditorStorage
-    static let linuxEditorStorage: [Self] = ["Code", "Code - Insiders"].map {
-        AIRule("VS Code", .sessions, ".config/\($0)/User/workspaceStorage", reviewOnly: true)
+    static let linuxEditorStorage: [Self] = editors.map { editor in
+        AIRule(editor.tool, .sessions, ".config/\(editor.folder)/User/workspaceStorage", reviewOnly: true)
     } + serverEditorStorage
     static let editorChatFolders = ["chatSessions", "chatEditingSessions"]
     static let copilotChatFolders: [String: AIKind] = [
@@ -160,6 +169,10 @@ struct AIRule: Hashable, Sendable {
     static let macRules: [Self] = [
         AIRule("ChatGPT", .caches, "Library/Caches/com.openai.chat", .directory),
         AIRule("ChatGPT", .caches, "Library/Containers/com.openai.chat/Data/Library/Caches", .directory),
+        AIRule("ChatGPT", .sessions, "Library/Containers/com.openai.chat/Data/Library/Application Support/com.openai.chat",
+               .directory, reviewOnly: true),
+        AIRule("ChatGPT", .logs, "Library/Containers/com.openai.chat/Data/Library/Logs/com.openai.chat",
+               reviewOnly: true),
         AIRule("ChatGPT", .logs, "Library/Logs/com.openai.chat"),
         AIRule("ChatGPT", .sessions, "Library/Application Support/com.openai.chat", .directory, reviewOnly: true),
         AIRule("Codex", .caches, "Library/Caches/com.openai.codex", .directory),
@@ -174,19 +187,32 @@ struct AIRule: Hashable, Sendable {
         ["Cache", "Code Cache", "GPUCache"].map {
             AIRule(tool, .caches, "Library/Application Support/\(tool)/\($0)", .directory)
         }
-    } + macEditors.flatMap { editor -> [Self] in
-        let base = "Library/Application Support/\(editor.folder)/User/globalStorage"
-        let reviewOnly = editor.folder != "Code"
-        return [
-            AIRule("Cline", .sessions, "\(base)/saoudrizwan.claude-dev/tasks", reviewOnly: reviewOnly),
-            AIRule("Roo Code", .sessions, "\(base)/rooveterinaryinc.roo-cline/tasks", reviewOnly: reviewOnly),
-            AIRule(editor.tool, .sessions, "\(base)/emptyWindowChatSessions", .directory, reviewOnly: true),
-            AIRule(editor.tool, .sessions, "\(base)/transferredChatSessions", .directory, reviewOnly: true)
+    } + editors.flatMap { editor in
+        editorData(tool: editor.tool, base: "Library/Application Support/\(editor.folder)/User/globalStorage",
+                   allowTaskCleanup: editor.folder == "Code")
+    }
+
+    static let linuxRules: [Self] = editors.flatMap { editor in
+        editorData(tool: editor.tool, base: ".config/\(editor.folder)/User/globalStorage")
+    }
+
+    // Keep the existing Mac VS Code task rule. Additional editor matches are inventory only.
+    private static func editorData(tool: String, base: String, allowTaskCleanup: Bool = false) -> [Self] {
+        [
+            AIRule("Cline", .sessions, "\(base)/saoudrizwan.claude-dev/tasks", reviewOnly: !allowTaskCleanup),
+            AIRule("Roo Code", .sessions, "\(base)/rooveterinaryinc.roo-cline/tasks", reviewOnly: !allowTaskCleanup),
+            AIRule("Kilo Code", .sessions, "\(base)/kilocode.kilo-code/tasks", reviewOnly: true),
+            AIRule(tool, .sessions, "\(base)/emptyWindowChatSessions", .directory, reviewOnly: true),
+            AIRule(tool, .sessions, "\(base)/transferredChatSessions", .directory, reviewOnly: true)
         ]
     }
 
     static let projectMarkers: Set<String> = [
         "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules"
+    ]
+    static let projectInstructionFiles = [".github/copilot-instructions.md", ".claude/CLAUDE.md"]
+    static let projectInstructionDirectories = [
+        ".claude/rules", ".cursor/rules", ".windsurf/rules", ".clinerules", ".github/instructions"
     ]
     static let projectRules = [
         AIRule("Cursor", .scratch, ".cursor/worktrees", reviewOnly: true),

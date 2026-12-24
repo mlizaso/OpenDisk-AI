@@ -280,17 +280,31 @@ private struct AIKeepView: View {
 private struct AIProjectsView: View {
     let workspace: AIWorkspace
     @State private var projects: [AIProject]?
+    @State private var query = ""
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Text("Project names come from folder layouts. Matching names across locations are grouped as a hint. Inspect paths before cleanup.")
             .foregroundStyle(.secondary)
         if let projects {
+            var search = AIItemSearch(query)
+            let shown = projects.filter { search.matches($0) }
+            if !projects.isEmpty {
+                HStack {
+                    TextField("Find a project, tool or location", text: $query)
+                        .textFieldStyle(.roundedBorder)
+                    if !query.isEmpty { Button("Clear") { query = "" }.buttonStyle(.link) }
+                    Text("\(shown.count) of \(projects.count) projects")
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
             if projects.isEmpty {
                 ContentUnavailableView("No projects found", systemImage: "folder",
                                        description: Text("Try a deep scan or add project folders in Scan coverage."))
+            } else if shown.isEmpty {
+                ContentUnavailableView("No matching projects", systemImage: "magnifyingglass")
             }
-            List(projects) { project in
+            List(shown) { project in
                 DisclosureGroup {
                     ForEach(project.groups) { group in
                         HStack {
@@ -298,6 +312,10 @@ private struct AIProjectsView: View {
                             Spacer()
                             Text(group.id.target.name).foregroundStyle(.secondary)
                             Text(ByteFormatter.formatFileSize(group.bytes)).monospacedDigit()
+                            Button("View source") {
+                                workspace.inspect(.projectSource(project.id, group.id), in: .target(group.id.target))
+                                dismiss()
+                            }.buttonStyle(.link)
                         }
                     }
                     HStack {
@@ -332,6 +350,7 @@ private struct AIProjectsView: View {
 private struct AIGrowthView: View {
     let workspace: AIWorkspace
     @State private var days = 0
+    @State private var files = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -339,6 +358,21 @@ private struct AIGrowthView: View {
             ContentUnavailableView("History is off", systemImage: "clock",
                                    description: Text("Turn on local size history in Settings to compare future scans."))
         } else {
+            Picker("Growth details", selection: $files) {
+                Text("Tool history").tag(false)
+                Text("File changes").tag(true)
+            }.pickerStyle(.segmented)
+            if files {
+                AIFileChangesView(workspace: workspace)
+            } else {
+                toolHistory
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var toolHistory: some View {
+        Group {
             Picker("Compare against", selection: $days) {
                 Text("Previous scan").tag(0)
                 Text("1 day ago").tag(1)

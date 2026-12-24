@@ -19,12 +19,21 @@ struct DockerScan {
                 "/opt/models/pt/hub/checkpoints/model.pt", "/opt/data/opencode/log/run",
                 "/root/.vscode-server/data/User/workspaceStorage/abc/chatSessions",
                 "/root/.vscode-server/data/User/workspaceStorage/abc/GitHub.copilot-chat/transcripts",
+                "/root/.cursor-server/data/User/workspaceStorage/abc/chatSessions",
+                "/root/.cursor-server/data/User/globalStorage/rooveterinaryinc.roo-cline/tasks/task",
                 "/root/.copilot/history-session-state/session",
-                "/root/.codex/tmp/training",
+                "/root/.codex/tmp/training", "/root/.codex/tmp/local",
             ]
             if deep {
                 expected.insert("/workspaces/team/.repo/.codex/log/example")
                 expected.insert("/app/team/.hidden/.claude/history.jsonl")
+                expected.insert("/app/team/.backup/state_5.sqlite-shm")
+                expected.insert("/app/team/.backup/archived_sessions/run/chat.jsonl")
+                expected.insert("/app/team/.backup/tmp/local")
+                expected.insert("/src/assistant/history.jsonl")
+                expected.insert("/src/assistant/projects/demo/session.jsonl")
+                expected.insert("/src/assistant/file-history/restore")
+                expected.insert("/code/exports/opencode.db-journal")
                 expected.insert("/app/team/repo/standalone.gguf")
                 expected.insert("/app/team/repo/weights.SAFETENSORS")
                 expected.insert("/app/team/repo/.vscode-server-insiders/data/User/workspaceStorage/id/chatEditingSessions")
@@ -48,6 +57,7 @@ struct DockerScan {
                   coveredOnce("/workspaces/team/mounted", .excluded), coveredOnce("/app/team/mounted", .excluded),
                   coveredOnce("/app/team/models--mounted", .excluded),
                   coveredOnce("/tmp/jobs/mounted", .excluded),
+                  coveredOnce("/root/.codex/tmp/mounted", .excluded),
                   coveredOnce("/app/team", .checked), coveredOnce("/app/team/repo", .checked),
                   coveredOnce("/app/team/alias", .excluded),
                   let first = links.first, first.bytes > 0, AIAllocation(links).total(links) == first.bytes else {

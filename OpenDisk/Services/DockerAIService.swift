@@ -9,19 +9,28 @@ struct DockerAIService: Sendable {
         AIRule($0.tool, .scratch, $0.relativePath, .directory, reviewOnly: true)
     }
     private static let agentScratch = AIRule("AI Agent", .scratch, "scratch", .directory, reviewOnly: true)
-    private static let homeRules = AIRule.homeRules + AIRule.projectRules
+    private static let homeRules = AIRule.homeRules + AIRule.linuxRules + AIRule.projectRules
     private static let modelRoots = homeRules.filter { $0.kind == .models }.map(\.relativePath).joined(separator: ":")
     private static let rules = homeRules + AIRule.temporaryRules + numberedWorkspaces + [agentScratch]
         + AIRule.projectCaches.map(\.rule)
-    private static let protectedDirectories = AIRule.protectedDirectoryPaths + AIRule.linuxEditorStorage.map(\.relativePath) + [
-        ".claude/rules", ".cache/huggingface/hub/blobs", ".cache/huggingface/hub/.locks",
-    ]
-    private static let instructionFiles = AIRule.projectMarkers.sorted() + [".github/copilot-instructions.md"]
-    private static let projectInstructions = instructionFiles + [".claude/rules", ".cursor/rules"]
-    private static let storeMarkers = (AIRule.protectedStoreNames + protectedDirectories + instructionFiles
-        + [".claude/projects/*/tool-results"]).joined(separator: ":")
+    private static let protectedDirectories = AIRule.protectedDirectoryPaths + AIRule.linuxEditorStorage.map(\.relativePath)
+        + AIRule.linuxRules.filter { $0.reviewOnly && $0.layout != .file }.map(\.relativePath)
+        + [".cache/huggingface/hub/blobs", ".cache/huggingface/hub/.locks"]
+    private static let instructionFiles = AIRule.projectMarkers.sorted() + AIRule.projectInstructionFiles
+    // A trailing slash distinguishes directory markers from files such as .clinerules.
+    private static let projectInstructions = instructionFiles + AIRule.projectInstructionDirectories.map { $0 + "/" }
+    private static let storeMarkers = (AIRule.protectedStoreNames + protectedDirectories.map { $0 + "/" } + instructionFiles
+        + [".claude/projects/*/tool-results/"]).joined(separator: ":")
     private static let projectMarkers = Set((homeRules + AIRule.linuxEditorStorage).map { String($0.relativePath.prefix { $0 != "/" }) })
-        .union(AIRule.projectMarkers).union(["scratch", ".github"]).sorted().joined(separator: ":")
+        .union(projectInstructions.map { String($0.prefix { $0 != "/" }) }).union(["scratch"]).sorted().joined(separator: ":")
+    private static let codexDatabases = AIRule.homeRules.filter {
+        $0.layout == .file && $0.reviewOnly && $0.relativePath.hasPrefix(".codex/")
+    }.map { ($0.relativePath as NSString).lastPathComponent }.joined(separator: ":")
+
+    private static func directoryNames(in prefix: String) -> String {
+        homeRules.filter { $0.layout != .file && $0.relativePath.hasPrefix(prefix + "/") }
+            .map { String($0.relativePath.dropFirst(prefix.count + 1).prefix { $0 != "/" }) }.joined(separator: ":")
+    }
 
     init(executable: URL? = nil, timeout: Duration = .seconds(60), inventoryLimit: Int = 32 * 1024 * 1024) {
         let paths = [
@@ -151,12 +160,15 @@ struct DockerAIService: Sendable {
 
     private static func arguments(_ target: AITarget, host: String, inspection: Inspection,
                                   item: AIItem? = nil, deep: Bool = false) -> [String] {
+        let markers = projectMarkers + (deep ? ":" + AIRule.protectedStoreNames.joined(separator: ":") : "")
         var args = ["--host", host, "exec", target.id, "/bin/sh", "-c", Self.script, "opendisk",
                     host, target.id, item?.path ?? "", item?.fingerprint ?? "", Self.storeMarkers,
-                    inspection.excludedPaths, inspection.workingDirectory, Self.projectMarkers,
+                    inspection.excludedPaths, inspection.workingDirectory, markers,
                     Self.projectInstructions.joined(separator: ":"), deep ? "deep" : "quick",
                     AIRule.editorChatFolders.joined(separator: ":"),
-                    AIRule.copilotChatFolders.keys.sorted().joined(separator: ":"), Self.modelRoots]
+                    AIRule.copilotChatFolders.keys.sorted().joined(separator: ":"), Self.modelRoots,
+                    Self.codexDatabases, directoryNames(in: ".codex"), directoryNames(in: ".claude"),
+                    directoryNames(in: ".cache/huggingface")]
         for (index, rule) in Self.rules.enumerated() {
             if item != nil && rule.reviewOnly { continue }
             let scope: String
@@ -165,6 +177,15 @@ struct DockerAIService: Sendable {
             else if let cache = AIRule.projectCaches.first(where: { $0.rule == rule }) { scope = "build:" + cache.manifest }
             else { scope = index < homeRules.count ? "home" : "tmp" }
             args += [String(index), scope, rule.relativePath, rule.layout.rawValue]
+            // Keep the original index for attribution. Only deep project scans
+            // receive the additional read-only matches for relocated data.
+            if item == nil && deep && scope == "home" {
+                if rule.layout == .file && rule.reviewOnly {
+                    args += ["r\(index)", "database", (rule.relativePath as NSString).lastPathComponent, "file"]
+                } else if rule.relativePath.hasPrefix(".codex/") || rule.relativePath.hasPrefix(".claude/") {
+                    args += ["r\(index)", "profile", rule.relativePath, rule.layout.rawValue]
+                }
+            }
         }
         if item == nil {
             // Editor storage is a search root, never a numeric removal rule.
@@ -249,6 +270,7 @@ struct DockerAIService: Sendable {
         var seen: [String: Int] = [:]
         var excluded = Set<Data>()
         var workspace: String?
+        var readOnlyReason: String?
         var ended = false
         var field = Data()
         var tag: String?
@@ -302,7 +324,15 @@ struct DockerAIService: Sendable {
         mutating func consumeField(host: String) throws {
             guard let tag else {
                 guard let value = String(data: field, encoding: .utf8) else { throw Failure.invalid }
-                if value == "end" { ended = true } else { self.tag = value }
+                switch value {
+                case "end": ended = true
+                case "readonly":
+                    guard readOnlyReason == nil, report.items.isEmpty, workspace == nil else { throw Failure.invalid }
+                    let detail = "Read-only inventory. This container needs sha256sum to verify removals."
+                    readOnlyReason = detail
+                    note("Removal requirements", .checked, detail)
+                default: self.tag = value
+                }
                 return
             }
             if count == 0 {
@@ -365,7 +395,9 @@ struct DockerAIService: Sendable {
             let source = tag.dropFirst(results || directModel ? 1 : 0)
             let uncertain = source.hasPrefix("?")
             let project = source.hasPrefix("!")
-            let index = Int(source.dropFirst(uncertain || project ? 1 : 0))
+            let splitStore = source.hasPrefix("^")
+            let relocated = source.hasPrefix("r")
+            let index = Int(source.dropFirst(uncertain || project || splitStore || relocated ? 1 : 0))
             let rule: AIRule
             if tag == "model" {
                 guard deep, count == 1, let workspace else { throw Failure.invalid }
@@ -385,9 +417,15 @@ struct DockerAIService: Sendable {
                 rule = chat
             } else {
                 guard let index, rules.indices.contains(index),
+                      !splitStore || rules[index].layout == .children,
                       !directModel || rules[index].kind == .models,
                       !results || rules[index].relativePath == ".claude/projects" else { throw Failure.invalid }
                 rule = rules[index]
+                if relocated {
+                    guard deep, workspace != nil, !directModel,
+                          (rule.layout == .file && rule.reviewOnly) || rule.relativePath.hasPrefix(".codex/") ||
+                            rule.relativePath.hasPrefix(".claude/") else { throw Failure.invalid }
+                }
             }
             let layout: AIRule.Layout = results ? .directory : rule.layout
             var records = metadata.split(separator: "\n")
@@ -410,6 +448,7 @@ struct DockerAIService: Sendable {
                     warn("Skipped invalid or protected container paths.")
                     continue
                 }
+                if relocated, let workspace, !path.utf8.starts(with: (workspace + "/").utf8) { throw Failure.invalid }
                 // The session walk also sees adjacent checkpoints in Deep
                 // mode. Preserve batch offsets and keep these out of cleanup.
                 var itemRule = rule
@@ -423,7 +462,7 @@ struct DockerAIService: Sendable {
                 var bytes: Int64 = 0, latest: Int64 = 0
                 var measured = false
                 var sharedFiles: [String: Int64] = [:]
-                var protection: String? = rule.reviewOnly ? "Review only. May contain work or recovery data." : nil
+                var protection = rule.reviewOnly ? "Review only. May contain work or recovery data." : readOnlyReason
                 var projectName: String?
                 var discovery: String?
                 if standalone {
@@ -432,13 +471,13 @@ struct DockerAIService: Sendable {
                     if tag == "model" { projectName = path.split(separator: "/").dropLast().last.map(String.init) }
                 }
                 if tag == "editor" {
-                    discovery = "VS Code workspace · \(rule.relativePath)"
-                    if workspace != nil {
-                        for storage in AIRule.linuxEditorStorage {
-                            if let range = path.range(of: "/\(storage.relativePath)/", options: .backwards) {
+                    for storage in AIRule.linuxEditorStorage {
+                        if let range = path.range(of: "/\(storage.relativePath)/", options: .backwards) {
+                            discovery = "\(storage.tool) workspace · \(rule.relativePath)"
+                            if workspace != nil {
                                 projectName = path[..<range.lowerBound].split(separator: "/").last.map(String.init)
-                                break
                             }
+                            break
                         }
                     }
                 }
@@ -450,7 +489,21 @@ struct DockerAIService: Sendable {
                         projectName = location[..<range.lowerBound].split(separator: "/").last.map(String.init)
                     }
                 }
+                if relocated {
+                    let database = rule.reviewOnly && rule.layout == .file
+                    let name = (rule.relativePath as NSString).lastPathComponent
+                    protection = "Review only. Possible copy of \(rule.tool) data."
+                    discovery = database ? "Deep scan · database filename" : "Recognized \(rule.tool) home · \(name)"
+                    if rule.layout == .files {
+                        if let range = path.range(of: "/\(name)/", options: .backwards) {
+                            projectName = path[..<range.lowerBound].split(separator: "/").last.map(String.init)
+                        }
+                    } else {
+                        projectName = path.split(separator: "/").dropLast(rule.layout == .children ? 2 : 1).last.map(String.init)
+                    }
+                }
                 if uncertain { protection = "Review only. Custom path could contain unrelated work." }
+                if splitStore { protection = "Review only. Other parts of this location are mounted." }
                 if directModel {
                     protection = "Review only. Configured model store."
                     discovery = "Configured \(rule.tool) store · \(path.split(separator: "/").last ?? "")"
@@ -562,13 +615,19 @@ struct DockerAIService: Sendable {
     instruction_names=$9
     shift 9
     scan_mode=$1 chat_folders=$2 copilot_folders=$3 model_roots=:$4:
-    shift 4
+    codex_databases=$5 codex_folders=:$6: claude_folders=:$7: hf_folders=:$8:
+    shift 8
     gguf= safetensors=
     if [ "$scan_mode" = deep ]; then gguf='?*.gguf' safetensors='?*.safetensors'; fi
     fmt='%d %i %f %h %b %s %Y %Z'
     export fmt
-    for tool in stat find sha256sum; do command -v "$tool" >/dev/null || exit 44; done
+    for tool in stat find; do command -v "$tool" >/dev/null || exit 44; done
     [ -r /proc/self/mountinfo ] || exit 44
+    # Verification runs inside the container only during removal.
+    if ! command -v sha256sum >/dev/null; then
+        [ -z "$wanted" ] || exit 44
+        printf 'readonly\0'
+    fi
 
     # A discovery root can have mounted descendants. A measured item cannot.
     overlaps_mount() {
@@ -631,8 +690,8 @@ struct DockerAIService: Sendable {
             marker=${markers%%:*}
             markers=${markers#*:}
             case "$marker" in
-                */*.md) set -- "$@" -o -type f -path "*/$marker" ;;
-                */*) set -- "$@" -o -type d -path "*/$marker" ;;
+                */) set -- "$@" -o -type d -path "*/${marker%/}" ;;
+                */*) set -- "$@" -o -type f -path "*/$marker" ;;
                 *) set -- "$@" -o -type f -iname "$marker" ;;
             esac
         done
@@ -887,24 +946,34 @@ struct DockerAIService: Sendable {
                 scratch) [ "$scope" = scratch ] || continue; base=$home ;;
                 project)
                     [ -z "$wanted" ] || return
-                    if [ "${scope%%:*}" = build ]; then
+                    if [ "$scope" = profile ]; then
+                        case "${relative%%/*}" in
+                            .codex) [ "$found_codex" = yes ] || continue ;;
+                            .claude) [ "$found_claude" = yes ] || continue ;;
+                            *) continue ;;
+                        esac
+                        base="$home/${relative#*/}"
+                    elif [ "$scope" = database ]; then
+                        [ "$search_profiles" = yes ] || continue
+                    elif [ "${scope%%:*}" = build ]; then
                         manifest=$home/${scope#*:}
                         if [ "$nested_mounts" = yes ] && ! unmounted "$manifest" parent; then continue; fi
                         [ ! -L "$manifest" ] && [ -f "$manifest" ] || continue
                         marked=no instructions=$instruction_names:
                         while [ -n "$instructions" ]; do
-                            instruction=${instructions%%:*}
+                            marker=${instructions%%:*}
+                            instruction=${marker%/}
                             instructions=${instructions#*:}
                             probe=$home/$instruction
                             if [ "$nested_mounts" = yes ] && ! unmounted "$probe" parent; then continue; fi
                             [ ! -L "$home/${instruction%%/*}" ] && [ ! -L "$probe" ] || continue
-                            # Personal Claude rules do not identify a project.
-                            if [ "$instruction" = .claude/rules ] && {
+                            # Personal Claude instructions do not identify a project.
+                            if [ "${instruction%%/*}" = .claude ] && {
                                 [ "$home." = "$user_home_path" ] || [ "$home/.claude." = "$claude_home" ] ||
                                 [ "${home%/*}" = /home ]
                             }; then continue; fi
-                            case "$instruction" in
-                                */rules) [ -d "$probe" ] || continue ;;
+                            case "$marker" in
+                                */) [ -d "$probe" ] || continue ;;
                                 *) [ -f "$probe" ] || continue ;;
                             esac
                             marked=yes
@@ -917,19 +986,27 @@ struct DockerAIService: Sendable {
                     else
                         [ "$scope" = home ] || continue
                     fi
-                    # Editor batches have their own read-only tag in both scopes.
-                    if [ "$layout" != editor ]; then index=!$index; fi ;;
+                    # Editor and relocated batches have their own read-only tags.
+                    case "$index" in [0-9]*) index=!$index ;; esac ;;
                 *) [ "$scope" = "$area" ] || continue ;;
             esac
             # A direct model root is checked one named child at a time.
             if [ "$area" != uid ] && { [ "$base." = "$ollama_models" ] || [ "$base." = "$hf_hub" ]; }; then continue; fi
+            split_store=no
             if [ "$nested_mounts" = yes ]; then
                 # A renamed group is a search root, never a measured or removable item.
                 if [ "$area" = scratch ]; then
                     if ! unmounted "$base/.git" parent; then skipped; continue; fi
                 elif [ "$layout" = editor ]; then
                     if ! unmounted "$base" parent; then skipped; continue; fi
-                elif ! unmounted "$base"; then skipped; continue; fi
+                elif ! unmounted "$base"; then
+                    # A local child beside a mount is useful for inventory. Removal
+                    # continues to require the entire catalog location to be clear.
+                    if [ -z "$wanted" ] && [ "$layout" = children ] && unmounted "$base" parent; then
+                        split_store=yes
+                        case "$index" in [0-9]*) index=^$index ;; esac
+                    else skipped; continue; fi
+                fi
             fi
             [ -e "$base" ] || [ -L "$base" ] || continue
             if [ "$nested_mounts" = no ] && ! unmounted "$base"; then skipped; continue; fi
@@ -1004,6 +1081,7 @@ struct DockerAIService: Sendable {
                 directory|file) inspect_item "$base" ;;
                 children)
                     for entry in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+                        if [ "$split_store" = yes ] && ! unmounted "$entry"; then skipped "$entry"; continue; fi
                         if [ "$relative" = apptec-agent ] && physical "$entry" && [ -d "$entry/worktrees" ]; then
                             if [ ! -e "$entry/.git" ] && [ ! -L "$entry/.git" ] && [ -d "$entry/scratch" ]; then
                                 inspect_item "$entry/scratch"
@@ -1103,6 +1181,37 @@ struct DockerAIService: Sendable {
             search_workers "$child" "$(($2 + 1))" "$nested_mounts"
         done
     }
+    # Recognize renamed homes only from independent catalog markers. A mounted
+    # or linked marker cannot turn an ordinary project into a tool home.
+    profile_marker() {
+        if [ "$4" = yes ] && ! unmounted "$1/$2" parent; then return 1; fi
+        [ ! -L "$1/$2" ] || return 1
+        if [ "$3" = file ]; then [ -f "$1/$2" ]; else [ -d "$1/$2" ]; fi
+    }
+    codex_layout() {
+        [ "$1." != "$codex_home" ] || return 1
+        profile_marker "$1" sessions dir "$2" || profile_marker "$1" archived_sessions dir "$2" || return 1
+        stores=$codex_databases:
+        while [ -n "$stores" ]; do
+            profile_marker "$1" "${stores%%:*}" file "$2" && return 0
+            stores=${stores#*:}
+        done
+        return 1
+    }
+    claude_layout() {
+        [ "$1." != "$claude_home" ] && profile_marker "$1" history.jsonl file "$2" &&
+            profile_marker "$1" projects dir "$2" && profile_marker "$1" file-history dir "$2"
+    }
+    # WORKDIR may be inside a measured copy. Never look for marker files
+    # in ancestors above the project roots.
+    project_roots="/workspace /workspaces /projects /app /src /code"
+    inside_workspace() {
+        for folder in "$working_dir" $project_roots; do
+            [ -n "$folder" ] || continue
+            case "$1/" in "$folder/"*) return 0 ;; esac
+        done
+        return 1
+    }
     # WORKDIR must respect the same boundaries as a walk from a parent root.
     project_directory() {
         model_store "$1" && return 1
@@ -1124,9 +1233,22 @@ struct DockerAIService: Sendable {
         if [ "${1%/*}." = "$cache_home" ]; then
             case "$cache_dirs" in *":${1##*/}:"*) return 1 ;; esac
         fi
+        if [ "${1%/*}." = "$hf_home" ]; then
+            case "$hf_folders" in *":${1##*/}:"*) return 1 ;; esac
+        fi
+        if [ "$scan_mode" = deep ]; then
+            case "$codex_folders" in
+                *":${1##*/}:"*)
+                    if inside_workspace "${1%/*}" && codex_layout "${1%/*}" "${2:-$root_has_mounts}"; then return 1; fi ;;
+            esac
+            case "$claude_folders" in
+                *":${1##*/}:"*)
+                    if inside_workspace "${1%/*}" && claude_layout "${1%/*}" "${2:-$root_has_mounts}"; then return 1; fi ;;
+            esac
+        fi
         case "${1##*/}" in
             .git|worktrees|node_modules|.venv|__pycache__|.build|.turbo|.pytest_cache) return 1 ;;
-            hub) case "${1%/*}." in "$hf_home"|"$torch_home") return 1 ;; esac ;;
+            hub) [ "${1%/*}." != "$torch_home" ] || return 1 ;;
             opencode) [ "${1%/*}." != "$data_home" ] || return 1 ;;
             scratch) unpaired_scratch "${1%/*}" || return 1 ;;
             *) case ":$project_markers:" in *":${1##*/}:"*) return 1 ;; esac ;;
@@ -1138,16 +1260,31 @@ struct DockerAIService: Sendable {
     project() {
         project_root=$1
         shift
+        found_codex=no found_claude=no
+        if [ "$search_profiles" = yes ]; then
+            codex_layout "$project_root" "$nested_mounts" && found_codex=yes
+            claude_layout "$project_root" "$nested_mounts" && found_claude=yes
+            if [ "$found_codex" = yes ] || [ "$found_claude" = yes ]; then
+                visit project "$project_root" "$@"
+                return
+            fi
+        fi
         names=$project_markers:
         while [ -n "$names" ]; do
             probe=$project_root/${names%%:*}
             names=${names#*:}
-            if [ "$nested_mounts" = yes ] && ! unmounted "$probe" parent; then continue; fi
+            if [ "$nested_mounts" = yes ] && ! unmounted "$probe" parent; then skipped "$probe"; continue; fi
             if [ ! -L "$probe" ] && [ -e "$probe" ]; then
                 visit project "$project_root" "$@"
                 return
             fi
         done
+    }
+    model_filename() {
+        case "$1" in
+            ?*.[gG][gG][uU][fF]|?*.[sS][aA][fF][eE][tT][eE][nN][sS][oO][rR][sS]) return 0 ;;
+            *) return 1 ;;
+        esac
     }
     # A nested WORKDIR has its own budget and was already visited.
     project_children() {
@@ -1156,6 +1293,12 @@ struct DockerAIService: Sendable {
         for child in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
             [ "$child" != "$working_dir" ] || continue
             case "${child##*/}" in .*) [ "$scan_mode" = deep ] || continue ;; esac
+            # After the first omitted folder, avoid path and mount probes for
+            # the other directory names. Reachable models have a separate budget.
+            if [ "$limited" = yes ] && { [ "$depth" -ge 6 ] || [ "$remaining" -le 0 ]; }; then
+                [ "$models_remaining" -gt 0 ] || return
+                model_filename "${child##*/}" || continue
+            fi
             project_directory "$child" || continue
             # A root without mounted descendants needs no mount-table read for
             # each ordinary file. The catalog rechecks every measured path.
@@ -1164,10 +1307,7 @@ struct DockerAIService: Sendable {
             if [ -L "$child" ]; then skipped "$child"; continue; fi
             if [ ! -d "$child" ]; then
                 [ "$scan_mode" = deep ] || continue
-                case "${child##*/}" in
-                    ?*.[gG][gG][uU][fF]|?*.[sS][aA][fF][eE][tT][eE][nN][sS][oO][rR][sS]) ;;
-                    *) continue ;;
-                esac
+                model_filename "${child##*/}" || continue
                 [ -f "$child" ] || continue
                 # Standalone files never consume the project directory budget.
                 if [ "$models_remaining" -le 0 ]; then limited=yes; continue; fi
@@ -1178,7 +1318,11 @@ struct DockerAIService: Sendable {
                 printf '\0'
                 continue
             fi
-            if [ "$depth" -ge 6 ] || [ "$remaining" -le 0 ]; then limited=yes; return; fi
+            if [ "$depth" -ge 6 ] || [ "$remaining" -le 0 ]; then
+                limited=yes
+                if [ "$scan_mode" = deep ] && [ "$models_remaining" -gt 0 ]; then continue; fi
+                return
+            fi
             remaining=$((remaining - 1))
             if [ ! -r "$child" ] || [ ! -x "$child" ]; then denied "$child"; continue; fi
             if ! physical "$child"; then skipped "$child"; continue; fi
@@ -1193,6 +1337,7 @@ struct DockerAIService: Sendable {
     project_tree() {
         tree_root=$1
         shift
+        search_profiles=no
         case "$tree_root" in
             ''|/|/tmp|/tmp/*|/root|/home|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) return ;;
         esac
@@ -1203,7 +1348,7 @@ struct DockerAIService: Sendable {
         if ! physical "$tree_root"; then skipped "$tree_root"; return; fi
         ancestor=$tree_root
         while [ -n "$ancestor" ]; do
-            if ! project_directory "$ancestor"; then skipped "$tree_root"; return; fi
+            if ! project_directory "$ancestor" yes; then skipped "$tree_root"; return; fi
             ancestor=${ancestor%/*}
         done
         # Keep exact WORKDIR matches on broad system paths without walking their children.
@@ -1214,6 +1359,7 @@ struct DockerAIService: Sendable {
                 return ;;
         esac
         printf 'workspace\0%s\0' "$tree_root"
+        if [ "$scan_mode" = deep ]; then search_profiles=yes; fi
         project "$tree_root" "$@"
         remaining=256 models_remaining=4096 depth=0 limited=
         [ "$scan_mode" != deep ] || remaining=4096
@@ -1317,7 +1463,7 @@ struct DockerAIService: Sendable {
     fi
     [ -z "$wanted" ] || exit 42
     project_tree "$working_dir" "$@"
-    for root in /workspace /workspaces /projects /app /src /code; do
+    for root in $project_roots; do
         [ "$root" = "$working_dir" ] || project_tree "$root" "$@"
     done
     if [ -n "$ollama_path" ]; then visit models "$ollama_path" "$@"; fi

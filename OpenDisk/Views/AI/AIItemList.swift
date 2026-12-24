@@ -4,6 +4,7 @@ struct AIItemList: View {
     @Bindable var workspace: AIWorkspace
     let results: AIResults?
     @State private var expanded = Set<AIGroup.ID>()
+    @State private var inspecting: String?
     @State private var planning = false
     @FocusState private var searching: Bool
 
@@ -49,8 +50,7 @@ struct AIItemList: View {
                     Button {
                         planning.toggle()
                     } label: {
-                        Label(preferences.plan == AIPlan() ? "Filters" :
-                                preferences.plan.profile.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                        Label(preferences.plan.filterTitle, systemImage: "line.3.horizontal.decrease.circle")
                             .lineLimit(1)
                     }
                     .popover(isPresented: $planning) {
@@ -67,6 +67,7 @@ struct AIItemList: View {
                     TextField("Search items", text: $workspace.search)
                         .focused($searching)
                         .textFieldStyle(.plain)
+                        .help("Combine words from a path, tool, category, project or container. Put a phrase in double quotes to match it exactly.")
                     if !workspace.search.isEmpty {
                         Button { workspace.search = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -225,7 +226,20 @@ struct AIItemList: View {
             .lineLimit(1).truncationMode(.middle)
             .help(item.path + "\n" + item.matchExplanation)
             Spacer(minLength: 0)
-            Image(systemName: "info.circle").foregroundStyle(.secondary).help(item.matchExplanation)
+            Button {
+                inspecting = item.id
+            } label: {
+                Image(systemName: "info.circle").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Inspect \(item.path)")
+            .help(item.matchExplanation)
+            .popover(isPresented: Binding(
+                get: { inspecting == item.id },
+                set: { if !$0 && inspecting == item.id { inspecting = nil } }
+            )) {
+                details(item, reason: reason)
+            }
             if item.target == .mac {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
@@ -253,10 +267,69 @@ struct AIItemList: View {
                 }.disabled(workspace.busy || workspace.preferences.keep.isUnreadable ||
                            workspace.preferences.keep.projects.contains(project))
             }
-            Button("Copy path") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(item.path, forType: .string)
+            Button("Copy path") { copyPath(item) }
+        }
+    }
+
+    private func details(_ item: AIItem, reason: String?) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(item.tool + " · " + item.kind.title, systemImage: item.kind.symbol)
+                .font(.headline)
+            ScrollView {
+                Text(verbatim: item.path)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 74)
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
+                detail("Location", item.target.name)
+                if item.target != .mac {
+                    detail("Container", String(item.target.id.prefix(12)))
+                    if let image = item.target.image { detail("Image", image) }
+                }
+                if let project = item.projectName { detail("Project", project) }
+                detail("Matched by", item.matchExplanation)
+                detail("Modified", item.modified.formatted(date: .abbreviated, time: .standard))
+                detail("Allocated", "\(ByteFormatter.formatFileSize(item.bytes)) (\(item.bytes.formatted()) bytes)")
+            }
+            if !item.linkedBytes.isEmpty {
+                Text("Hard links share storage. Removing one name may free no space.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            if let reason {
+                Label(reason, systemImage: "lock.fill").foregroundStyle(.secondary)
+            } else if item.target == .mac {
+                Label("Moves to Trash after review.", systemImage: "trash")
+            } else {
+                Label("Permanently deleted after review.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                Button("Copy path") { copyPath(item) }
+                if let project = item.projectName {
+                    Button("View project") {
+                        inspecting = nil
+                        workspace.inspect(.project(project))
+                    }.disabled(workspace.busy)
+                }
+                Spacer()
+                Button("Done") { inspecting = nil }.keyboardShortcut(.cancelAction)
             }
         }
+        .padding(18)
+        .frame(width: 420)
+    }
+
+    private func detail(_ title: String, _ value: String) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            Text(title).foregroundStyle(.secondary)
+            Text(verbatim: value).textSelection(.enabled).lineLimit(3).help(value)
+        }
+    }
+
+    private func copyPath(_ item: AIItem) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(item.path, forType: .string)
     }
 }

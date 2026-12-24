@@ -23,7 +23,7 @@ The app builds with Apple frameworks alone. This fork has its own application id
 
 1. **AI Cleanup** checks known locations on launch. In **Settings**, turn off automatic scanning or exclude Docker for Mac-only scans. Use **Scan** or **Rescan** to update the inventory.
 2. Choose **Deep scan** to search the accessible startup disk and nested Docker project folders for additional tool directories, project-local history and renamed workspaces. An agent folder with paired `scratch` and `worktrees` directories can be recognized even if the parent has a custom name. Ambiguous matches are shown for inspection only. Use **Scan coverage** to check exclusions and limits.
-3. Choose **This Mac**, **Docker** or a container. Click a chart segment or a category to filter the results. Expand a source to check individual paths, sizes, modification dates and protection reasons. On the Mac, the magnifier reveals an item in Finder.
+3. Choose **This Mac**, **Docker** or a container. Click a chart segment or a category to filter the results. Expand a source and click the information icon to see the full path, match reason, project, size, modification time and cleanup status. On the Mac, the magnifier reveals an item in Finder.
 4. Check the items to remove. A group checkbox selects eligible items in the current filtered group. Selections persist across filters and locations. **Review selection** lists everything selected, including hidden rows. Cancel to leave all files in place.
 5. Close affected apps and stop any jobs writing to those paths. Confirm to start cleanup. **Stop after current item** finishes the current operation and skips the rest. The inventory refreshes after cleanup. Use **Last cleanup** to search the results and inspect failed or skipped paths that still appear in the inventory.
 
@@ -31,17 +31,19 @@ The chart shows allocated bytes found, including protected items. Totals count h
 
 ### Plan a cleanup
 
-Use **Command-F** to search by path, project, tool, category, container or image. Sort results by size, modification date or name. Under **Filters**, Conservative shows caches and logs at least 30 days old. Balanced includes caches and logs at least a week old plus scratch and sessions at least 30 days old. Inactive workspaces uses modification time as a hint. Custom lets you combine age in days, minimum size in MB, categories and a tool. The app remembers your filters and lets you save named presets. No profile selects or removes files automatically.
+Use **Command-F** to search by path, project, tool, category, container or image. Combine words such as `docker codex demo` to require all three in the same result. Enclose the entire search in double quotes to match a phrase. An absolute path is treated as one string even when it contains spaces.
+
+Sort results by size, modification date or name. Under **Filters**, Conservative shows caches and logs at least 30 days old. Balanced includes caches and logs at least a week old plus scratch and sessions at least 30 days old. Inactive workspaces uses modification time as a hint. Custom lets you combine age in days, minimum size in MB, categories and a tool. Filter by cleanup status to see eligible items, protected items or only your **Always keep** matches. The app remembers your filters and lets you save named presets. No profile selects or removes files automatically.
 
 Control-click a row to keep its path or project. You can also add Mac files and folders directly under **Always keep**. This protects a kept folder's contents and any cleanup item containing a kept path. A project rule remembers scratch paths it sees until you remove the rule, even if a second worktree later makes the project name ambiguous. Unreadable saved rules pause AI cleanup until you recover or reset them.
 
-The eligibility total updates as items reach age thresholds and when the Mac wakes. The footer flags selections outside the current view. In **Review selection**, search the whole selection, uncheck individual paths, or keep all Docker items. If the search hides any selected items, show them or exclude them before confirming. Cancelling review leaves the original selection intact.
+The eligibility total updates as items reach age thresholds and when the Mac wakes. Use the **eligible here** menu to select eligible results across groups or deselect visible results. The footer flags selections outside the current view. In **Review selection**, search the whole selection, uncheck individual paths, or exclude Docker from this cleanup. If the search hides any selected items, show them or exclude them before confirming. Cancelling review leaves the original selection intact.
 
 ### Understand the inventory
 
 | Sidebar | What it shows |
 | --- | --- |
-| Projects | Related sessions, temporary work, worktrees and caches by project, tool and location. Names come from paths and repository markers. Unrelated repositories with the same name may be grouped together. |
+| Projects | Search by project name, tool or location. Expand a project and choose **View source** to inspect just one tool, category and location. Unrelated repositories with the same name may be grouped together. |
 | What grew? | A chart of local readings and per-tool changes since the previous comparable scan or a reading at least 1, 7 or 14 days earlier. Scan mode, extra Mac folders, configured Mac tool locations and excluded paths affect the baseline. Offline and incomplete targets never count as zero. |
 | Model manager | Local model files, versions, shared storage, incomplete downloads and estimated exclusive space where known. Container models show inventory totals. Model management here is read-only. |
 | Duplicates | Suggestions match name, category and size. **Verify Mac files** compares eligible Mac files of matching length using local SHA-256 hashes. You can exclude sessions before verification. Folders, protected items and containers are excluded. Hard links count once. **Select all but newest** keeps the latest verified copy. Cleanup rechecks that an unchanged copy will remain. No hashes or contents are saved. |
@@ -51,7 +53,9 @@ The eligibility total updates as items reach age thresholds and when the Mac wak
 
 **Settings** offers a menu bar monitor, hourly checks while the app runs and growth notifications. These three options start off. Hourly checks use regular scans and pause while a deep inventory is displayed, a review panel is open, a scan or cleanup is in progress, or items are selected. Alerts sum positive increases across comparable locations.
 
-History stores times and tool totals locally under a hashed identifier for each of the 256 most recent scan scopes. It keeps the first reading of each UTC day and the last two scans for up to 30 days. The expanded catalog in version 1.3 starts a new baseline so newly detected files do not trigger growth alerts on upgrade. Turn history off to clear it. Saved folders and keep rules are separate local preferences.
+To compare individual paths, open **What grew? → File changes** and choose **Pin current scan**. Rescan the same locations and return to this tab. New, larger, smaller and missing paths appear in order of the size difference. A rename can appear as a missing path plus a new one. Hard links can share storage, so these per-path differences need not add up to the change in disk usage. **View current items** opens matching paths without selecting them. The pin stays in memory until you unpin, turn off history or quit. Incomplete or differently scoped locations are skipped.
+
+History stores times and tool totals locally under a hashed identifier for each of the 256 most recent scan scopes. It keeps the first reading of each UTC day and the last two scans for up to 30 days. The expanded catalog in version 1.4 starts a new baseline so newly detected files do not trigger growth alerts on upgrade. Turn history off to clear it. Saved folders and keep rules are separate local preferences.
 
 ### Coverage
 
@@ -59,9 +63,9 @@ History stores times and tool totals locally under a hashed identifier for each 
 | --- | --- |
 | ChatGPT and Codex | Desktop caches and logs, Codex session JSONL files, temporary files, generated images, shell snapshots and backups |
 | Claude and Claude Code | Desktop caches, project transcripts, history, debug logs, snapshots and temporary workspaces |
-| Other assistants and editors | Gemini CLI, GitHub Copilot, Cursor, Windsurf, Aider, Continue, OpenCode, Cline, Roo Code, VS Code and VS Code Insiders |
+| Other assistants and editors | Gemini CLI, GitHub Copilot, Cursor, Windsurf, Aider, Continue, OpenCode, Cline, Roo Code, Kilo Code, VS Code and VS Code Insiders |
 | Agent workspaces | Per-session temporary folders, scratch data, Codex and Claude worktrees, and recognizable workspace structures |
-| Local model tools | Ollama, LM Studio, Hugging Face, Whisper and PyTorch downloads |
+| Local model tools | Ollama, LM Studio, Hugging Face, Whisper and PyTorch downloads, plus vLLM compilation caches |
 
 The [location catalog](OpenDisk/Models/AIInventory.swift) defines the exact matches. See the storage notes for [Claude Code](https://code.claude.com/docs/en/how-claude-code-works), [Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference), [Gemini CLI](https://geminicli.com/docs/cli/auto-memory/) and [OpenCode](https://opencode.ai/docs/cli/providers/). Some databases contain account state, and some files are the only copy of a conversation or generated result. Sensitive mixed stores and uncertain matches stay read-only.
 
@@ -69,7 +73,9 @@ The inventory includes recognized Codex and OpenCode databases and their SQLite 
 
 On Mac, **Deep scan** also looks for standalone copies of those database files and renamed tool homes. It recognizes a Codex home by a known database or companion alongside `sessions` or `archived_sessions`. For Claude Code it looks for `history.jsonl`, `projects` and `file-history` together. Only matching catalog entries are shown, and these extra matches stay read-only.
 
-The scanner checks dedicated chat and editing sessions, Copilot transcripts, resources and debug logs in [VS Code and VS Code Server workspaces](https://github.com/microsoft/AI-Engineering-Coach/blob/main/README.extension.md#supported-harnesses), including Insiders. Generic editor workspace storage stays outside the catalog. Mac scans also recognize Cline and Roo Code tasks in supported editors. Both platforms recognize archived Copilot CLI sessions and saved Claude Code tool results as read-only.
+The scanner checks dedicated chat and editing sessions, Copilot transcripts, resources and debug logs in [VS Code and VS Code Server workspaces](https://github.com/microsoft/AI-Engineering-Coach/blob/main/README.extension.md#supported-harnesses), including Insiders. Mac and Docker scans also check Cursor, Cursor Server and Windsurf. Dedicated global folders can include transferred chats, chats without a workspace, Cline, Roo Code and [Kilo Code tasks](https://github.com/Kilo-Org/kilocode/issues/1506). Generic editor state stays outside the catalog. New editor matches are read-only.
+
+The **Caches** category includes [Hugging Face datasets](https://huggingface.co/docs/datasets/cache), [Xet transfer data](https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache) and the [vLLM compilation cache](https://docs.vllm.ai/en/latest/design/torch_compile/). These folders may contain staged uploads or costly work and stay read-only. Both platforms also protect archived Copilot CLI sessions and saved Claude Code tool results.
 
 For loose model files, add a Mac folder or choose **Deep scan**. Mac and Docker project scans can recognize standalone `.gguf` and `.safetensors` files by extension. These matches stay read-only and appear under **Model manager → Standalone**. Their contents are not verified. When model files are already counted in a larger scratch folder, the folder stays protected. Docker checks up to 4,096 standalone model files per project root in Deep mode, separately from its directory limit.
 

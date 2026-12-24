@@ -13,6 +13,8 @@ struct AIHistory: Codable, Sendable {
     private static let retention: TimeInterval = 30 * 86_400
     private var series = [String: [Sample]]()
     var samples: [Sample] { series.values.flatMap { $0 } }
+    // Session-only, cleared with history. Never persist paths or fingerprints.
+    var pinned: AIPinnedScan?
 
     // Preserve the on-disk samples array and compact older hourly histories on load.
     private enum CodingKeys: CodingKey { case samples }
@@ -38,7 +40,7 @@ struct AIHistory: Codable, Sendable {
         let scope = target == .mac ? [deep ? "deep" : "quick"] + roots.sorted() : (deep ? ["deep"] : [])
         // Change only when discovery coverage changes. New catalog matches
         // can predate the upgrade and must not trigger a growth notification.
-        let input = (["inventory-v2", target.id] + scope).joined(separator: "\0")
+        let input = (["inventory-v3", target.id] + scope).joined(separator: "\0")
         var bytes = Data(input.utf8)
         if target == .mac && !overrides.isEmpty {
             bytes.append(contentsOf: "\0overrides\0".utf8)

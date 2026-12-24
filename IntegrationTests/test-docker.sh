@@ -17,7 +17,8 @@ swiftc -parse-as-library OpenDisk/Models/AIInventory.swift OpenDisk/Services/Doc
     IntegrationTests/DockerScan.swift -o "$work/check"
 container=$(docker --host "$host" run --pull=never --rm -d --network none \
     --workdir /app/team --tmpfs /app/team/mounted --tmpfs /workspaces/team/mounted \
-    --tmpfs /tmp/jobs/mounted --env HF_HOME=/app --env TORCH_HOME=/opt/models/pt \
+    --tmpfs /tmp/jobs/mounted --tmpfs /root/.codex/tmp/mounted \
+    --env HF_HOME=/app --env TORCH_HOME=/opt/models/pt \
     --env OLLAMA_MODELS=/app/team/ --env HF_HUB_CACHE=/app/team --tmpfs /app/team/models--mounted \
     --env XDG_DATA_HOME=/opt/data ubuntu:22.04 sleep 120)
 docker --host "$host" exec "$container" /bin/sh -ec '
@@ -28,9 +29,16 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > "$editor/chatSessions/chat.json"
     echo fixture > "$editor/GitHub.copilot-chat/transcripts/log"
     echo unrelated > "$editor/state.vscdb"
+    cursor=/root/.cursor-server/data/User
+    mkdir -p "$cursor/workspaceStorage/abc/chatSessions" "$cursor/globalStorage/rooveterinaryinc.roo-cline/tasks/task"
+    echo fixture > "$cursor/workspaceStorage/abc/chatSessions/log"
+    echo fixture > "$cursor/globalStorage/rooveterinaryinc.roo-cline/tasks/task/chat.json"
+    echo unrelated > "$cursor/globalStorage/other.json"
     echo fixture > /root/.copilot/history-session-state/session/events.jsonl
     remote=/app/team/repo/.vscode-server-insiders/data/User/workspaceStorage/id
-    mkdir -p "$remote/chatEditingSessions" /root/.codex/tmp/training/checkpoints
+    mkdir -p "$remote/chatEditingSessions" /root/.codex/tmp/training/checkpoints /root/.codex/tmp/local
+    echo fixture > /root/.codex/tmp/local/output
+    echo excluded > /root/.codex/tmp/mounted/output
     echo fixture > "$remote/chatEditingSessions/session"
     echo unrelated > "$remote/state.vscdb"
     echo weights > /root/.codex/tmp/training/checkpoints/final.GGUF
@@ -72,6 +80,17 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > "$results/output.jsonl"
     echo fixture > "$results/output.txt"
     echo fixture > /app/team/.hidden/.claude/history.jsonl
+    mkdir -p /app/team/.backup/archived_sessions/run /app/team/.backup/tmp/local \
+        /src/assistant/projects/demo /src/assistant/file-history/restore /code/exports
+    echo fixture > /app/team/.backup/state_5.sqlite-shm
+    echo fixture > /app/team/.backup/archived_sessions/run/chat.jsonl
+    echo excluded > /app/team/.backup/auth.json
+    echo included-in-scratch > /app/team/.backup/tmp/local/checkpoint.gguf
+    echo fixture > /src/assistant/history.jsonl
+    echo fixture > /src/assistant/projects/demo/session.jsonl
+    echo fixture > /src/assistant/file-history/restore/file
+    echo fixture > /code/exports/opencode.db-journal
+    echo unrelated > /code/exports/other.db
     echo excluded > /app/team/mounted/.codex/log/run
     echo excluded > /app/team/node_modules/repo/.codex/log/run
     echo excluded > /app/team/node_modules/repo/hidden.gguf

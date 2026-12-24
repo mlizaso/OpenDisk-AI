@@ -76,7 +76,15 @@ struct AIPlanner: View {
                 }
             }
             Divider()
-            Toggle("Only show eligible items", isOn: $preferences.plan.eligibleOnly)
+            Picker("Cleanup status", selection: $preferences.plan.status) {
+                ForEach(AIPlan.Status.allCases, id: \.self) { status in
+                    Text(status.rawValue).tag(status)
+                }
+            }
+            if preferences.plan.status == .protected {
+                Text("Includes read-only, recently modified and kept items, and the last verified copy.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 TextField("Save filter as…", text: $name)
                 Button(selectedPreset == nil ? "Save" : "Update") { preferences.savePreset(name) }

@@ -303,6 +303,45 @@ struct AIWorkspaceTests {
         #expect(workspace.selection.isEmpty)
     }
 
+    @Test("Visible bulk operations preserve hidden choices, protections, scan boundaries and selection review")
+    func bulkMenu() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        for path in [".codex/log/a", ".codex/log/recent", ".codex/log/kept", ".codex/cache/b", ".claude/debug/c"] {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("entry".utf8).write(to: url)
+            if !path.hasSuffix("/recent") {
+                try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-7200)], ofItemAtPath: url.path)
+            }
+        }
+        let mac = MacAIService(home: root.path, temporaryDirectories: []) { _ in Issue.record("Unexpected cleanup") }
+        let workspace = AIWorkspace(mac: mac)
+        workspace.preferences.includeDocker = false
+        workspace.start()
+        try await wait(workspace)
+        let kept = try #require(workspace.allItems.first { $0.path.hasSuffix("/kept") })
+        let hidden = try #require(workspace.allItems.first { $0.tool == "Claude Code" })
+        workspace.select([hidden], enabled: true)
+        workspace.search = "Codex"
+        let old = await AIResults.prepare(items: workspace.visibleItems, request: .init(workspace))
+        workspace.updateKeep { _ = $0.locations.insert(.init(kept)) }
+        workspace.selectVisible(old, enabled: true)
+        #expect(workspace.chosen == [hidden])
+        let result = await AIResults.prepare(items: workspace.visibleItems, request: .init(workspace))
+        #expect(result.groups.count == 2 && result.eligibleIDs.count == 2)
+        workspace.selectVisible(result, enabled: true)
+        #expect(workspace.selection.count == 3 && workspace.selection[kept.id] == nil)
+        #expect(workspace.selectionBytes == result.eligibleBytes + hidden.bytes)
+        workspace.selectVisible(result, enabled: false)
+        #expect(workspace.chosen == [hidden])
+        workspace.start()
+        try await wait(workspace)
+        workspace.selectVisible(result, enabled: true)
+        #expect(workspace.selection.isEmpty && workspace.receipts.isEmpty)
+    }
+
     @Test("A review search can exclude visible matches without dropping hidden selections or reordering the snapshot")
     func reviewSearch() {
         let container = AITarget(id: "98bfedcb", name: "training", image: "lab/demo:2")

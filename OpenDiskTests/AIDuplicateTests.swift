@@ -171,6 +171,33 @@ struct AIDuplicateTests {
         }
     }
 
+    @Test("The results menu uses the duplicate-safe estimate and refuses stale filters")
+    func visibleSelection() async throws {
+        try await withCopies(4) { workspace, items, result in
+            try #require(workspace.registerVerified(result))
+            let all = await AIResults.prepare(items: items, request: .init(workspace))
+            #expect(all.eligibleIDs.count == 3)
+            workspace.search = "copy-1"
+            workspace.selectVisible(all, enabled: true)
+            #expect(workspace.selection.isEmpty)
+            let one = await AIResults.prepare(items: items, request: .init(workspace))
+            workspace.selectVisible(one, enabled: true)
+            #expect(workspace.chosen == [items[1]])
+            workspace.search = ""
+            let latest = await AIResults.prepare(items: items, request: .init(workspace))
+            workspace.selectVisible(latest, enabled: true)
+            #expect(workspace.selection.count == 3 && workspace.selectionBytes == latest.eligibleBytes)
+            #expect(workspace.protectedDuplicateIDs.count == 1)
+            workspace.selectVisible(one, enabled: false)
+            #expect(workspace.selection.count == 3)
+            workspace.search = "copy-1"
+            let narrowed = await AIResults.prepare(items: items, request: .init(workspace))
+            workspace.selectVisible(narrowed, enabled: false)
+            #expect(workspace.selection.count == 2 && workspace.selection[items[1].id] == nil)
+            #expect(workspace.receipts.isEmpty)
+        }
+    }
+
     @Test("A missing or changed survivor stops removal", arguments: [true, false])
     func staleSurvivor(missing: Bool) async throws {
         try await withCopies(2) { workspace, items, result in

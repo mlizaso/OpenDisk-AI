@@ -112,6 +112,29 @@ struct AIInventoryScaleTests {
         #expect(filtered.allSatisfy { $0.item.path.contains("version-6/") && $0.warning == nil })
     }
 
+    @Test("Large file comparisons retain path identity and distinguish renamed paths from stable siblings")
+    func compareInventory() async throws {
+        let count = large ? 50_000 : 200
+        let date = Date(timeIntervalSince1970: 1_600_000_000)
+        func logs(start: Int) -> [AIItem] {
+            (start..<(start + count)).map { index in
+                AIItem(target: .mac, tool: "Codex", kind: .logs, path: "/demo/\(index)",
+                       bytes: 4096, modified: date, fingerprint: "", protection: "Fixture")
+            }
+        }
+        let old = AIPinnedScan.Location(target: .mac, scope: "logs", checked: date, items: logs(start: 0))
+        let new = AIPinnedScan.Location(target: .mac, scope: "logs", checked: date.addingTimeInterval(60),
+                                        items: logs(start: count / 2))
+        let pin = AIPinnedScan(deep: false, locations: [old])
+        let start = ContinuousClock.now
+        let comparison = try await pin.compare(with: [new])
+        let filtered = comparison.matching(.added, query: "Mac Codex logs demo")
+        if large { print("Inventory scale · compare and search · \(count) paths · \(start.duration(to: .now))") }
+        #expect(comparison.rows.count == count && filtered.count == count / 2)
+        #expect(Set(comparison.rows.map(\.id)).count == count)
+        #expect(filtered.allSatisfy { $0.current && $0.delta == 4096 })
+    }
+
     @Test("Many histories keep stable IDs and byte totals across search, sort, protection and review")
     @MainActor
     func manyRows() async {
@@ -133,6 +156,7 @@ struct AIInventoryScaleTests {
             if large { print("Inventory scale · \(order.rawValue) · \(count) rows · \(start.duration(to: .now))") }
             #expect(result.visibleIDs.count == count)
             #expect(result.eligibleBytes == total * 4 / 5)
+            #expect(result.eligibleIDs.count == count * 4 / 5)
             #expect(result.groups.count == 1 && result.groups.first?.bytes == total)
         }
         workspace.search = "/team-10/"

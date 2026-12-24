@@ -35,10 +35,10 @@ struct AIModelInventory: Sendable {
         if filter == .all && search.term.isEmpty { return stores }
         return stores.filter { store in
             guard filter.includes(store) else { return false }
-            if search.matches(store.item) { return true }
-            if store.isStandalone { return false }
-            return store.name.localizedCaseInsensitiveContains(search.term)
-                || store.versions.contains { $0.name.localizedCaseInsensitiveContains(search.term) }
+            return search.matches(store.item) { word in
+                !store.isStandalone && (store.name.localizedCaseInsensitiveContains(word)
+                    || store.versions.contains { $0.name.localizedCaseInsensitiveContains(word) })
+            }
         }
     }
 }

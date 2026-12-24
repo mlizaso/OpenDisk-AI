@@ -2,31 +2,53 @@ import Foundation
 
 struct AIItemSearch {
     let term: String
-    private var sources = [AIGroup.ID: Bool]()
+    private let words: [String]
+    private var sources = [AIGroup.ID: [String]]()
 
     init(_ input: String) {
         term = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A pasted absolute path can contain spaces. Preserve it as a single
+        // substring so it cannot broaden a cleanup review unexpectedly.
+        if term.count > 2, term.first == "\"", term.last == "\"" {
+            words = [String(term.dropFirst().dropLast())]
+        } else if term.hasPrefix("/") {
+            words = [term]
+        } else {
+            words = term.split(whereSeparator: \.isWhitespace).map(String.init)
+        }
     }
 
-    mutating func matches(_ item: AIItem) -> Bool {
+    mutating func matches(_ item: AIItem, extra: (String) -> Bool = { _ in false }) -> Bool {
         guard !term.isEmpty else { return true }
-        // Thousands of transcripts often share a single source. Only the
-        // path and explicit project hint need a separate search for every row.
         let id = AIGroup.ID(target: item.target, tool: item.tool, kind: item.kind)
-        let source: Bool
-        if let match = sources[id] {
-            source = match
-        } else {
-            source = id.tool.localizedCaseInsensitiveContains(term)
-                || id.kind.title.localizedCaseInsensitiveContains(term)
-                || id.target.name.localizedCaseInsensitiveContains(term)
-                || id.target.id.localizedCaseInsensitiveContains(term)
-                || id.target.image?.localizedCaseInsensitiveContains(term) == true
-            sources[id] = source
-        }
         // Inferred project names are already part of the unmodified path.
-        return source || item.path.localizedCaseInsensitiveContains(term)
-            || item.project?.localizedCaseInsensitiveContains(term) == true
+        return remaining(for: id).allSatisfy { word in
+            item.path.localizedCaseInsensitiveContains(word)
+                || item.project?.localizedCaseInsensitiveContains(word) == true || extra(word)
+        }
+    }
+
+    mutating func matches(_ project: AIProject) -> Bool {
+        guard !term.isEmpty else { return true }
+        let name = project.id ?? "Unassigned"
+        return project.groups.contains { group in
+            remaining(for: group.id).allSatisfy { name.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    // Thousands of rows may share a source. Check only the remaining words per row.
+    private mutating func remaining(for id: AIGroup.ID) -> [String] {
+        if let pending = sources[id] { return pending }
+        let pending = words.filter { word in
+            !(id.tool.localizedCaseInsensitiveContains(word)
+              || id.kind.title.localizedCaseInsensitiveContains(word)
+              || id.target.name.localizedCaseInsensitiveContains(word)
+              || id.target.id.localizedCaseInsensitiveContains(word)
+              || id.target.image?.localizedCaseInsensitiveContains(word) == true
+              || (id.target != .mac && "Docker".caseInsensitiveCompare(word) == .orderedSame))
+        }
+        sources[id] = pending
+        return pending
     }
 }
 
@@ -108,9 +130,11 @@ enum AIResultSort: String, CaseIterable, Codable, Sendable {
 
 enum AIResultFocus: Equatable, Sendable {
     case project(String?)
+    case projectSource(String?, AIGroup.ID)
     case tool(String)
     case location(targetID: String, path: Data)
     case unfinished(Set<String>)
+    case changes(Set<String>)
 
     static func location(for target: AITarget, coverage: AICoverage) -> Self? {
         guard coverage.state == .checked || coverage.state == .limited,
@@ -123,17 +147,22 @@ enum AIResultFocus: Equatable, Sendable {
     var title: String {
         switch self {
         case .project(let name): name ?? "Unassigned"
+        case .projectSource(let name, let source): "\(name ?? "Unassigned") · \(source.tool) · \(source.kind.title)"
         case .tool(let name): name
         case .location(_, let path): String(decoding: path, as: UTF8.self)
         case .unfinished: "Unfinished cleanup"
+        case .changes: "Changed files"
         }
     }
 
     func includes(_ item: AIItem) -> Bool {
         switch self {
         case .project(let name): return item.projectName == name
+        case .projectSource(let name, let source):
+            return item.target == source.target && item.kind == source.kind && item.tool == source.tool &&
+                item.projectName == name
         case .tool(let name): return item.tool == name
-        case .unfinished(let ids): return ids.contains(item.id)
+        case .unfinished(let ids), .changes(let ids): return ids.contains(item.id)
         case .location(let targetID, let path):
             guard item.target.id == targetID else { return false }
             // Match the exact directory boundary, retaining Linux filename bytes.
@@ -145,9 +174,11 @@ enum AIResultFocus: Equatable, Sendable {
 }
 
 struct AIResults: Sendable {
+    let request: Request
     let groups: [AIGroup]
     let visibleIDs: Set<String>
     let eligible: [AIGroup.ID: [AIItem]]
+    let eligibleIDs: [String]
     let eligibleBytes: Int64
     let evaluatedAt: Date
     let nextRefresh: Date?
@@ -182,7 +213,8 @@ struct AIResults: Sendable {
         var nextRefresh: Date?
         var search = AIItemSearch(request.query)
         func empty() -> Self {
-            Self(groups: [], visibleIDs: [], eligible: [:], eligibleBytes: 0, evaluatedAt: now, nextRefresh: nil)
+            Self(request: request, groups: [], visibleIDs: [], eligible: [:], eligibleIDs: [],
+                 eligibleBytes: 0, evaluatedAt: now, nextRefresh: nil)
         }
         func eligible(_ item: AIItem) -> Bool {
             item.blockedReason(at: now) == nil && !request.keep.protects(item)
@@ -203,13 +235,24 @@ struct AIResults: Sendable {
             if item.protection == nil, item.ageEligibleAt > now, !request.keep.protects(item) {
                 nextRefresh = min(item.ageEligibleAt, nextRefresh ?? item.ageEligibleAt)
             }
-            if !request.plan.eligibleOnly || eligible(item) { candidates.append(item) }
+            switch request.plan.status {
+            case .all: break
+            case .eligible: guard eligible(item) else { continue }
+            case .protected: guard !eligible(item) else { continue }
+            case .kept: guard !request.keep.isUnreadable, request.keep.protects(item) else { continue }
+            }
+            candidates.append(item)
         }
         guard !Task.isCancelled else { return empty() }
         let groups = AIGroup.make(from: candidates, query: "", kind: nil, sort: request.sort)
         guard !Task.isCancelled else { return empty() }
-        let available = Dictionary(uniqueKeysWithValues: groups.map {
-            ($0.id, request.plan.eligibleOnly ? $0.items : $0.items.filter(eligible))
+        let available = Dictionary(uniqueKeysWithValues: groups.map { group in
+            let selectable: [AIItem] = switch request.plan.status {
+            case .eligible: group.items
+            case .all: group.items.filter(eligible)
+            case .protected, .kept: []
+            }
+            return (group.id, selectable)
         })
         let reserved = request.duplicateLimits.reservations(for: available)
         let bulk = reserved.group.isEmpty ? available : available.mapValues { items in
@@ -217,8 +260,8 @@ struct AIResults: Sendable {
         }
         var combined = available.values.flatMap { $0 }
         if !reserved.total.isEmpty { combined.removeAll { reserved.total.contains($0.id) } }
-        return Self(groups: groups, visibleIDs: Set(groups.lazy.flatMap(\.items).map(\.id)),
-                    eligible: bulk, eligibleBytes: combined.totalBytes,
+        return Self(request: request, groups: groups, visibleIDs: Set(groups.lazy.flatMap(\.items).map(\.id)),
+                    eligible: bulk, eligibleIDs: combined.map(\.id), eligibleBytes: combined.totalBytes,
                     evaluatedAt: now, nextRefresh: nextRefresh)
     }
 }

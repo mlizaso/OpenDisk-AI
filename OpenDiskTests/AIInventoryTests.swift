@@ -36,7 +36,9 @@ struct AIInventoryTests {
     }
 
     @Test func rulesHaveDistinctScopedRoots() {
-        for rules in [AIRule.homeRules + AIRule.macRules, AIRule.temporaryRules] {
+        for rules in [AIRule.homeRules + AIRule.macRules + AIRule.projectRules + AIRule.macEditorStorage,
+                      AIRule.homeRules + AIRule.linuxRules + AIRule.projectRules + AIRule.linuxEditorStorage,
+                      AIRule.temporaryRules] {
             let paths = rules.map(\.relativePath)
             #expect(Set(paths).count == paths.count)
             for path in paths {
@@ -46,6 +48,46 @@ struct AIInventoryTests {
             }
         }
         #expect(AIRule.homeRules.allSatisfy { $0.relativePath.contains("/") || $0.layout == .file })
+    }
+
+    @Test("Desktop and remote editors report only dedicated global data, with new sources read-only")
+    func globalEditorStorage() throws {
+        let mac = AIRule.homeRules + AIRule.macRules
+        let linux = AIRule.homeRules + AIRule.linuxRules
+        let shared = [".vscode-server/data", ".vscode-server-insiders/data", ".cursor-server/data"]
+        for (rules, prefix) in [(mac, "Library/Application Support/"), (linux, ".config/")] {
+            let desktop = ["Code", "Code - Insiders", "Windsurf", "Cursor"].map { prefix + $0 }
+            for root in shared + desktop {
+                let base = root + "/User/globalStorage"
+                let matches = rules.filter { $0.relativePath.hasPrefix(base + "/") }
+                #expect(Set(matches.map { String($0.relativePath.dropFirst(base.count + 1)) }) == [
+                    "saoudrizwan.claude-dev/tasks", "rooveterinaryinc.roo-cline/tasks",
+                    "kilocode.kilo-code/tasks", "emptyWindowChatSessions", "transferredChatSessions"
+                ])
+                #expect(matches.allSatisfy { $0.kind == .sessions })
+                let allowed = root == "Library/Application Support/Code" ? ["Cline", "Roo Code"] : []
+                #expect(matches.filter { !$0.reviewOnly }.map(\.tool) == allowed)
+            }
+        }
+    }
+
+    @Test("ChatGPT quick scans stay within dedicated sandbox paths and keep mixed app stores read-only")
+    func sandboxSubfolders() throws {
+        let base = "Library/Containers/com.openai.chat/Data/Library/"
+        let rules = AIRule.macRules.filter { $0.relativePath.hasPrefix(base) }
+        #expect(Set(rules.map { String($0.relativePath.dropFirst(base.count)) }) == [
+            "Caches", "Application Support/com.openai.chat", "Logs/com.openai.chat"
+        ])
+        #expect(rules.allSatisfy { $0.kind == .caches || $0.reviewOnly })
+    }
+
+    @Test("Dataset, transfer and compilation caches are protected even inside a larger workspace")
+    func extraCacheRules() throws {
+        for path in [".cache/huggingface/xet", ".cache/huggingface/datasets", ".cache/vllm/torch_compile_cache"] {
+            let rule = try #require(AIRule.homeRules.first { $0.relativePath == path })
+            #expect(rule.reviewOnly && rule.kind == .caches && rule.layout == .directory)
+            #expect(AIRule.protectedDirectoryPaths.contains(path))
+        }
     }
 
     @Test func sessionsExcludeProjectMemoryAndCredentials() throws {

@@ -32,7 +32,7 @@ struct AIPlanningTests {
         #expect(inactive.visibleIDs.count == 2)
         #expect(inactive.eligibleBytes == 4_000_000)
         prefs.plan = AIPlan(profile: .custom, days: 30, megabytes: 4, categories: [.sessions, .scratch],
-                            tool: "Codex", eligibleOnly: true)
+                            tool: "Codex", status: .eligible)
         let filtered = await AIResults.prepare(items: items, request: .init(workspace))
         #expect(filtered.visibleIDs == [items[0].id])
         prefs.plan.megabytes = 5
@@ -85,7 +85,7 @@ struct AIPlanningTests {
         #expect(locked.eligibleBytes == 0)
         #expect(locked.nextRefresh == recent.ageEligibleAt)
 
-        workspace.preferences.plan.eligibleOnly = true
+        workspace.preferences.plan.status = .eligible
         let eligibleOnly = AIResults.Request(workspace)
         let hidden = await AIResults.prepare(items: items, request: eligibleOnly, now: before)
         #expect(hidden.visibleIDs.isEmpty && hidden.nextRefresh == recent.ageEligibleAt)
@@ -94,7 +94,7 @@ struct AIPlanningTests {
         #expect(ready.eligibleBytes == recent.bytes && ready.nextRefresh == nil)
 
         for (profile, days) in [(AIPlan.Profile.balanced, 7), (.custom, 2), (.conservative, 30)] {
-            workspace.preferences.plan = AIPlan(profile: profile, days: 2, eligibleOnly: true)
+            workspace.preferences.plan = AIPlan(profile: profile, days: 2, status: .eligible)
             let request = AIResults.Request(workspace)
             #expect(request != eligibleOnly)
             #expect(request != AIResults.Request(workspace, wakeRevision: 1))
@@ -125,12 +125,104 @@ struct AIPlanningTests {
         }
     }
 
+    @Test("Multiple words can match a single source and path without broadening quoted or pasted paths")
+    func multipleTerms() {
+        let local = sample("/root/a b/demo", kind: .logs)
+        let remote = sample(local.path, target: docker, kind: .logs)
+        let similar = sample("/root/a backup/b/demo", target: docker, kind: .logs)
+        var annotated = sample("/different", target: docker, kind: .caches)
+        annotated.project = "research"
+        let rows = [local, remote, similar, annotated]
+        for (term, expected) in [
+            (" docker   codeX  DEMO ", [remote, similar]), ("research caches private-image", [annotated]),
+            ("This Mac logs demo", [local]), ("\"a b/demo\"", [local, remote]),
+            ("\"demo logs\"", []), ("/root/a b/demo", [local, remote]), ("demo research", [])
+        ] {
+            var search = AIItemSearch(term)
+            #expect(rows.filter { search.matches($0) } == expected)
+        }
+        let matches = AIReview(original: rows).matches("demo Docker")
+        #expect(matches.shown == [remote, similar])
+        #expect(matches.hiddenSelected == 2)
+    }
+
+    @Test("Project search and inspection keep a source tied to its project, target and category")
+    @MainActor
+    func projectSources() async throws {
+        let local = sample("/code/alpha/.codex/log/abc", kind: .logs)
+        let remote = sample(local.path, target: docker, kind: .logs)
+        let cache = sample("/code/alpha/.codex/cache/file", target: docker, kind: .caches)
+        let other = sample("/code/beta/.codex/log/abc", target: docker, kind: .logs)
+        let projects = AIProject.make(from: [other, local, remote, cache])
+        var search = AIItemSearch("Docker logs alpha")
+        let filtered = projects.filter { search.matches($0) }
+        #expect(filtered.map(\.id) == ["alpha"])
+        var differentGroups = AIItemSearch("This Mac caches")
+        #expect(!projects.contains { differentGroups.matches($0) })
+        let group = try #require(filtered.first?.groups.first { $0.id.target == docker && $0.id.kind == .logs })
+        let workspace = AIWorkspace()
+        workspace.inspect(.projectSource("alpha", group.id), in: .target(docker))
+        let result = await AIResults.prepare(items: [other, local, remote, cache], request: .init(workspace))
+        #expect(result.visibleIDs == [remote.id])
+        #expect(workspace.selection.isEmpty)
+        workspace.scope = .all
+        #expect(workspace.focus == nil)
+    }
+
+    @Test("Status filters separate saved keeps from temporary and permanent protections")
+    @MainActor
+    func statuses() async throws {
+        let workspace = AIWorkspace()
+        let kept = sample("/manual")
+        let temporary = sample("/active", days: 0)
+        let readOnly = sample("/model", protection: "Model")
+        let ready = sample("/old")
+        workspace.updateKeep { _ = $0.locations.insert(.init(kept)) }
+        let rows = [kept, temporary, readOnly, ready]
+        for (status, expected) in [(AIPlan.Status.eligible, [ready]), (.protected, [kept, temporary, readOnly]),
+                                   (.kept, [kept]), (.all, rows)] {
+            workspace.preferences.plan.status = status
+            let result = await AIResults.prepare(items: rows, request: .init(workspace), now: temporary.modified)
+            #expect(result.visibleIDs == Set(expected.map(\.id)))
+            #expect(result.eligibleBytes == (expected.contains(ready) ? ready.bytes : 0))
+        }
+        workspace.preferences.plan.status = .protected
+        let later = await AIResults.prepare(items: rows, request: .init(workspace), now: temporary.ageEligibleAt)
+        #expect(later.visibleIDs == [kept.id, readOnly.id])
+        workspace.preferences.setKeep(.unreadable)
+        let blocked = await AIResults.prepare(items: rows, request: .init(workspace))
+        #expect(blocked.visibleIDs.count == 4 && blocked.eligibleBytes == 0)
+        workspace.preferences.plan.status = .kept
+        let unreadable = await AIResults.prepare(items: rows, request: .init(workspace))
+        #expect(unreadable.visibleIDs.isEmpty)
+    }
+
+    @Test("Legacy active filters and named presets keep their eligibility flag after upgrading")
+    @MainActor
+    func legacyStatus() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let plan = #"{"profile":"Custom","days":4,"megabytes":2,"categories":["logs"],"tool":"Codex","eligibleOnly":true}"#
+        let all = plan.replacingOccurrences(of: "true", with: "false")
+        defaults.set(Data(plan.utf8), forKey: "ai.plan")
+        defaults.set(Data("{\"Old\":\(plan),\"All\":\(all)}".utf8), forKey: "ai.presets")
+        let preferences = AIPreferences(defaults: defaults)
+        #expect(preferences.plan.status == .eligible)
+        #expect(preferences.plan.profile == .custom && preferences.plan.categories == [.logs])
+        #expect(preferences.presets["Old"] == preferences.plan)
+        #expect(preferences.presets["All"]?.status == .all)
+        preferences.plan.status = .protected
+        preferences.savePreset("Protected")
+        #expect(AIPreferences(defaults: defaults).presets["Protected"]?.status == .protected)
+    }
+
     @Test("Only matching items schedule age refreshes, even when many unrelated logs mature first")
     @MainActor
     func matchingRefresh() async {
         let workspace = AIWorkspace()
         workspace.search = "  needle  "
-        workspace.preferences.plan.eligibleOnly = true
+        workspace.preferences.plan.status = .eligible
         let hidden = sample("/other", kind: .logs, days: 0)
         let visible = AIItem(target: .mac, tool: "Codex", kind: .logs, path: "/needle",
                              bytes: 10, modified: hidden.modified.addingTimeInterval(30),
@@ -183,7 +275,7 @@ struct AIPlanningTests {
         let workspace = AIWorkspace(defaults: defaults)
         let prefs = workspace.preferences
         let plan = AIPlan(profile: .custom, days: 19, megabytes: 122, categories: [.logs],
-                          tool: "Codex", eligibleOnly: true)
+                          tool: "Codex", status: .eligible)
         prefs.plan = plan
         workspace.search = "private-search"
         prefs.savePreset("   ")
@@ -211,7 +303,7 @@ struct AIPlanningTests {
         let unassigned = sample("/root/.codex/log/path", target: docker, kind: .logs)
         let project = sample("/work/Alpha/.codex/log/path", target: docker, kind: .logs)
         let items = [unassigned, project]
-        let plan = AIPlan(profile: .custom, days: 200, eligibleOnly: true)
+        let plan = AIPlan(profile: .custom, days: 200, status: .eligible)
         workspace.preferences.plan = plan
         workspace.updateKeep { _ = $0.locations.insert(.init(unassigned)) }
         workspace.search = "old search"
@@ -237,7 +329,7 @@ struct AIPlanningTests {
     @MainActor
     func coverageResults() async throws {
         let workspace = AIWorkspace()
-        workspace.preferences.plan.eligibleOnly = true
+        workspace.preferences.plan.status = .eligible
         let path = "/work/caf\u{e9}"
         let same = sample(path, target: docker)
         let log = sample(path + "/nested/item", target: docker)
@@ -253,7 +345,7 @@ struct AIPlanningTests {
         #expect(workspace.selection.isEmpty)
         workspace.scope = .target(.mac)
         #expect(workspace.focus == nil)
-        #expect(workspace.preferences.plan.eligibleOnly)
+        #expect(workspace.preferences.plan.status == .eligible)
         let alias = AICoverage(path: "/tmp/project", state: .checked, detail: "")
         let mac = try #require(AIResultFocus.location(for: .mac, coverage: alias))
         #expect(mac.includes(sample("/private/tmp/project/one")))

@@ -6,12 +6,24 @@ struct AIPlan: Codable, Equatable, Sendable {
         case inactive = "Inactive workspaces", custom = "Custom"
     }
 
+    enum Status: String, CaseIterable, Codable {
+        case all = "All statuses"
+        case eligible = "Eligible"
+        case protected = "Protected"
+        case kept = "Always keep"
+    }
+
     var profile = Profile.all
     var days = 0
     var megabytes = 0
     var categories = Set(AIKind.allCases)
     var tool: String?
-    var eligibleOnly = false
+    var status = Status.all
+
+    var filterTitle: String {
+        if profile != .all { return profile.rawValue }
+        return status == .all ? "Filters" : status.rawValue
+    }
 
     // Use the same boundary for filtering and for scheduling the next refresh.
     func matchingDate(for item: AIItem) -> Date? {
@@ -41,6 +53,26 @@ struct AIPlan: Codable, Equatable, Sendable {
     func matches(_ item: AIItem, now: Date = .now) -> Bool {
         guard let date = matchingDate(for: item) else { return false }
         return now >= date
+    }
+}
+
+extension AIPlan {
+    private enum Legacy: CodingKey { case eligibleOnly }
+
+    // Older saved filters and the live plan have the same Boolean flag.
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        profile = try data.decode(Profile.self, forKey: .profile)
+        days = try data.decode(Int.self, forKey: .days)
+        megabytes = try data.decode(Int.self, forKey: .megabytes)
+        categories = try data.decode(Set<AIKind>.self, forKey: .categories)
+        tool = try data.decodeIfPresent(String.self, forKey: .tool)
+        if let saved = try data.decodeIfPresent(Status.self, forKey: .status) {
+            status = saved
+        } else {
+            let legacy = try decoder.container(keyedBy: Legacy.self)
+            status = try legacy.decode(Bool.self, forKey: .eligibleOnly) ? .eligible : .all
+        }
     }
 }
 
@@ -150,7 +182,7 @@ struct AIKeepRules: Codable, Equatable, Sendable {
         }
         private var paths = [String: Paths]()
         private let projects: Set<String>
-        private let isUnreadable: Bool
+        let isUnreadable: Bool
 
         init(_ rules: AIKeepRules) {
             projects = rules.projects
@@ -223,7 +255,8 @@ extension AIItem {
 
     var matchExplanation: String {
         if let discovery { return discovery }
-        if let rule = (AIRule.homeRules + AIRule.macRules + AIRule.temporaryRules).first(where: {
+        let platformRules = target == .mac ? AIRule.macRules : AIRule.linuxRules
+        if let rule = (AIRule.homeRules + platformRules + AIRule.projectRules + AIRule.temporaryRules).first(where: {
             $0.tool == tool && $0.kind == kind && (path + "/").contains("/" + $0.relativePath + "/")
         }) {
             return "\(tool) · matched \(rule.relativePath)"
@@ -243,6 +276,11 @@ struct AIProject: Identifiable {
         return Dictionary(grouping: items, by: \.projectName).map { name, rows in
             Self(id: name, groups: AIGroup.make(from: rows, query: "", kind: nil, allocation: sizes),
                  bytes: sizes.total(rows), latest: rows.map(\.modified).max() ?? .distantPast)
-        }.sorted { $0.bytes > $1.bytes }
+        }.sorted {
+            if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+            if $0.id == nil { return false }
+            if $1.id == nil { return true }
+            return ($0.id ?? "") < ($1.id ?? "")
+        }
     }
 }

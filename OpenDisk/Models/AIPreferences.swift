@@ -15,7 +15,13 @@ final class AIPreferences {
             pausedRoots.formIntersection(roots)
         }
     }
-    private(set) var pausedRoots: Set<String> { didSet { save(pausedRoots, "pausedRoots") } }
+    private(set) var folderWarning: String?
+    private(set) var pausedRoots: Set<String> {
+        didSet {
+            folderWarning = nil
+            save(pausedRoots, "pausedRoots")
+        }
+    }
     var scanRoots: [String] { roots.filter { !pausedRoots.contains($0) } }
     private(set) var keepIndex: AIKeepRules.Index
     private(set) var keep: AIKeepRules {
@@ -36,23 +42,41 @@ final class AIPreferences {
     var hourly: Bool { didSet { save(hourly, "hourly") } }
     var menuBar: Bool { didSet { save(menuBar, "menuBar") } }
     var scanOnLaunch: Bool { didSet { save(scanOnLaunch, "scanOnLaunch") } }
-    var includeDocker: Bool { didSet { save(includeDocker, "includeDocker") } }
+    private(set) var dockerWarning: String?
+    var includeDocker: Bool {
+        didSet {
+            if includeDocker && dockerWarning != nil {
+                resumeAllContainers()
+                dockerWarning = nil
+            }
+            save(includeDocker, "includeDocker")
+        }
+    }
     private(set) var pausedContainers: Set<String> { didSet { save(pausedContainers, "pausedContainers") } }
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
+        // Missing preferences use first-launch defaults. An unreadable setting
+        // must not silently expand the scope of a launch or hourly scan.
+        func saved<Value: Decodable>(_ key: String, _ initial: Value) -> Value? {
+            guard let defaults, defaults.object(forKey: "ai." + key) != nil else { return initial }
+            guard let data = defaults.data(forKey: "ai." + key) else { return nil }
+            return try? JSONDecoder().decode(Value.self, from: data)
+        }
         func read<Value: Decodable>(_ key: String, _ fallback: Value) -> Value {
-            guard let data = defaults?.data(forKey: "ai." + key),
-                  let value = try? JSONDecoder().decode(Value.self, from: data) else { return fallback }
-            return value
+            saved(key, fallback) ?? fallback
         }
         plan = read("plan", AIPlan())
         presets = read("presets", [:])
         sort = read("sort", AIResultSort.largest)
         let savedRoots = read("roots", [String]())
         roots = savedRoots
-        pausedRoots = read("pausedRoots", Set<String>()).intersection(savedRoots)
-        let decoded = defaults?.object(forKey: "ai.keep") == nil ? AIKeepRules() : read("keep", .unreadable)
+        let paused = saved("pausedRoots", Set<String>())
+        pausedRoots = paused?.intersection(savedRoots) ?? Set(savedRoots)
+        if paused == nil && !savedRoots.isEmpty {
+            folderWarning = "Saved folder choices couldn’t be read. All added folders are paused. Check the ones to include in Scan coverage."
+        }
+        let decoded = saved("keep", AIKeepRules()) ?? .unreadable
         let rules = decoded.valid ? decoded : AIKeepRules.unreadable
         keep = rules
         keepIndex = AIKeepRules.Index(rules)
@@ -65,9 +89,14 @@ final class AIPreferences {
         thresholdMB = read("threshold", 1000)
         hourly = read("hourly", false)
         menuBar = read("menuBar", false)
-        scanOnLaunch = read("scanOnLaunch", true)
-        includeDocker = read("includeDocker", true)
-        pausedContainers = read("pausedContainers", [])
+        scanOnLaunch = saved("scanOnLaunch", true) ?? false
+        let skips = saved("pausedContainers", Set<String>())
+        let validSkips = skips?.allSatisfy { Data(base64Encoded: $0)?.count == SHA256.Digest.byteCount } == true
+        pausedContainers = validSkips ? (skips ?? []) : []
+        includeDocker = validSkips && saved("includeDocker", true) == true
+        if !validSkips {
+            dockerWarning = "Saved container skips couldn’t be read. Turning Docker on clears the list and includes all running containers."
+        }
         if defaults?.data(forKey: "ai.history") != nil { save(savedHistory, "history") }
     }
 

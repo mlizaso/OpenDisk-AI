@@ -67,6 +67,8 @@ private struct AICoverageView: View {
             if !query.isEmpty { Button("Clear") { query = "" }.buttonStyle(.link) }
         }
         List {
+            if let warning = preferences.dockerWarning { Text(warning).foregroundStyle(.orange) }
+            if let warning = preferences.folderWarning { Text(warning).foregroundStyle(.orange) }
             if workspace.scanMode == .folders {
                 Text("Only added folders are included. Start a regular or deep scan to check the usual Mac locations and optional containers.")
                     .foregroundStyle(.secondary)
@@ -89,7 +91,8 @@ private struct AICoverageView: View {
             if workspace.cancelled {
                 Text("Scan stopped. Retry unfinished locations or run a new scan.").foregroundStyle(.orange)
             }
-            if sections.isEmpty && skipped.isEmpty && workspace.dockerError == nil && !workspace.cancelled {
+            if sections.isEmpty && skipped.isEmpty && workspace.dockerError == nil && !workspace.cancelled
+                && preferences.dockerWarning == nil && preferences.folderWarning == nil {
                 Text(query.isEmpty && filter == .issues ? "No location warnings." : "No matching coverage entries.")
                     .foregroundStyle(.secondary)
             }

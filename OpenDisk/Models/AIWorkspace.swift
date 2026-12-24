@@ -178,7 +178,8 @@ final class AIWorkspace {
         selection.values.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
     }
     var notices: [String] {
-        var result = dockerError.map { ["Docker • " + $0] } ?? []
+        var result = [preferences.folderWarning, preferences.dockerWarning].compactMap { $0 }
+        if let dockerError { result.append("Docker • " + dockerError) }
         for target in targets {
             result += reports[target]?.warnings.map { target.name + " • " + $0 } ?? []
         }

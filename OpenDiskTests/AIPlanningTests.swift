@@ -335,6 +335,37 @@ struct AIPlanningTests {
         #expect(third.scanRoots == roots)
     }
 
+    @Test("Unreadable scan preferences keep folders and containers out until explicitly resumed")
+    @MainActor
+    func unreadableScanSettings() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roots = ["/Volumes/First", "/Volumes/Second"]
+        defaults.set(try JSONEncoder().encode(roots), forKey: "ai.roots")
+        let invalid = Data("[".utf8)
+        defaults.set(invalid, forKey: "ai.pausedRoots")
+        defaults.set(invalid, forKey: "ai.scanOnLaunch")
+        for data in [invalid, try JSONEncoder().encode(["invalid"])] {
+            defaults.set(data, forKey: "ai.pausedContainers")
+            let workspace = AIWorkspace(defaults: defaults)
+            let preferences = workspace.preferences
+            #expect(!preferences.scanOnLaunch && !preferences.includeDocker && preferences.scanRoots.isEmpty)
+            #expect(workspace.notices.count == 2 && !workspace.canScanFolders)
+            #expect(defaults.data(forKey: "ai.pausedRoots") == invalid)
+            #expect(defaults.data(forKey: "ai.pausedContainers") == data)
+        }
+        let next = AIPreferences(defaults: defaults)
+        next.includeRoot(roots[1], enabled: true)
+        next.includeDocker = true
+        #expect(next.folderWarning == nil && next.dockerWarning == nil)
+        let restored = AIPreferences(defaults: defaults)
+        #expect(restored.scanRoots == [roots[1]] && restored.includeDocker)
+        #expect(restored.folderWarning == nil && restored.dockerWarning == nil)
+        defaults.set("invalid", forKey: "ai.includeDocker")
+        #expect(!AIPreferences(defaults: defaults).includeDocker)
+    }
+
     @Test("Settings survive relaunch, and keep rules include surrounding folders but not siblings")
     @MainActor
     func preferences() throws {

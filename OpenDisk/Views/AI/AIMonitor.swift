@@ -24,6 +24,9 @@ struct AIMonitorSettings: View {
         Section("AI scans") {
             Toggle("Scan when OpenDisk AI opens", isOn: $preferences.scanOnLaunch)
             Toggle("Include running Docker containers in new scans", isOn: $preferences.includeDocker)
+            if let warning = preferences.dockerWarning {
+                Text(warning).font(.caption).foregroundStyle(.orange)
+            }
             Text("Changes apply to future scans, including hourly checks. They don’t clear current results or selections.")
                 .font(.caption).foregroundStyle(.secondary)
         }

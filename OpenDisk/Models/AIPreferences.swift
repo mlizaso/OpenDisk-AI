@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -36,6 +37,7 @@ final class AIPreferences {
     var menuBar: Bool { didSet { save(menuBar, "menuBar") } }
     var scanOnLaunch: Bool { didSet { save(scanOnLaunch, "scanOnLaunch") } }
     var includeDocker: Bool { didSet { save(includeDocker, "includeDocker") } }
+    private(set) var pausedContainers: Set<String> { didSet { save(pausedContainers, "pausedContainers") } }
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
@@ -65,6 +67,7 @@ final class AIPreferences {
         menuBar = read("menuBar", false)
         scanOnLaunch = read("scanOnLaunch", true)
         includeDocker = read("includeDocker", true)
+        pausedContainers = read("pausedContainers", [])
         if defaults?.data(forKey: "ai.history") != nil { save(savedHistory, "history") }
     }
 
@@ -75,6 +78,26 @@ final class AIPreferences {
         if enabled { pausedRoots.remove(path) }
         else { pausedRoots.insert(path) }
     }
+
+    // Remember the full container identity across renames, without saving a
+    // name, image or raw Docker identifier. Replacements with a reused name
+    // are distinct containers.
+    private func key(_ target: AITarget) -> String {
+        Data(SHA256.hash(data: Data(target.id.utf8))).base64EncodedString()
+    }
+
+    func isPaused(_ target: AITarget) -> Bool {
+        !pausedContainers.isEmpty && target != .mac && pausedContainers.contains(key(target))
+    }
+
+    func pause(_ target: AITarget) {
+        guard target != .mac else { return }
+        pausedContainers.insert(key(target))
+    }
+
+    func resume(_ target: AITarget) { pausedContainers.remove(key(target)) }
+
+    func resumeAllContainers() { pausedContainers.removeAll() }
 
     func presetName(_ input: String) -> String? {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)

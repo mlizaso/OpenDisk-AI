@@ -267,8 +267,12 @@ struct AICleanupView: View {
             ContentUnavailableView {
                 Label(workspace.dockerStatus, systemImage: "shippingbox")
             } description: {
-                Text(workspace.dockerError ?? "Start a container, then refresh Docker.")
+                Text(workspace.dockerError ?? (workspace.skippedContainers.isEmpty ?
+                    "Start a container, then refresh Docker." : "Review skipped containers in Scan coverage, then refresh Docker."))
             } actions: {
+                if !workspace.skippedContainers.isEmpty {
+                    Button("Scan coverage") { workspace.panel = .coverage }
+                }
                 Button("Refresh Docker", action: workspace.refreshDocker).disabled(!workspace.canRefreshDocker)
             }
         } else {

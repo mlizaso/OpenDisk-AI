@@ -45,16 +45,25 @@ struct AIItemSearch {
         }
     }
 
+    func matches(project: String?, on target: AITarget) -> Bool {
+        let name = project ?? "Unassigned"
+        return words.allSatisfy { name.localizedCaseInsensitiveContains($0) || matches(target, word: $0) }
+    }
+
+    private func matches(_ target: AITarget, word: String) -> Bool {
+        target.name.localizedCaseInsensitiveContains(word)
+            || target.id.localizedCaseInsensitiveContains(word)
+            || target.image?.localizedCaseInsensitiveContains(word) == true
+            || (target != .mac && "Docker".caseInsensitiveCompare(word) == .orderedSame)
+    }
+
     // Thousands of rows may share a source. Check only the remaining words per row.
     private mutating func remaining(for id: AIGroup.ID) -> [String] {
         if let pending = sources[id] { return pending }
         let pending = words.filter { word in
             !(id.tool.localizedCaseInsensitiveContains(word)
               || id.kind.title.localizedCaseInsensitiveContains(word)
-              || id.target.name.localizedCaseInsensitiveContains(word)
-              || id.target.id.localizedCaseInsensitiveContains(word)
-              || id.target.image?.localizedCaseInsensitiveContains(word) == true
-              || (id.target != .mac && "Docker".caseInsensitiveCompare(word) == .orderedSame))
+              || matches(id.target, word: word))
         }
         sources[id] = pending
         return pending
@@ -72,10 +81,14 @@ struct AICoverageSection: Identifiable {
     let itemCount: Int?
     var id: String { target.id }
 
+    static func matches(_ target: AITarget, term: String) -> Bool {
+        term.isEmpty || target.name.localizedCaseInsensitiveContains(term)
+            || target.id.localizedCaseInsensitiveContains(term) || target.image?.localizedCaseInsensitiveContains(term) == true
+    }
+
     init?(target: AITarget, report: AIReport?, filter: Filter, query: String) {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = term.isEmpty || target.name.localizedCaseInsensitiveContains(term)
-            || target.id.localizedCaseInsensitiveContains(term) || target.image?.localizedCaseInsensitiveContains(term) == true
+        let matches = Self.matches(target, term: term)
         self.target = target
         itemCount = report?.items.count
         guard let report else {
@@ -144,6 +157,7 @@ enum AIResultFocus: Equatable, Sendable {
     case tool(String)
     case location(targetID: String, path: Data)
     case unfinished(Set<String>)
+    case listedAgain(Set<String>)
     case changes(Set<String>)
 
     static func location(for target: AITarget, coverage: AICoverage) -> Self? {
@@ -162,6 +176,7 @@ enum AIResultFocus: Equatable, Sendable {
         case .tool(let name): name
         case .location(_, let path): String(decoding: path, as: UTF8.self)
         case .unfinished: "Unfinished cleanup"
+        case .listedAgain: "Listed again after cleanup"
         case .changes: "Changed files"
         }
     }
@@ -174,7 +189,7 @@ enum AIResultFocus: Equatable, Sendable {
             return item.target == source.target && item.kind == source.kind && item.tool == source.tool &&
                 item.projectName == name
         case .tool(let name): return item.tool == name
-        case .unfinished(let ids), .changes(let ids): return ids.contains(item.id)
+        case .unfinished(let ids), .listedAgain(let ids), .changes(let ids): return ids.contains(item.id)
         case .location(let targetID, let path):
             guard item.target.id == targetID else { return false }
             // Match the exact directory boundary, retaining Linux filename bytes.
@@ -243,6 +258,10 @@ struct AIResults: Sendable {
             if match > now {
                 nextRefresh = min(match, nextRefresh ?? match)
                 continue
+            }
+            if let end = request.plan.expiresAt(for: item) {
+                guard now < end else { continue }
+                nextRefresh = min(end, nextRefresh ?? end)
             }
             if item.protection == nil, item.ageEligibleAt > now, !request.keep.protects(item) {
                 nextRefresh = min(item.ageEligibleAt, nextRefresh ?? item.ageEligibleAt)

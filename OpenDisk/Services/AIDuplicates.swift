@@ -14,8 +14,11 @@ enum AIDuplicates {
     enum Progress: Sendable, Equatable {
         case inspecting(Int, total: Int)
         case comparing(Int, total: Int)
+        case reading(completed: Int, total: Int, bytes: Int64, length: Int64)
         case rechecking
     }
+
+    typealias ProgressHandler = @MainActor @Sendable (Progress) -> Void
 
     // Only content-verified groups reach this policy. It lives for the current
     // inventory so leaving the duplicate view cannot unlock the last copy.
@@ -127,6 +130,8 @@ enum AIDuplicates {
         let groups: [Group]
         let checked: Int
         let skipped: Int
+        let uniqueLengths: Int
+        let query: String
 
         // An earlier file can change while a later file is still being hashed.
         // Reopen each path by name, including paths whose original fd stayed valid.
@@ -141,7 +146,8 @@ enum AIDuplicates {
                 changed += group.items.count - items.count
                 if items.count > 1 { current.append(Group(items: items)) }
             }
-            return Self(groups: current, checked: checked - changed, skipped: skipped + changed)
+            return Self(groups: current, checked: checked - changed, skipped: skipped + changed,
+                        uniqueLengths: uniqueLengths, query: query)
         }
     }
 
@@ -157,13 +163,19 @@ enum AIDuplicates {
 
     // Only called by the explicit file comparison button. Never inspect folders,
     // protected stores or container contents. Hash only repeated logical sizes.
-    static func verify(_ items: [AIItem], keep: AIKeepRules, includeSessions: Bool = true,
-                       progress: (@MainActor @Sendable (Progress) -> Void)? = nil) async throws -> Result {
+    static func verify(_ items: [AIItem], keep: AIKeepRules, includeSessions: Bool = true, query: String = "",
+                       progress: ProgressHandler? = nil) async throws -> Result {
         let protections = AIKeepRules.Index(keep)
         var sizes: [off_t: [(AIItem, stat)]] = [:]
         var seen: Set<MacAIService.Entry.Identity> = []
         var checked = 0, skipped = 0
-        let local = items.filter { $0.target == .mac }
+        // Apply an explicit scope before reading metadata. A suggestion
+        // can show sibling names that do not match the search themselves.
+        var search = AIItemSearch(query)
+        let local = try items.filter { item in
+            try Task.checkCancellation()
+            return item.target == .mac && search.matches(item)
+        }
         for (index, item) in local.enumerated() {
             try Task.checkCancellation()
             if index.isMultiple(of: 128) { await progress?(.inspecting(index, total: local.count)) }
@@ -184,7 +196,7 @@ enum AIDuplicates {
                 if processed.isMultiple(of: 32) || info.st_size >= 16 * 1024 * 1024 {
                     await progress?(.comparing(processed, total: total))
                 }
-                if let digest = try digest(item.path, info) {
+                if let digest = try await digest(item.path, info, completed: processed, total: total, progress: progress) {
                     matches[digest, default: []].append(item)
                     checked += 1
                 } else { skipped += 1 }
@@ -193,10 +205,13 @@ enum AIDuplicates {
         }
         try Task.checkCancellation()
         await progress?(.rechecking)
-        return try Result(groups: groups(matches.values), checked: checked, skipped: skipped).revalidated()
+        let unique = sizes.values.count { $0.count == 1 }
+        return try Result(groups: groups(matches.values), checked: checked, skipped: skipped,
+                          uniqueLengths: unique, query: search.term).revalidated()
     }
 
-    private static func digest(_ path: String, _ original: stat) throws -> Data? {
+    private static func digest(_ path: String, _ original: stat, completed: Int, total: Int,
+                               progress: ProgressHandler?) async throws -> Data? {
         let fd = open(MacAIService.physicalPath(path), O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -210,12 +225,21 @@ enum AIDuplicates {
         guard unchanged() else { return nil }
         var hash = SHA256(), remaining = original.st_size
         var buffer = [UInt8](repeating: 0, count: 256 * 1024)
+        // Show progress within a large file without posting a UI update
+        // for each read. Report at most about 100 times per file.
+        let stride = max(16 * 1024 * 1024, original.st_size / 100)
+        var reported: Int64 = 0
         while remaining > 0 {
             try Task.checkCancellation()
             let count = read(fd, &buffer, min(buffer.count, Int(remaining)))
             guard count > 0 else { return nil }
             buffer.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0.prefix(count))) }
             remaining -= Int64(count)
+            let consumed = original.st_size - remaining
+            if let progress, remaining > 0, consumed - reported >= stride {
+                await progress(.reading(completed: completed, total: total, bytes: consumed, length: original.st_size))
+                reported = consumed
+            }
         }
         guard unchanged() else { return nil }
         return Data(hash.finalize())

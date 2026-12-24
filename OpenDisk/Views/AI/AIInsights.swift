@@ -40,6 +40,10 @@ private struct AICoverageView: View {
         let sections = workspace.targets.compactMap { target in
             AICoverageSection(target: target, report: workspace.reports[target], filter: filter, query: query)
         }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let skipped = filter == .issues ? [] : workspace.skippedContainers.filter {
+            AICoverageSection.matches($0, term: term)
+        }
         HStack {
             Toggle("Include Docker in new scans", isOn: $preferences.includeDocker)
                 .disabled(workspace.busy)
@@ -71,6 +75,9 @@ private struct AICoverageView: View {
                       systemImage: "info.circle").foregroundStyle(.secondary)
             }
             if filter == .all && query.isEmpty { extraLocations }
+            if !skipped.isEmpty || (filter == .all && term.isEmpty && !preferences.pausedContainers.isEmpty) {
+                skippedSection(skipped)
+            }
             if !workspace.busy, workspace.reports[.mac] != nil, workspace.scanRoots != preferences.scanRoots {
                 Label("Rescan to apply your folder changes. The current Mac results are unchanged.",
                       systemImage: "info.circle").foregroundStyle(.secondary)
@@ -82,7 +89,7 @@ private struct AICoverageView: View {
             if workspace.cancelled {
                 Text("Scan stopped. Retry unfinished locations or run a new scan.").foregroundStyle(.orange)
             }
-            if sections.isEmpty && workspace.dockerError == nil && !workspace.cancelled {
+            if sections.isEmpty && skipped.isEmpty && workspace.dockerError == nil && !workspace.cancelled {
                 Text(query.isEmpty && filter == .issues ? "No location warnings." : "No matching coverage entries.")
                     .foregroundStyle(.secondary)
             }
@@ -127,7 +134,14 @@ private struct AICoverageView: View {
                         Text(verbatim: target.name)
                         Spacer()
                         if let date = workspace.checkedAt[target] { Text(date, style: .time) }
-                        Button(target == .mac ? (workspace.scanMode == .folders ? "Rescan folders" : "Rescan Mac") : "Rescan") { workspace.retry(target) }
+                        if target != .mac {
+                            Button("Skip in scans") { workspace.pauseContainer(target) }
+                                .disabled(!workspace.canPauseContainer(target))
+                                .help("Hide these results and skip future scans of this container. Clear its selections first. The container keeps running.")
+                        }
+                        Button(target == .mac ? (workspace.scanMode == .folders ? "Rescan folders" : "Rescan Mac") : "Rescan") {
+                            workspace.retry(target)
+                        }
                             .disabled(!workspace.canRetry(target))
                             .help(target == .mac ? "Refresh this Mac after clearing any Mac selections. Docker results stay in place." :
                                     "Refresh this container and recheck its selected items.")
@@ -144,6 +158,35 @@ private struct AICoverageView: View {
                 .disabled(workspace.busy || workspace.reports.isEmpty)
         }
         if let exportError { Text(exportError).foregroundStyle(.red) }
+    }
+
+    private func skippedSection(_ targets: [AITarget]) -> some View {
+        let preferences = workspace.preferences
+        return Section("Skipped containers") {
+            ForEach(targets) { target in
+                HStack {
+                    Label(target.name, systemImage: "shippingbox").lineLimit(1)
+                    Text(String(target.id.prefix(12))).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if preferences.isPaused(target) {
+                        Button("Include next time") { preferences.resume(target) }
+                            .disabled(workspace.busy)
+                    } else {
+                        Text("Refresh Docker to include").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !preferences.pausedContainers.isEmpty && query.isEmpty {
+                HStack {
+                    Text("Skips follow container IDs across renames, including stopped containers.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear all skips (\(preferences.pausedContainers.count))") {
+                        preferences.resumeAllContainers()
+                    }.disabled(workspace.busy)
+                }
+            }
+        }
     }
 
     private var extraLocations: some View {
@@ -374,9 +417,10 @@ private struct AIProjectsView: View {
 }
 
 private struct AIGrowthView: View {
+    private enum Page { case tools, files, projects }
     let workspace: AIWorkspace
     @State private var days = 0
-    @State private var files = false
+    @State private var page = Page.tools
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -384,14 +428,15 @@ private struct AIGrowthView: View {
             ContentUnavailableView("History is off", systemImage: "clock",
                                    description: Text("Turn on local size history in Settings to compare future scans."))
         } else {
-            Picker("Growth details", selection: $files) {
-                Text("Tool history").tag(false)
-                Text("File changes").tag(true)
+            Picker("Growth details", selection: $page) {
+                Text("Tool history").tag(Page.tools)
+                Text("File changes").tag(Page.files)
+                Text("Project changes").tag(Page.projects)
             }.pickerStyle(.segmented)
-            if files {
-                AIFileChangesView(workspace: workspace)
-            } else {
+            if page == .tools {
                 toolHistory
+            } else {
+                AIFileChangesView(workspace: workspace, byProject: page == .projects).id(page)
             }
         }
     }

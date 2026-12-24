@@ -3,7 +3,13 @@ import Foundation
 struct AIPlan: Codable, Equatable, Sendable {
     enum Profile: String, CaseIterable, Codable {
         case all = "All items", conservative = "Conservative", balanced = "Balanced"
-        case inactive = "Inactive workspaces", custom = "Custom"
+        case inactive = "Inactive workspaces", recent = "Recent activity", custom = "Custom"
+    }
+
+    enum RecentPeriod: Int, CaseIterable, Codable, Sendable {
+        case day = 1, week = 7, month = 30
+
+        var label: String { self == .day ? "24 hours" : "\(rawValue) days" }
     }
 
     enum Status: String, CaseIterable, Codable {
@@ -19,8 +25,10 @@ struct AIPlan: Codable, Equatable, Sendable {
     var categories = Set(AIKind.allCases)
     var tool: String?
     var status = Status.all
+    var recentPeriod = RecentPeriod.week
 
     var filterTitle: String {
+        if profile == .recent { return "Last \(recentPeriod.label)" }
         if profile != .all { return profile.rawValue }
         return status == .all ? "Filters" : status.rawValue
     }
@@ -30,6 +38,7 @@ struct AIPlan: Codable, Equatable, Sendable {
         let minimumDays: Int
         switch profile {
         case .all: return .distantPast
+        case .recent: return item.modified
         case .conservative:
             guard [.logs, .caches].contains(item.kind) else { return nil }
             minimumDays = 30
@@ -50,8 +59,14 @@ struct AIPlan: Codable, Equatable, Sendable {
         return minimumDays > 0 ? item.modified.addingTimeInterval(Double(minimumDays) * 86_400) : .distantPast
     }
 
+    func expiresAt(for item: AIItem) -> Date? {
+        guard profile == .recent else { return nil }
+        return item.modified.addingTimeInterval(Double(recentPeriod.rawValue) * 86_400)
+    }
+
     func matches(_ item: AIItem, now: Date = .now) -> Bool {
         guard let date = matchingDate(for: item) else { return false }
+        if let end = expiresAt(for: item), now >= end { return false }
         return now >= date
     }
 }
@@ -67,6 +82,7 @@ extension AIPlan {
         megabytes = try data.decode(Int.self, forKey: .megabytes)
         categories = try data.decode(Set<AIKind>.self, forKey: .categories)
         tool = try data.decodeIfPresent(String.self, forKey: .tool)
+        recentPeriod = try data.decodeIfPresent(RecentPeriod.self, forKey: .recentPeriod) ?? .week
         if let saved = try data.decodeIfPresent(Status.self, forKey: .status) {
             status = saved
         } else {

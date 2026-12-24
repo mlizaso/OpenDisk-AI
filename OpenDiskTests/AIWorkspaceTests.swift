@@ -197,7 +197,7 @@ struct AIWorkspaceTests {
         case "$1:$3" in
             context:*) echo unix:///fixture.sock ;;
             --host:ps) cat "${0%/*}/targets" ;;
-            --host:inspect) echo '""' ;;
+            --host:inspect) echo "$@" >> "${0%/*}/inspected"; echo '""' ;;
             --host:exec) printf '0\\0001\\000/root/.codex/sessions/one.jsonl\\0001 2 81a4 1 8 5 1600000000 1600000000\\n\\000end\\000' ;;
             *) exit 1 ;;
         esac
@@ -243,9 +243,50 @@ struct AIWorkspaceTests {
         let remote = try #require(workspace.visibleItems.first)
         workspace.select([remote], enabled: true)
         #expect(!workspace.canRefreshDocker)
+        workspace.pauseContainer(target)
+        #expect(workspace.skippedContainers.isEmpty)
+        #expect(!workspace.canPauseContainer(.mac))
         workspace.refreshDocker()
         #expect(!workspace.busy && workspace.selection.count == 2)
         workspace.select([remote], enabled: false)
+        workspace.pauseContainer(target)
+        #expect(workspace.scope == .containers && workspace.skippedContainers == [target])
+        #expect(workspace.targets == [.mac] && !workspace.canRetry(target))
+        #expect(workspace.checkedAt[target] == nil && workspace.reports[target] == nil)
+        workspace.select([remote], enabled: true)
+        #expect(workspace.chosen == [local])
+
+        // Refresh lists skipped containers without inspecting or entering them.
+        let access = root.appendingPathComponent("inspected")
+        try Data().write(to: access)
+        let renamed = AITarget(id: id, name: "renamed", image: "demo")
+        let next = AITarget(id: String(repeating: "2", count: 64), name: target.name, image: "demo")
+        let firstRow = "[\"\(id)\",\"renamed\",\"demo\"]\n"
+        let secondRow = "[\"\(next.id)\",\"studio\",\"demo\"]\n"
+        try Data(firstRow.utf8).write(to: list)
+        workspace.refreshDocker()
+        try await wait(workspace)
+        #expect(try Data(contentsOf: access).isEmpty)
+        #expect(workspace.skippedContainers == [renamed] && workspace.targets == [.mac])
+        #expect(workspace.dockerStatus == "0 included · 1 skipped")
+        #expect(workspace.shareReport.complete && workspace.shareReport.skippedContainers == 1)
+        let export = String(decoding: try JSONEncoder().encode(workspace.shareReport), as: UTF8.self)
+        #expect(!export.contains(id) && !export.contains("renamed") && !export.contains("demo"))
+        try Data((firstRow + secondRow).utf8).write(to: list)
+        workspace.refreshDocker()
+        try await wait(workspace)
+        let inspected = try String(contentsOf: access, encoding: .utf8)
+        #expect(inspected.contains(next.id) && !inspected.contains(id))
+        #expect(workspace.targets == [.mac, next] && workspace.skippedContainers == [renamed])
+        #expect(workspace.reports[next]?.items.count == 1)
+        workspace.preferences.resume(renamed)
+        #expect(workspace.shareReport.skippedContainers == 1)
+        workspace.refreshDocker()
+        try await wait(workspace)
+        #expect(workspace.skippedContainers.isEmpty && workspace.shareReport.skippedContainers == 0)
+        #expect(workspace.targets == [.mac, renamed, next])
+        #expect(workspace.reports[renamed]?.items.count == 1)
+        #expect(workspace.chosen == [local])
         try Data().write(to: list)
         workspace.refreshDocker()
         try await wait(workspace)
@@ -357,10 +398,10 @@ struct AIWorkspaceTests {
         try await wait(workspace)
         #expect(workspace.selection.isEmpty)
         #expect(workspace.receipts.filter { $0.failure != nil }.count == 1)
-        let failedIDs = workspace.unfinishedIDs(in: workspace.receipts)
+        let failedIDs = workspace.receiptMatches(workspace.receipts).unfinished
         #expect(failedIDs == Set(workspace.receipts.filter { $0.failure != nil }.map(\.item.id)))
         #expect(failedIDs.count == 1)
-        #expect(workspace.unfinishedIDs(in: workspace.receipts.filter { $0.outcome == .completed }).isEmpty)
+        #expect(workspace.receiptMatches(workspace.receipts).listedAgain.isEmpty)
         #expect(fm.fileExists(atPath: trash.path))
         workspace.scope = .all
         #expect(Set(workspace.visibleItems.map { ($0.path as NSString).lastPathComponent }) ==
@@ -411,6 +452,41 @@ struct AIWorkspaceTests {
         try await wait(workspace)
         workspace.selectVisible(result, enabled: true)
         #expect(workspace.selection.isEmpty && workspace.receipts.isEmpty)
+    }
+
+    @Test("A completed path recreated by a writer is visible after cleanup with no automatic selection")
+    func recreatedPath() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let folder = root.appendingPathComponent(".codex/log")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("active-log")
+        try Data("archived".utf8).write(to: file)
+        try fm.setAttributes([.modificationDate: Date.now.addingTimeInterval(-7200)], ofItemAtPath: file.path)
+        let mac = MacAIService(home: root.path, temporaryDirectories: []) { path in
+            try FileManager.default.moveItem(at: path, to: root.appendingPathComponent("moved"))
+            try Data("fresh".utf8).write(to: path)
+        }
+        let workspace = AIWorkspace(mac: mac)
+        workspace.preferences.includeDocker = false
+        workspace.start()
+        try await wait(workspace)
+        let old = try #require(workspace.allItems.first)
+        workspace.select([old], enabled: true)
+        workspace.clean(workspace.chosen)
+        try await wait(workspace)
+        #expect(workspace.receipts.map(\.outcome) == [.completed])
+        let matches = workspace.receiptMatches(workspace.receipts)
+        #expect(matches.unfinished.isEmpty && matches.listedAgain == [old.id])
+        workspace.inspect(.listedAgain(matches.listedAgain))
+        let results = await AIResults.prepare(items: workspace.visibleItems, request: .init(workspace))
+        #expect(results.visibleIDs == [old.id] && results.eligibleIDs.isEmpty)
+        #expect(workspace.selection.isEmpty && workspace.allItems.first != old)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "fresh")
+        workspace.retry(.mac)
+        try await wait(workspace)
+        #expect(workspace.focus == nil && workspace.selection.isEmpty)
     }
 
     @Test("A review search can exclude visible matches without dropping hidden selections or reordering the snapshot")
@@ -519,7 +595,7 @@ struct AIWorkspaceTests {
         #expect(workspace.receipts.map(\.item) == snapshot)
         #expect(Set(workspace.allItems.map(\.id)) == Set(snapshot.dropFirst().map(\.id)))
         #expect(workspace.selection.isEmpty)
-        let remaining = workspace.unfinishedIDs(in: Array(workspace.receipts.suffix(1)))
+        let remaining = workspace.receiptMatches(Array(workspace.receipts.suffix(1))).unfinished
         #expect(remaining == [snapshot[2].id])
         workspace.inspect(.unfinished(remaining))
         let current = await AIResults.prepare(items: workspace.allItems, request: .init(workspace))

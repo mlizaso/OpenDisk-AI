@@ -41,6 +41,14 @@ struct AIPlanner: View {
             case .conservative: Text("Logs and caches untouched for at least 30 days.")
             case .balanced: Text("Logs and caches older than 7 days, plus scratch and sessions older than 30 days.")
             case .inactive: Text("Scratch, worktrees and sessions untouched for 30 days. Age alone cannot confirm abandonment.")
+            case .recent:
+                Picker("Modified in the last", selection: $preferences.plan.recentPeriod) {
+                    ForEach(AIPlan.RecentPeriod.allCases, id: \.self) { period in
+                        Text(period.label).tag(period)
+                    }
+                }
+                Text("Uses the latest modification time in each result. Rescan to find new files.")
+                    .font(.caption).foregroundStyle(.secondary)
             case .custom:
                 HStack {
                     Text("Minimum age")

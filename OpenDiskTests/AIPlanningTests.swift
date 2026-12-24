@@ -235,6 +235,44 @@ struct AIPlanningTests {
         #expect(AIPreferences(defaults: defaults).presets["Protected"]?.status == .protected)
     }
 
+    @Test("Recent activity ages out on time without losing the one-hour protection or changing saved periods")
+    @MainActor
+    func recentActivity() async throws {
+        let defaultsName = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let workspace = AIWorkspace(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func log(_ path: String, modified: Date) -> AIItem {
+            AIItem(target: .mac, tool: "Codex", kind: .logs, path: path, bytes: 120,
+                   modified: modified, fingerprint: path, protection: nil)
+        }
+        for period in AIPlan.RecentPeriod.allCases {
+            let seconds = Double(period.rawValue) * 86_400
+            let fresh = log("/new", modified: now)
+            let expiring = log("/prior", modified: now.addingTimeInterval(-seconds + 10))
+            let expired = log("/old", modified: now.addingTimeInterval(-seconds))
+            let future = log("/future", modified: now.addingTimeInterval(30))
+            let all = [expired, fresh, expiring, future]
+            let plan = AIPlan(profile: .recent, recentPeriod: period)
+            workspace.preferences.plan = plan
+            workspace.preferences.savePreset(period.label)
+            #expect(AIPreferences(defaults: defaults).presets[period.label] == plan)
+            let request = AIResults.Request(workspace)
+            let rows = await AIResults.prepare(items: all, request: request, now: now)
+            #expect(rows.visibleIDs == [fresh.id, expiring.id])
+            #expect(rows.visibleIDs == Set(all.filter { plan.matches($0, now: now) }.map(\.id)))
+            #expect(rows.eligibleIDs == [expiring.id])
+            #expect(rows.nextRefresh == now.addingTimeInterval(10))
+            let later = await AIResults.prepare(items: all, request: request, now: now.addingTimeInterval(10))
+            #expect(later.visibleIDs == [fresh.id] && later.nextRefresh == future.modified)
+            let update = await AIResults.prepare(items: all, request: request, now: future.modified)
+            #expect(update.nextRefresh == fresh.ageEligibleAt && update.eligibleIDs.isEmpty)
+            let final = await AIResults.prepare(items: all, request: request, now: future.modified.addingTimeInterval(seconds))
+            #expect(final.nextRefresh == nil && final.visibleIDs.isEmpty)
+        }
+    }
+
     @Test("Only matching items schedule age refreshes, even when many unrelated logs mature first")
     @MainActor
     func matchingRefresh() async {
@@ -252,6 +290,26 @@ struct AIPlanningTests {
         let updated = await AIResults.prepare(items: items, request: query, now: visible.ageEligibleAt)
         #expect(updated.visibleIDs == [visible.id])
         #expect(updated.nextRefresh == nil && updated.eligibleBytes == 10)
+    }
+
+    @Test("Container skips survive relaunch by identity, without saving CLI names or IDs")
+    @MainActor
+    func pausedContainers() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = AIPreferences(defaults: defaults)
+        first.pause(.mac)
+        #expect(first.pausedContainers.isEmpty)
+        first.pause(docker)
+        let saved = try #require(defaults.data(forKey: "ai.pausedContainers"))
+        let text = String(decoding: saved, as: UTF8.self)
+        #expect(!text.contains(docker.name) && !text.contains(docker.id) && !text.contains("private-image"))
+        let second = AIPreferences(defaults: defaults)
+        #expect(second.isPaused(AITarget(id: docker.id, name: "renamed", image: nil)))
+        #expect(!second.isPaused(AITarget(id: "new", name: docker.name, image: docker.image)))
+        second.resumeAllContainers()
+        #expect(AIPreferences(defaults: defaults).pausedContainers.isEmpty)
     }
 
     @Test("Added roots default to active, remember pauses and drop paused paths when forgotten")

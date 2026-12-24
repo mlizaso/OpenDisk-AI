@@ -133,6 +133,10 @@ struct AIInventoryScaleTests {
         #expect(comparison.rows.count == count && filtered.count == count / 2)
         #expect(Set(comparison.rows.map(\.id)).count == count)
         #expect(filtered.allSatisfy { $0.current && $0.delta == 4096 })
+        let projectStart = ContinuousClock.now
+        let projects = try await pin.compare(with: [new], byProject: true)
+        if large { print("Inventory scale · project comparison · \(count) paths · \(projectStart.duration(to: .now))") }
+        #expect(projects.netBytes == comparison.netBytes && projects.projects.isEmpty)
     }
 
     @Test("Many histories keep stable IDs and byte totals across search, sort, protection and review")

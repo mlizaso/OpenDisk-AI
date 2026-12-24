@@ -175,12 +175,15 @@ struct AIShareReport: Encodable {
     let checkedTargets: Int
     let mode: AIScanMode
     let dockerDiscovery: DockerDiscovery
+    let skippedContainers: Int
     let coverage: Coverage
     let summaries: [Summary]
 
-    init(reports: [AIReport], incomplete: Bool, mode: AIScanMode, dockerDiscovery: DockerDiscovery) {
+    init(reports: [AIReport], incomplete: Bool, mode: AIScanMode, dockerDiscovery: DockerDiscovery,
+         skippedContainers: Int = 0) {
         self.mode = mode
         self.dockerDiscovery = dockerDiscovery
+        self.skippedContainers = skippedContainers
         coverage = Coverage(reports)
         let accountedFor = dockerDiscovery == .excluded || dockerDiscovery == .listed
         complete = accountedFor && !incomplete && !reports.isEmpty && reports.allSatisfy(AIHistory.complete)

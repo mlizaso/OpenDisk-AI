@@ -92,6 +92,7 @@ final class AIWorkspace {
     }
 
     private(set) var targets: [AITarget] = [.mac]
+    private(set) var skippedContainers: [AITarget] = []
     private(set) var reports: [AITarget: AIReport] = [:]
     @ObservationIgnored private var completedTargets = Set<AITarget>()
     private(set) var dockerError: String?
@@ -155,6 +156,7 @@ final class AIWorkspace {
         if dockerError != nil { return "Docker unavailable" }
         if !discovered { return "Docker not checked" }
         let count = targets.count - 1
+        if !skippedContainers.isEmpty { return "\(count) included · \(skippedContainers.count) skipped" }
         return count == 0 ? "No running containers" : (count == 1 ? "1 container" : "\(count) containers")
     }
 
@@ -193,7 +195,7 @@ final class AIWorkspace {
         else { discovery = .notChecked }
         return AIShareReport(reports: Array(reports.values),
                              incomplete: busy || cancelled || reports.count != targets.count,
-                             mode: scanMode, dockerDiscovery: discovery)
+                             mode: scanMode, dockerDiscovery: discovery, skippedContainers: skippedContainers.count)
     }
 
     func protection(_ item: AIItem, at now: Date = .now) -> String? {
@@ -266,6 +268,7 @@ final class AIWorkspace {
     // apply the batch that produced the displayed eligibility estimate.
     func selectVisible(_ result: AIResults, enabled: Bool) {
         guard !busy, result.request == AIResults.Request(self, wakeRevision: result.request.wakeRevision) else { return }
+        if let refresh = result.nextRefresh, refresh <= Date.now { return }
         if enabled {
             select(result.eligibleIDs.compactMap { indexed[$0] }, enabled: true)
         } else {
@@ -273,14 +276,23 @@ final class AIWorkspace {
         }
     }
 
-    // Match paths in the current inventory. The new contents may differ from
-    // the old receipt, so returning to these results must never reselect them.
-    func unfinishedIDs(in shown: [AIReceipt]) -> Set<String> {
-        guard !busy else { return [] }
-        return Set(shown.compactMap { receipt in
-            let id = receipt.item.id
-            return receipt.outcome != .completed && indexed[id] != nil ? id : nil
-        })
+    // A tool may immediately replace a log or cache. Report a path that is
+    // present again without implying that it still has the same contents.
+    func receiptMatches(_ shown: [AIReceipt]) -> (unfinished: Set<String>, listedAgain: Set<String>) {
+        guard !busy else { return ([], []) }
+        var unfinished = Set<String>(), listedAgain = Set<String>()
+        for receipt in shown where indexed[receipt.item.id] != nil {
+            if receipt.outcome == .completed { listedAgain.insert(receipt.item.id) }
+            else { unfinished.insert(receipt.item.id) }
+        }
+        return (unfinished, listedAgain)
+    }
+
+    private func clearSnapshotFocus() {
+        switch focus {
+        case .changes, .unfinished, .listedAgain: focus = nil
+        default: break
+        }
     }
 
     func cleanSubset(_ reviewed: [AIItem], from original: [AIItem]) {
@@ -328,6 +340,30 @@ final class AIWorkspace {
             && !selection.values.contains { $0.target != .mac }
     }
 
+    func canPauseContainer(_ target: AITarget) -> Bool {
+        !busy && !cancelled && discovered && target != .mac && targets.contains(target) &&
+            !selection.values.contains { $0.target == target }
+    }
+
+    // Discard just this target. Other selections and reports stay valid.
+    func pauseContainer(_ target: AITarget) {
+        guard canPauseContainer(target) else { return }
+        preferences.pause(target)
+        skippedContainers.append(target)
+        targets.removeAll { $0 == target }
+        discardReport(for: target)
+        if scope == .target(target) { scope = .containers }
+        clearSnapshotFocus()
+        growthNotice = nil
+        revision += 1
+    }
+
+    private func discardReport(for target: AITarget) {
+        for item in reports.removeValue(forKey: target)?.items ?? [] { indexed[item.id] = nil }
+        checkedAt[target] = nil
+        completedTargets.remove(target)
+    }
+
     // Re-list running containers after Docker starts or the user changes
     // projects. Leave the potentially expensive Mac pass and its review intact.
     func refreshDocker() {
@@ -351,7 +387,7 @@ final class AIWorkspace {
             // pending Mac choices until the user explicitly reviews or clears them.
             return (lastScan != nil || cancelled) && !selection.values.contains { $0.target == .mac }
         }
-        return preferences.includeDocker
+        return preferences.includeDocker && !preferences.isPaused(target)
     }
 
     func retry(_ target: AITarget) {
@@ -405,7 +441,7 @@ final class AIWorkspace {
     }
 
     private func record(_ report: AIReport, completed: Bool = true) {
-        if case .changes = focus { focus = nil }
+        clearSnapshotFocus()
         if completed { completedTargets.insert(report.target) }
         var rules = preferences.keep
         rules.rememberScratch(in: report.items)
@@ -459,7 +495,7 @@ final class AIWorkspace {
     }
 
     private func scan(dockerOnly: Bool = false) async {
-        if case .changes = focus { focus = nil }
+        clearSnapshotFocus()
         // A stopped Docker refresh leaves the previous Mac pass intact.
         // Only a full pass or its recovery can advance the full-scan clock.
         if !dockerOnly { fullScanPending = true }
@@ -485,11 +521,7 @@ final class AIWorkspace {
             task = nil
         }
         if dockerOnly {
-            for target in targets where target != .mac {
-                for item in reports.removeValue(forKey: target)?.items ?? [] { indexed[item.id] = nil }
-                checkedAt[target] = nil
-            }
-            completedTargets = [.mac]
+            for target in targets where target != .mac { discardReport(for: target) }
         } else {
             reports = [:]
             completedTargets.removeAll(keepingCapacity: true)
@@ -504,6 +536,7 @@ final class AIWorkspace {
         discovered = false
         checkedDockerAt = nil
         targets = [.mac]
+        skippedContainers = []
         dockerError = nil
         let includeDocker = scanMode != .folders && (dockerOnly || preferences.includeDocker)
         scannedWithDocker = includeDocker
@@ -555,8 +588,14 @@ final class AIWorkspace {
                 case .list(let containers):
                     discovering = false
                     discovered = true
-                    targets += containers.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                    queued = containers
+                    for target in containers.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+                        if preferences.isPaused(target) {
+                            skippedContainers.append(target)
+                        } else {
+                            targets.append(target)
+                            queued.append(target)
+                        }
+                    }
                 case .report(let report):
                     record(report)
                     if report.target != .mac { activeContainers -= 1 }
@@ -579,7 +618,7 @@ final class AIWorkspace {
               reviewed.allSatisfy({ indexed[$0.id] == $0 && protection($0) == nil }) else { return }
         removalCount = reviewed.count
         stoppingCleanup = false
-        if case .unfinished = focus { focus = nil }
+        clearSnapshotFocus()
         receipts = []
         let checks = duplicates.checks(removing: reviewed)
         clear()

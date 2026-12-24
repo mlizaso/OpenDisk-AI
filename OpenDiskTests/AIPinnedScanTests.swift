@@ -46,6 +46,45 @@ struct AIPinnedScanTests {
         #expect(!focus.includes(original[2]))
     }
 
+    @Test("Project changes separate targets, keep unassigned paths, and use the same hard-link totals as files")
+    func projectChanges() async throws {
+        let localBefore = [
+            item("/projects/Shared/.codex/log/one", bytes: 60),
+            item("/projects/Old/.codex/log/one", bytes: 10),
+            item("/projects/Stable/.codex/log/one", bytes: 20),
+            item("/data", bytes: 7)
+        ]
+        let localAfter = [
+            item("/projects/Shared/.codex/log/one", bytes: 100, link: "same"),
+            item("/projects/Shared/.codex/log/two", bytes: 100, link: "same"),
+            item("/projects/Empty/.codex/log/name", bytes: 0),
+            item("/projects/Stable/.codex/log/two", bytes: 20),
+            item("/data", bytes: 6)
+        ]
+        let remoteBefore = item("/app/Shared/.codex/log/one", bytes: 200, target: container)
+        let renamed = AITarget(id: container.id, name: "renamed", image: "fixture")
+        let remoteAfter = item("/app/Shared/.codex/log/one", bytes: 150, target: renamed)
+        let pin = AIPinnedScan(mode: .deep, locations: [
+            location(localBefore, later: false), location([remoteBefore], target: container, later: false)
+        ])
+        let latest = [location(localAfter), location([remoteAfter], target: renamed)]
+        let changes = try await pin.compare(with: latest, byProject: true)
+        #expect(changes.beforeBytes == 297 && changes.afterBytes == 276)
+        #expect(changes.rows.isEmpty && changes.projects.map(\.delta) == [-50, 40, -10, -1, 0])
+        #expect(Set(changes.projects.map(\.id)).count == 5)
+        #expect(changes.matchingProjects(.smaller, query: "Docker Shared renamed").map(\.target) == [renamed])
+        #expect(changes.matchingProjects(.larger, query: "Mac shared").map(\.after) == [100])
+        #expect(changes.matchingProjects(.missing, query: "old").map(\.before) == [10])
+        #expect(changes.matchingProjects(nil, query: "unassigned").map(\.delta) == [-1])
+        #expect(changes.matchingProjects(.added, query: "Empty").map(\.delta) == [0])
+        #expect(changes.matchingProjects(nil, query: "Stable").isEmpty)
+        let paths = try await pin.compare(with: latest)
+        #expect(paths.netBytes == changes.netBytes && paths.projects.isEmpty)
+        let offline = try await pin.compare(with: [latest[0]], byProject: true)
+        #expect(offline.netBytes == 29 && offline.compared == 1 && offline.unavailable == [container.name])
+        #expect(offline.projects.allSatisfy { $0.target == .mac })
+    }
+
     @Test("Only a later matching location can count as empty or changed")
     func scope() async throws {
         let old = location([item("/data", bytes: 12, target: container)], target: container, later: false)

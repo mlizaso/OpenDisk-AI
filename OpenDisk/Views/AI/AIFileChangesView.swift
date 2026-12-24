@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AIFileChangesView: View {
     let workspace: AIWorkspace
+    let byProject: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var comparison: AIPinnedScan.Result?
     @State private var query = ""
@@ -25,11 +26,11 @@ struct AIFileChangesView: View {
                 if let comparison {
                     details(comparison)
                 } else {
-                    ProgressView("Comparing paths…")
+                    ProgressView(byProject ? "Comparing projects…" : "Comparing paths…")
                 }
             }
             .task(id: pin.id) {
-                let result = try? await pin.compare(with: workspace.comparisonLocations)
+                let result = try? await pin.compare(with: workspace.comparisonLocations, byProject: byProject)
                 if !Task.isCancelled { comparison = result }
             }
         } else {
@@ -37,7 +38,7 @@ struct AIFileChangesView: View {
             ContentUnavailableView {
                 Label("Compare two scans", systemImage: "arrow.left.arrow.right")
             } description: {
-                Text("Pin this inventory, then rescan the same locations to see which files and folders changed size. The pin stays in memory until you unpin it, turn off history or quit.")
+                Text("Pin this inventory, then rescan the same locations to compare paths or projects. The pin stays in memory until you unpin it, turn off history or quit.")
                 if count == 0 {
                     Text("Complete a scan first. Check Scan coverage for any unfinished locations.")
                 } else if count < workspace.targets.count {
@@ -64,6 +65,9 @@ struct AIFileChangesView: View {
                 description: Text("Rescan with the same mode, locations and exclusions. Missing containers are never counted as empty."))
         } else {
             let rows = result.matching(filter, query: query)
+            let projects = result.matchingProjects(filter, query: query)
+            let shown = byProject ? projects.count : rows.count
+            let total = byProject ? result.projects.count : result.rows.count
             HStack {
                 Text("All compared locations").fontWeight(.medium)
                 Text(ByteFormatter.formatFileSize(result.beforeBytes))
@@ -82,26 +86,32 @@ struct AIFileChangesView: View {
                         Text(change.rawValue).tag(Optional(change))
                     }
                 }.labelsHidden().frame(width: 165)
-                TextField("Find a path, tool or container", text: $query).textFieldStyle(.roundedBorder)
+                TextField(byProject ? "Find a project or location" : "Find a path, tool or container", text: $query)
+                    .textFieldStyle(.roundedBorder)
                 if !query.isEmpty { Button("Clear") { query = "" }.buttonStyle(.link) }
-                Button("View current items") {
-                    let ids = Set(rows.lazy.filter(\.current).map(\.id))
-                    guard !ids.isEmpty else { return }
-                    workspace.inspect(.changes(ids))
-                    dismiss()
+                if !byProject {
+                    Button("View current items") {
+                        let ids = Set(rows.lazy.filter(\.current).map(\.id))
+                        guard !ids.isEmpty else { return }
+                        workspace.inspect(.changes(ids))
+                        dismiss()
+                    }
+                    .disabled(!rows.contains(where: \.current) || workspace.busy)
+                    .help("Inspect matching items still in the inventory without selecting them")
                 }
-                .disabled(!rows.contains(where: \.current) || workspace.busy)
-                .help("Inspect matching items still in the inventory without selecting them")
             }
             HStack {
-                Text("\(rows.count) of \(result.rows.count) changes")
+                Text("\(shown) of \(total) changes")
                 Spacer()
                 Text("\(result.compared) locations compared")
                 if result.waiting > 0 { Text("· \(result.waiting) awaiting rescan") }
             }.font(.caption).foregroundStyle(.secondary)
-            if rows.isEmpty {
-                ContentUnavailableView(result.rows.isEmpty ? "No path or size changes" : "No matching changes",
-                                       systemImage: result.rows.isEmpty ? "equal.circle" : "magnifyingglass")
+            if shown == 0 {
+                let empty = byProject ? "No project size changes" : "No path or size changes"
+                ContentUnavailableView(total == 0 ? empty : "No matching changes",
+                                       systemImage: total == 0 ? "equal.circle" : "magnifyingglass")
+            } else if byProject {
+                List(projects) { project in projectRow(project) }.listStyle(.inset)
             } else {
                 List(rows) { row in
                     HStack {
@@ -126,8 +136,37 @@ struct AIFileChangesView: View {
                     }
                 }.listStyle(.inset)
             }
-            Text("Totals include all compared paths and count hard links once. A renamed path appears under both New and No longer listed.")
+            Text(byProject ?
+                 "Names group related paths within each location. A shared file counts toward one project and may move between projects." :
+                 "Totals include all compared paths and count hard links once. A renamed path appears under both New and No longer listed.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func projectRow(_ project: AIPinnedScan.Project) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: project.name ?? "Unassigned").fontWeight(.semibold)
+                Text(verbatim: "\(project.target.name) · \(project.change.rawValue)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.lineLimit(1).truncationMode(.middle)
+            Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
+                Text((project.delta > 0 ? "+" : "") + ByteFormatter.formatFileSize(project.delta))
+                    .monospacedDigit().foregroundStyle(project.delta > 0 ? Color.orange : .secondary)
+                if let before = project.before, let after = project.after {
+                    Text("\(ByteFormatter.formatFileSize(before)) → \(ByteFormatter.formatFileSize(after))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.fixedSize()
+            if project.after != nil {
+                Button("View items") {
+                    workspace.inspect(.project(project.name), in: .target(project.target))
+                    dismiss()
+                }
+                .buttonStyle(.link).disabled(workspace.busy)
+                .accessibilityLabel("View \(project.name ?? "unassigned") items on \(project.target.name)")
+            }
         }
     }
 }

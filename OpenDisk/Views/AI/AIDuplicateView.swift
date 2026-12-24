@@ -1,12 +1,19 @@
 import SwiftUI
 
 struct AIDuplicateView: View {
+    private struct Request: Identifiable {
+        let id = UUID()
+        let query: String
+        let includeSessions: Bool
+    }
+
     let workspace: AIWorkspace
     @State private var hints: [AIDuplicates.Group]?
     @State private var verified: AIDuplicates.Result?
-    @State private var checking = false
+    @State private var checking: Request?
     @State private var includeSessions = true
     @State private var query = ""
+    @State private var resultsQuery = ""
 
     var body: some View {
         Text(verified == nil
@@ -14,16 +21,17 @@ struct AIDuplicateView: View {
              : "Keep at least one copy. Choose individual files or select all except the most recently modified copy.")
             .foregroundStyle(.secondary)
         HStack {
-            if checking {
-                VerificationProgress(workspace: workspace, includeSessions: includeSessions) { result in
-                    guard checking else { return }
+            if let request = checking {
+                VerificationProgress(workspace: workspace, includeSessions: request.includeSessions, query: request.query) { result in
+                    guard checking?.id == request.id else { return }
                     if let result, workspace.registerVerified(result) { verified = result }
-                    checking = false
+                    checking = nil
                 }
+                .id(request.id)
                 Spacer()
-                Button("Stop") { checking = false }
+                Button("Stop") { checking = nil }
             } else if let verified {
-                Text("\(verified.checked) files compared · \(verified.skipped) skipped · \(verified.groups.count) matching groups")
+                Text("\(verified.checked) compared · \(verified.uniqueLengths) unique sizes · \(verified.skipped) skipped · \(verified.groups.count) groups")
                     .font(.caption)
                 Spacer()
                 Button("Back to suggestions") { self.verified = nil }
@@ -32,18 +40,35 @@ struct AIDuplicateView: View {
                     .toggleStyle(.checkbox)
                     .help("When off, conversation files are excluded from content verification.")
                 Spacer()
-                Button("Verify Mac files") {
-                    checking = true
-                }.disabled(workspace.preferences.keep.isUnreadable)
+                Button(AIItemSearch(query).term.isEmpty ? "Verify Mac files" : "Verify matching Mac files") {
+                    resultsQuery = ""
+                    checking = Request(query: query, includeSessions: includeSessions)
+                }.disabled(workspace.busy || workspace.preferences.keep.isUnreadable)
             }
         }
+        if let verified, !verified.query.isEmpty {
+            Text(verbatim: "Verified within “\(verified.query)”")
+                .lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(.secondary)
+                .help(verified.query)
+        }
+        HStack {
+            TextField(verified == nil ? "Limit verification by path, project or tool" : "Filter verified groups",
+                      text: verified == nil ? $query : $resultsQuery)
+            if !(verified == nil ? query : resultsQuery).isEmpty {
+                Button("Clear") {
+                    if verified == nil { query = "" } else { resultsQuery = "" }
+                }.buttonStyle(.link)
+            }
+        }.disabled(checking != nil)
         if let groups = verified?.groups ?? hints {
-            let filtered = matchingGroups(groups)
+            let term = verified == nil ? query : resultsQuery
+            let filtered = matchingGroups(groups, query: term)
             if groups.isEmpty {
                 ContentUnavailableView(verified == nil ? "No matching names and sizes" : "No matching file contents",
-                                       systemImage: "square.on.square")
+                                       systemImage: "square.on.square",
+                                       description: Text(verified == nil ? "Verification can still find copies with different names." :
+                                                        "Try a wider search or check the session history setting."))
             } else {
-                TextField("Find groups by path, tool or container", text: $query)
                 List(filtered) { group in
                     let newest = verified == nil ? nil : group.newest
                     Section {
@@ -89,24 +114,24 @@ struct AIDuplicateView: View {
                     }
                 }
                 .overlay {
-                    if filtered.isEmpty { ContentUnavailableView.search(text: query) }
+                    if filtered.isEmpty { ContentUnavailableView.search(text: term) }
                 }
             }
         } else { ProgressView() }
         Text(verified == nil
-             ? "Verification reads eligible Mac files of matching length across the inventory, including groups outside this search. Folders and containers are suggestions only. No content or hashes are saved."
+             ? "Suggestions show whole groups. Verification reads only eligible Mac files matching your search that have the same length as another match. No content or hashes are saved."
              : "Checked files go to Review selection. Cleanup skips a file if no unchanged copy would remain.")
             .font(.caption).foregroundStyle(.secondary)
             .task(id: workspace.revision) {
                 verified = nil
-                checking = false
+                checking = nil
                 let items = workspace.allItems
                 let result = await Task.detached { AIDuplicates.candidates(items) }.value
                 if !Task.isCancelled { hints = result }
             }
     }
 
-    private func matchingGroups(_ groups: [AIDuplicates.Group]) -> [AIDuplicates.Group] {
+    private func matchingGroups(_ groups: [AIDuplicates.Group], query: String) -> [AIDuplicates.Group] {
         var search = AIItemSearch(query)
         guard !search.term.isEmpty else { return groups }
         // Keep every copy visible when even one path matches.
@@ -118,6 +143,7 @@ struct AIDuplicateView: View {
 private struct VerificationProgress: View {
     let workspace: AIWorkspace
     let includeSessions: Bool
+    let query: String
     let finish: @MainActor (AIDuplicates.Result?) -> Void
     @State private var progress: AIDuplicates.Progress?
 
@@ -130,7 +156,12 @@ private struct VerificationProgress: View {
                 }
             case .comparing(let current, let total):
                 ProgressView(value: Double(current), total: Double(total)) {
-                    Text("Comparing locally · \(current) of \(total)")
+                    Text("Comparing locally · file \(current + 1) of \(total)")
+                }
+            case .reading(let completed, let total, let bytes, let length):
+                ProgressView(value: Double(completed) + Double(bytes) / Double(length), total: Double(total)) {
+                    Text("File \(completed + 1) of \(total) · \(ByteFormatter.formatFileSize(bytes)) of \(ByteFormatter.formatFileSize(length))")
+                        .monospacedDigit()
                 }
             case .rechecking: ProgressView("Rechecking matches…").controlSize(.small)
             case nil: ProgressView("Preparing comparison…").controlSize(.small)
@@ -139,7 +170,7 @@ private struct VerificationProgress: View {
         .task {
             let items = workspace.reports[.mac]?.items ?? []
             let result = try? await AIDuplicates.verify(items, keep: workspace.preferences.keep,
-                                                        includeSessions: includeSessions) { update in
+                                                        includeSessions: includeSessions, query: query) { update in
                 if !Task.isCancelled { progress = update }
             }
             if !Task.isCancelled { finish(result) }

@@ -58,7 +58,7 @@ struct AISidebar: View {
                 .sidebarStyle(selected: workspace.scope == .containers)
             }
             .help(workspace.dockerError ?? (workspace.scannedWithDocker == false ? "Docker excluded from this scan" :
-                                              "Show all running containers"))
+                                              "Show included containers"))
             .accessibilityIdentifier("containers-scope")
             .contextMenu {
                 Button("Refresh Docker", systemImage: "arrow.clockwise", action: workspace.refreshDocker)
@@ -168,8 +168,14 @@ struct AISidebar: View {
                 report.map { ByteFormatter.formatFileSize($0.items.totalBytes) }, report?.warnings.first])
                 .compactMap { $0 }.joined(separator: "\n"))
         .contextMenu {
-            Button(isMac ? "Rescan this Mac" : "Rescan this container") { workspace.retry(target) }
+            Button(isMac ? (workspace.scanMode == .folders ? "Rescan folders" : "Rescan this Mac") : "Rescan this container") {
+                workspace.retry(target)
+            }
                 .disabled(!workspace.canRetry(target))
+            if !isMac {
+                Button("Skip this container in scans") { workspace.pauseContainer(target) }
+                    .disabled(!workspace.canPauseContainer(target))
+            }
         }
     }
 }

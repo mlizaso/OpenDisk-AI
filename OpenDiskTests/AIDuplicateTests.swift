@@ -116,6 +116,66 @@ struct AIDuplicateTests {
         #expect(updated.eligibleBytes == estimate.eligibleBytes)
     }
 
+    @Test("A verification scope applies before inspection and never expands to nonmatching siblings")
+    func scopedVerification() async throws {
+        try await withCopies(4) { workspace, items, full in
+            // Two same-name suggestions below two paths should not
+            // authorize reading a nonmatching sibling during verification.
+            let one = try await AIDuplicates.verify(items, keep: AIKeepRules(), query: "copy-1")
+            #expect(one.groups.isEmpty && one.checked == 0 && one.uniqueLengths == 1 && one.skipped == 0)
+            let unrelated = try await AIDuplicates.verify(items, keep: AIKeepRules(), query: "Docker")
+            #expect(unrelated.checked == 0 && unrelated.uniqueLengths == 0 && unrelated.skipped == 0)
+            var matching = items
+            matching[0].project = "Research"
+            matching[2].project = "Research"
+            let selected = try await AIDuplicates.verify(matching, keep: AIKeepRules(), query: " Logs research ")
+            #expect(selected.query == "Logs research")
+            #expect(selected.checked == 2 && selected.skipped == 0 && selected.uniqueLengths == 0)
+            #expect(Set(selected.groups.flatMap(\.items)) == [matching[0], matching[2]])
+            #expect(!workspace.registerVerified(selected))
+            #expect(workspace.registerVerified(full))
+            #expect(workspace.selection.isEmpty)
+        }
+    }
+
+    @Test("Large duplicate files report bounded byte progress and can stop mid-file")
+    func byteProgress() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        let logs = home.appendingPathComponent(".codex/log")
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        // A sparse fixture exercises a long logical read with little disk use.
+        let length: Int64 = 17 * 1024 * 1024
+        for name in ["first", "second"] {
+            let file = logs.appendingPathComponent(name)
+            try Data("data".utf8).write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: UInt64(length))
+            try handle.close()
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)], ofItemAtPath: file.path)
+        }
+        let service = MacAIService(home: home.path, temporaryDirectories: []) { _ in Issue.record("Unexpected cleanup") }
+        let items = await service.scan().items
+        @MainActor final class Recorder { var updates = [AIDuplicates.Progress]() }
+        let recorder = Recorder()
+        let result = try await AIDuplicates.verify(items, keep: AIKeepRules()) {
+            if case .reading = $0 { recorder.updates.append($0) }
+        }
+        #expect(result.checked == 2 && result.groups.count == 1)
+        let expected = [0, 1].map {
+            AIDuplicates.Progress.reading(completed: $0, total: 2, bytes: 16 * 1024 * 1024, length: length)
+        }
+        #expect(recorder.updates == expected)
+        let check = Task {
+            try await AIDuplicates.verify(items, keep: AIKeepRules()) { update in
+                if case .reading = update { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await check.value }
+        #expect(try fm.contentsOfDirectory(atPath: logs.path).count == 2)
+    }
+
     @Test("Final validation discards changed paths and drops singletons")
     func recheckMatches() async throws {
         try await withCopies(3) { _, items, result in

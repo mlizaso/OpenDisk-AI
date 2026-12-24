@@ -144,7 +144,7 @@ struct AIReceiptSheet: View {
         let completed = summary.completed
         var search = AIItemSearch(query)
         let shown = receipts.filter { filter.includes($0) && search.matches($0.item) }
-        let remaining = workspace.unfinishedIDs(in: shown)
+        let (remaining, listedAgain) = workspace.receiptMatches(shown)
         VStack(alignment: .leading, spacing: 16) {
             Text("Cleanup results").font(.title2.bold())
             Text("\(completed.count) completed · \(summary.failures) need attention · \(summary.skipped) skipped")
@@ -157,6 +157,19 @@ struct AIReceiptSheet: View {
                 }
                 Text("Sizes reflect the scan before cleanup. Disk space may not be available immediately.")
                     .font(.caption).foregroundStyle(.secondary)
+                if workspace.scanning {
+                    ProgressView("Refreshing the inventory…").controlSize(.small)
+                } else if !listedAgain.isEmpty {
+                    HStack {
+                        Label("Some completed paths are listed again. Their contents may have changed.",
+                              systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("View \(listedAgain.count) in results") {
+                            workspace.inspect(.listedAgain(listedAgain))
+                            dismiss()
+                        }.buttonStyle(.link)
+                    }
+                }
             }
             Picker("Show", selection: $filter) {
                 ForEach(Filter.allCases, id: \.self) { option in Text(option.rawValue).tag(option) }
@@ -165,7 +178,8 @@ struct AIReceiptSheet: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(shown, id: \.item.id) { receipt in
-                        AIReceiptRow(item: receipt.item, status: receipt.status)
+                        AIReceiptRow(item: receipt.item, status: listedAgain.contains(receipt.item.id) ?
+                                     receipt.status + " · Path listed again" : receipt.status)
                             .foregroundStyle(receipt.failure == nil ? Color.primary : .red)
                     }
                 }

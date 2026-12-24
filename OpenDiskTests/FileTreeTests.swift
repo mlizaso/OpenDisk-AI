@@ -4,6 +4,27 @@ import Testing
 
 @Suite("FileTree serialization")
 struct FileTreeSerializationTests {
+    @Test("Concurrent cache reads handle empty hard-link and device columns")
+    func concurrentEmptyColumns() async {
+        let empty = FileTree(rootName: "/").serializedData()
+        let key = FileTree.HardLinkKey(device: UInt64(1), fileID: 7)
+        let withDevice = FileTree(rootName: "/", rootIdentity: key).serializedData()
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<32 {
+                group.addTask {
+                    for _ in 0..<16 {
+                        guard let tree = FileTree(serializedData: empty), tree.nodeCount == 1,
+                              tree.identity(of: FileTree.rootID) == nil,
+                              let tracked = FileTree(serializedData: withDevice),
+                              tracked.identity(of: FileTree.rootID) == key else { return false }
+                    }
+                    return true
+                }
+            }
+            for await valid in group { #expect(valid) }
+        }
+    }
+
     @Test("Small files keep their source device through adoption, compaction and cache replay")
     func smallFileDevices() throws {
         let root = FileTree.rootID

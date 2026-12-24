@@ -514,6 +514,9 @@ struct FileTree: Sendable {
                 return raw.loadUnaligned(fromByteOffset: offset, as: T.self)
             }
             func readArray<T>(_ type: T.Type, count: Int) -> [T]? {
+                // Empty hard-link and device columns need no copy. A zero-capacity
+                // initializer can touch Swift's shared empty storage during replay.
+                if count == 0 { return [] }
                 let size = MemoryLayout<T>.stride * count
                 guard offset + size <= raw.count else { return nil }
                 defer { offset += size }

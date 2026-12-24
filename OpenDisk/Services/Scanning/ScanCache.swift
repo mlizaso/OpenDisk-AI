@@ -2,37 +2,39 @@ import Darwin
 import Foundation
 
 enum ScanCache {
-    struct Header: Sendable {
+    struct Header: Equatable, Sendable {
         let eventID: UInt64
         let capturedAt: Date
         let fullScanSeconds: TimeInterval
     }
 
-    struct Entry {
-        let tree: FileTree
+    struct Snapshot: Sendable {
         let header: Header
+        let fileBytes: Int
+        fileprivate let rootPath: String
+        fileprivate let url: URL
+
+        func load() -> FileTree? {
+            // A background save can replace this file while the journal is
+            // starting. Never pair events from one capture with another tree.
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let parsed = ScanCache.parseHeader(data, forRoot: rootPath),
+                  parsed.header == header,
+                  let tree = FileTree(serializedData: data[parsed.treeStart...]),
+                  let root = VolumeAttributes.directoryIdentity(ofPath: rootPath),
+                  tree.identity(of: FileTree.rootID) == root.key else { return nil }
+            return tree
+        }
     }
 
     // Older trees lack the scan root's file ID. Skip journal replay for them.
     private static let formatVersion: UInt32 = 4
 
-    static func load(forRoot rootPath: String) -> Entry? {
-        guard let url = cacheFileURL(forRoot: rootPath),
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-              let parsed = parseHeader(data, forRoot: rootPath),
-              let tree = FileTree(serializedData: data[parsed.treeStart...]),
-              let root = VolumeAttributes.directoryIdentity(ofPath: rootPath),
-              tree.identity(of: FileTree.rootID) == root.key else {
-            return nil
-        }
-        return Entry(tree: tree, header: parsed.header)
-    }
-
-    static func peek(forRoot rootPath: String) -> (header: Header, fileBytes: Int)? {
-        guard let url = cacheFileURL(forRoot: rootPath),
+    static func peek(forRoot rootPath: String, in directory: URL? = nil) -> Snapshot? {
+        guard let url = cacheFileURL(forRoot: rootPath, in: directory),
               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               let parsed = parseHeader(data, forRoot: rootPath) else { return nil }
-        return (parsed.header, data.count)
+        return Snapshot(header: parsed.header, fileBytes: data.count, rootPath: rootPath, url: url)
     }
 
     private static func parseHeader(
@@ -72,8 +74,8 @@ enum ScanCache {
         return (header, offset)
     }
 
-    static func save(tree: FileTree, forRoot rootPath: String, header cacheHeader: Header) {
-        guard let url = cacheFileURL(forRoot: rootPath),
+    static func save(tree: FileTree, forRoot rootPath: String, header cacheHeader: Header, in cacheDirectory: URL? = nil) {
+        guard let url = cacheFileURL(forRoot: rootPath, in: cacheDirectory),
               let device = VolumeAttributes.deviceID(ofPath: rootPath) else { return }
 
         var header = Data()
@@ -147,7 +149,9 @@ enum ScanCache {
         }
     }
 
-    private static func cacheFileURL(forRoot rootPath: String) -> URL? {
+    private static func cacheFileURL(forRoot rootPath: String, in directory: URL?) -> URL? {
+        let fileName = "\(stableHash(rootPath)).dmscan"
+        if let directory { return directory.appendingPathComponent(fileName) }
         guard let caches = FileManager.default.urls(
             for: .cachesDirectory, in: .userDomainMask
         ).first else { return nil }
@@ -155,7 +159,7 @@ enum ScanCache {
         return caches
             .appendingPathComponent(bundle, isDirectory: true)
             .appendingPathComponent("ScanCache", isDirectory: true)
-            .appendingPathComponent("\(stableHash(rootPath)).dmscan")
+            .appendingPathComponent(fileName)
     }
 
     private static func stableHash(_ string: String) -> String {

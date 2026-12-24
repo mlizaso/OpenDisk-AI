@@ -186,20 +186,44 @@ final class ScanEngine: DiskScanning {
     ) async -> FileTree {
         let startEventID = FSEventsChangeJournal.currentEventID
         let startedAt = Date()
+        let result = await scanRootTree(
+            path: path, rootName: rootName, allowedDevices: allowedDevices, metrics: metrics,
+            isCancelled: isCancelled, registerPartial: registerPartial, snapshot: ScanCache.peek(forRoot: path)
+        )
+        if !isCancelled() {
+            saveCacheInBackground(tree: result.tree, rootPath: path, header: ScanCache.Header(
+                eventID: startEventID, capturedAt: startedAt, fullScanSeconds: result.fullScanSeconds
+            ))
+        }
+        return result.tree
+    }
 
-        if let (header, fileBytes) = ScanCache.peek(forRoot: path) {
+    static func scanRootTree(
+        path: String,
+        rootName: String,
+        allowedDevices: Set<dev_t>,
+        metrics: ScanMetrics,
+        isCancelled: @escaping @Sendable () -> Bool,
+        registerPartial: @escaping @Sendable (@escaping PartialTreeProvider) -> Void,
+        snapshot: ScanCache.Snapshot?,
+        journal: @Sendable (UInt64, String, TimeInterval) async -> FSEventsChangeJournal.Changes? = FSEventsChangeJournal.changes
+    ) async -> (tree: FileTree, fullScanSeconds: TimeInterval) {
+        if let snapshot {
+            let header = snapshot.header
             metrics.setPhase(.checkingChanges)
-            async let pendingChanges = FSEventsChangeJournal.changes(
-                since: header.eventID, under: path,
-                timeout: replayTimeBudget(
+            // An invalid snapshot leaves this scope without awaiting the
+            // journal, cancelling its lookup before the fresh walk starts.
+            async let pendingChanges = journal(
+                header.eventID, path,
+                replayTimeBudget(
                     expectedFullScanSeconds: header.fullScanSeconds > 0
                         ? header.fullScanSeconds
-                        : Double(fileBytes) / 10_000_000
+                        : Double(snapshot.fileBytes) / 10_000_000
                 )
             )
-            let cached = await offload { ScanCache.load(forRoot: path) }
-            if let cached, cached.tree.name(of: FileTree.rootID) == rootName {
-                let live = Mutex(cached.tree)
+            let cached = await offload { snapshot.load() }
+            if let cached, cached.name(of: FileTree.rootID) == rootName {
+                let live = Mutex(cached)
                 registerPartial { live.withLock { $0 } }
                 let changes = await pendingChanges
                 metrics.setPhase(.scanning)
@@ -207,20 +231,14 @@ final class ScanEngine: DiskScanning {
                     let applied = await IncrementalUpdater.apply(
                         changes, to: live, rootPath: path,
                         allowedDevices: allowedDevices,
-                        newInodesSince: cached.header.capturedAt,
+                        newInodesSince: header.capturedAt,
                         metrics: metrics, isCancelled: isCancelled
                     )
                     if applied {
-                        let tree = live.withLock { $0 }
-                        saveCacheInBackground(tree: tree, rootPath: path, header: ScanCache.Header(
-                            eventID: startEventID, capturedAt: startedAt,
-                            fullScanSeconds: header.fullScanSeconds
-                        ))
-                        return tree
+                        return (live.withLock { $0 }, header.fullScanSeconds)
                     }
                 }
             } else {
-                _ = await pendingChanges
                 metrics.setPhase(.scanning)
             }
         }
@@ -232,13 +250,7 @@ final class ScanEngine: DiskScanning {
             metrics: metrics, isCancelled: isCancelled,
             registerPartial: registerPartial
         )
-        if !isCancelled() {
-            saveCacheInBackground(tree: tree, rootPath: path, header: ScanCache.Header(
-                eventID: startEventID, capturedAt: startedAt,
-                fullScanSeconds: (clock.now - traversalStart) / .seconds(1)
-            ))
-        }
-        return tree
+        return (tree, (clock.now - traversalStart) / .seconds(1))
     }
 
     private static func replayTimeBudget(expectedFullScanSeconds: TimeInterval) -> TimeInterval {

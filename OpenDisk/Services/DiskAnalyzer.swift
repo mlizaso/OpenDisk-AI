@@ -200,10 +200,10 @@ final class DiskAnalyzer {
     private nonisolated static func matchingNode(
         _ item: FolderItem, in tree: FileTree, root: String
     ) -> FileTree.NodeID? {
-        guard let node = tree.nodeID(forPath: item.path, rootPath: root),
-              tree.isDirectory(node) == item.isDirectory,
-              item.scanIdentity == nil || item.scanIdentity == tree.identity(of: node) else { return nil }
-        return node
+        guard let node = tree.nodeID(forPath: item.path, rootPath: root) else { return nil }
+        let current = FolderItem.Entry(identity: tree.identity(of: node),
+                                       fileSize: tree.isDirectory(node) ? nil : tree.size(of: node))
+        return current == item.entry ? node : nil
     }
 
     private func cacheEntries(in tree: FileTree) -> [CollectedFile] {

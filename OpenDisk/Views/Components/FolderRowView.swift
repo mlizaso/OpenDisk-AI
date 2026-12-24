@@ -169,9 +169,7 @@ struct FolderRowView: View {
 
             if isSelected && selectionFiles.count > 1 {
                 Button {
-                    collector.add(selectionFiles.filter {
-                        ProtectedPaths.reason(for: $0.path) == nil
-                    })
+                    collector.add(selectionFiles)
                 } label: {
                     Label(
                         "Add \(selectionFiles.count) Selected to Collector",

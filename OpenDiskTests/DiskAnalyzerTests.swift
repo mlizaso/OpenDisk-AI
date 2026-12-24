@@ -584,17 +584,66 @@ struct DiskAnalyzerTests {
         #expect(analyzer.rootItems.first?.isDirectory == false)
     }
 
-    @Test("a tracked file replacement invalidates an earlier search hit and its reveal")
-    func staleSearchReveal() async throws {
+    @Test("selection follows a growing folder but never rebinds a drag or Quick Look to a replacement")
+    func selectionAcrossSnapshots() {
+        func folder(_ id: UInt64, size: Int64) -> FolderItem {
+            FolderItem(name: "reports", path: "/root/reports", size: size, isDirectory: true, itemCount: 1,
+                       scanIdentity: FileTree.HardLinkKey(device: UInt64(1), fileID: id))
+        }
+        let first = folder(10, size: 4096)
+        let growing = folder(10, size: 8192)
+        let replacement = folder(20, size: 8192)
+        let retyped = FolderItem(name: first.name, path: first.path, size: first.size,
+                                 isDirectory: false, itemCount: 0, scanIdentity: first.scanIdentity)
+        let file = FolderItem(name: "file", path: "/root/file", size: 4096, isDirectory: false, itemCount: 0)
+        let changed = FolderItem(name: file.name, path: file.path, size: 8192, isDirectory: false, itemCount: 0)
+        var selection = DiskSelection()
+        selection.select(first)
+        selection.toggle(file)
+        #expect(selection.files(in: [growing, file]) == [CollectedFile(growing), CollectedFile(file)])
+        #expect(selection.files(in: [retyped, file]) == [CollectedFile(file)])
+        #expect(selection.files(in: [replacement, file]) == [CollectedFile(file)])
+        #expect(selection.quickLookTarget(in: [replacement, file]) == file)
+        #expect(selection.files(in: [replacement, changed]).isEmpty)
+        #expect(selection.quickLookTarget(in: [replacement, changed]) == nil)
+        selection.toggle(changed)
+        #expect(selection.files(in: [replacement, changed]) == [CollectedFile(changed)])
+        selection.exclude(["/root"])
+        #expect(selection.files(in: [first, changed]).isEmpty)
+        #expect(selection.quickLookTarget(in: [first, changed]) == nil)
+    }
+
+    @Test("Shift selection discards a replaced anchor and excludes synthetic rows")
+    func selectionAnchor() {
+        func row(_ name: String, size: Int64 = 4096) -> FolderItem {
+            FolderItem(name: name, path: name, size: size, isDirectory: false, itemCount: 0)
+        }
+        let start = row("/start"), middle = row("/middle"), end = row("/end")
+        var selection = DiskSelection()
+        selection.select(start)
+        let items = [start, row("::synthetic"), middle, end]
+        selection.extend(to: end, in: items)
+        #expect(selection.files(in: items).map(\.path) == [start.path, middle.path, end.path])
+        let replaced = [row("/start", size: 8192), middle, end]
+        selection.extend(to: end, in: replaced)
+        #expect(selection.files(in: replaced).map(\.path) == [end.path])
+        selection.remove(end.path)
+        #expect(selection.quickLookTarget(in: replaced) == nil)
+    }
+
+    @Test("a replacement or changed allocation invalidates an earlier search hit and reveal",
+          arguments: [false, true], [false, true])
+    func staleSearchReveal(tracked: Bool, replaced: Bool) async throws {
         let root = "/Volumes/Test"
-        func tree(_ key: UInt64) -> FileTree {
+        func tree(_ key: UInt64, linked: Bool = true, size: Int64 = 8192) -> FileTree {
             var tree = FileTree(rootName: root)
-            tree.addScannedFile(DirectoryFileEntry(name: "report", size: 8192, fileID: key, linkCount: 2),
+            tree.addScannedFile(DirectoryFileEntry(name: "report", size: size, fileID: key, linkCount: linked ? 2 : 1),
                                 under: FileTree.rootID, device: 1)
             tree.rollUpDirectorySizes()
             return tree
         }
-        let scanner = GatedScanner(partial: tree(10), final: ScanResult(rootPath: root, tree: tree(20)))
+        let final = replaced ? tree(20) : tree(10, linked: tracked, size: 16_384)
+        let scanner = GatedScanner(partial: tree(10, linked: tracked), final: ScanResult(rootPath: root, tree: final))
         let analyzer = makeAnalyzer(scanner: scanner)
         async let scan: Void = analyzer.scanDirectory(root)
         analyzer.updateSearch(query: root + "/report", scope: .files)
@@ -613,7 +662,7 @@ struct DiskAnalyzerTests {
         #expect(analyzer.revealedFilePath == nil)
         #expect(!analyzer.openSearchResult(hit))
         let replacement = try #require(analyzer.rootItems.first)
-        #expect(replacement.path == hit.path && replacement.scanIdentity != hit.scanIdentity)
+        #expect(replacement.path == hit.path && replacement.entry != hit.entry)
         #expect(analyzer.openSearchResult(replacement))
     }
 

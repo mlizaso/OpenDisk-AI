@@ -152,15 +152,86 @@ struct HardLinkIncrementalTests {
             try makeDirectory(root)
             try writeFile(root.appendingPathComponent("old.txt"), bytes: 4096)
             let initial = await scan(root)
-            let cached = try #require(FileTree(serializedData: initial.serializedData()))
+            let directory = fixture.appendingPathComponent("cache")
+            let header = ScanCache.Header(eventID: 10, capturedAt: Date(), fullScanSeconds: 25)
+            ScanCache.save(tree: initial, forRoot: root.path, header: header, in: directory)
+            let snapshot = try #require(ScanCache.peek(forRoot: root.path, in: directory))
+            let cached = try #require(snapshot.load())
             let unchanged = try await applyChanges(to: cached, root: root)
             #expect(unchanged.applied)
 
             try fileManager.moveItem(at: root, to: fixture.appendingPathComponent("previous"))
             try makeDirectory(root)
             try writeFile(root.appendingPathComponent("replacement.txt"), bytes: 8192)
+            #expect(snapshot.load() == nil)
             let replaced = try await applyChanges(to: cached, root: root)
             #expect(!replaced.applied)
+        }
+    }
+
+    @Test("matching cached scans use the journal and preserve the full scan duration")
+    func matchingSnapshot() async throws {
+        try await withTemporaryTree { fixture in
+            let root = fixture.appendingPathComponent("root")
+            let directory = fixture.appendingPathComponent("cache")
+            try makeDirectory(root)
+            let device = try #require(VolumeAttributes.deviceID(ofPath: root.path))
+            let initial = await scan(root)
+            let header = ScanCache.Header(eventID: 51, capturedAt: Date(), fullScanSeconds: 12)
+            ScanCache.save(tree: initial, forRoot: root.path, header: header, in: directory)
+            let snapshot = try #require(ScanCache.peek(forRoot: root.path, in: directory))
+            try writeFile(root.appendingPathComponent("added"), bytes: 4096)
+            let result = await ScanEngine.scanRootTree(
+                path: root.path, rootName: root.path, allowedDevices: [device], metrics: ScanMetrics(),
+                isCancelled: { false }, registerPartial: { _ in }, snapshot: snapshot
+            ) { event, path, timeout in
+                #expect(event == 51 && path == root.path && timeout == 6)
+                return .init(changedDirectories: [path])
+            }
+            #expect(result.fullScanSeconds == 12)
+            #expect(result.tree.child(of: FileTree.rootID, named: "added") != nil)
+        }
+    }
+
+    @Test("a different cache capture cancels its pending journal and walks the folder afresh",
+          arguments: [false, true])
+    func snapshotRace(sameEvent: Bool) async throws {
+        try await withTemporaryTree { fixture in
+            let root = fixture.appendingPathComponent("root")
+            let directory = fixture.appendingPathComponent("cache")
+            try makeDirectory(root)
+            let device = try #require(VolumeAttributes.deviceID(ofPath: root.path))
+            let previous = root.appendingPathComponent("previous")
+            try writeFile(previous, bytes: 4096)
+            let oldTree = await scan(root)
+            try fileManager.moveItem(at: previous, to: root.appendingPathComponent("current"))
+            let current = await scan(root)
+            let now = Date()
+            let recent = ScanCache.Header(eventID: 51, capturedAt: now, fullScanSeconds: 60)
+            ScanCache.save(tree: current, forRoot: root.path, header: recent, in: directory)
+            let snapshot = try #require(ScanCache.peek(forRoot: root.path, in: directory))
+            // An older background write completes between the header and tree reads.
+            let older = ScanCache.Header(eventID: sameEvent ? 51 : 50, capturedAt: now.addingTimeInterval(-10),
+                                         fullScanSeconds: 60)
+            ScanCache.save(tree: oldTree, forRoot: root.path, header: older, in: directory)
+            #expect(snapshot.load() == nil)
+            let loaded = try #require(ScanCache.peek(forRoot: root.path, in: directory)?.load())
+            #expect(loaded.child(of: FileTree.rootID, named: "previous") != nil)
+
+            let cancelled = CancellationFlag()
+            let result = await ScanEngine.scanRootTree(
+                path: root.path, rootName: root.path, allowedDevices: [device], metrics: ScanMetrics(),
+                isCancelled: { false }, registerPartial: { provider in
+                    #expect(cancelled.isCancelled)
+                    #expect(provider().nodeCount == 1)
+                }, snapshot: snapshot
+            ) { _, _, _ in
+                do { try await Task.sleep(for: .seconds(2)) } catch { cancelled.cancel() }
+                return .init()
+            }
+            #expect(cancelled.isCancelled)
+            #expect(result.tree.child(of: FileTree.rootID, named: "current") != nil)
+            #expect(result.tree.child(of: FileTree.rootID, named: "previous") == nil)
         }
     }
 

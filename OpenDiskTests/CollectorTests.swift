@@ -193,11 +193,20 @@ struct CollectorTests {
     @Test("protected paths are refused and surface a notice")
     func protectedPathRefused() throws {
         let collector = Collector()
-        collector.add(CollectedFile(path: "/System", name: "System", size: 1, isDirectory: true))
+        let system = CollectedFile(path: "/System", name: "System", size: 1, isDirectory: true)
+        #expect(!collector.add(system))
 
         #expect(collector.isEmpty)
         #expect(collector.blockedNotice?.contains("System") == true)
         #expect(!collector.canUndo)
+
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let allowed = try makeFile("allowed", in: root)
+        let mixed = Collector()
+        #expect(mixed.add([system, allowed]))
+        #expect(mixed.items == [allowed])
+        #expect(mixed.blockedNotice?.contains("System") == true)
     }
 
     @Test("synthetic and nonexistent paths are refused silently")

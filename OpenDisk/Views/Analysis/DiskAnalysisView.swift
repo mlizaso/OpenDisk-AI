@@ -18,8 +18,7 @@ struct DiskAnalysisView: View {
     @State private var search = DiskSearch()
     @State private var searchPresented = false
     @State private var isShowingUnmountConfirmation = false
-    @State private var selectedPaths = Set<String>()
-    @State private var selectionAnchor: String?
+    @State private var selection = DiskSelection()
     @State private var quickLookURL: URL?
     @State private var quickLookKeyMonitor: Any?
     @State private var review: CollectorReview?
@@ -202,17 +201,13 @@ struct DiskAnalysisView: View {
         }
         .onChange(of: collector.pathSet, initial: true) { _, paths in
             analyzer.updateSearchExclusions(paths)
-            selectedPaths = selectedPaths.filter { !paths.containsPathOrAncestor(of: $0) }
-            if let anchor = selectionAnchor, paths.containsPathOrAncestor(of: anchor) { selectionAnchor = nil }
+            selection.exclude(paths)
         }
         .onChange(of: currentPath) {
             if analyzer.revealedFilePath == nil { clearSelection() }
         }
         .onChange(of: analyzer.revealedFilePath) { previous, current in
-            if let previous, current == nil {
-                selectedPaths.remove(previous)
-                if selectionAnchor == previous { selectionAnchor = nil }
-            }
+            if let previous, current == nil { selection.remove(previous) }
         }
         .onReceive(NotificationCenter.default.publisher(for: FileDragSource.filesMovedNotification)) { _ in
             refresh()
@@ -271,18 +266,14 @@ struct DiskAnalysisView: View {
     }
 
     private func clearSelection() {
-        selectedPaths.removeAll()
-        selectionAnchor = nil
-    }
-
-    private func selectionFiles(in items: [FolderItem]) -> [CollectedFile] {
-        guard !selectedPaths.isEmpty else { return [] }
-        return items.filter { selectedPaths.contains($0.path) }.map(CollectedFile.init)
+        selection = DiskSelection()
     }
 
     @ViewBuilder
     private var listPane: some View {
         let items = visibleItems
+        let files = selection.files(in: items)
+        let selectedPaths = Set(files.lazy.map(\.path))
         Group {
             if isSearchActive {
                 SearchResultsView(
@@ -296,7 +287,7 @@ struct DiskAnalysisView: View {
                     resultsArePartial: analyzer.searchResultsArePartial,
                     onClose: closeSearch,
                     selectedPaths: selectedPaths,
-                    selectionFiles: selectionFiles(in: items),
+                    selectionFiles: files,
                     onQuickLook: quickLook,
                     onOpen: handleRowTap
                 )
@@ -316,7 +307,7 @@ struct DiskAnalysisView: View {
                             revealPath: analyzer.revealedFilePath,
                             displayVersion: analyzer.displayVersion,
                             selectedPaths: selectedPaths,
-                            selectionFiles: selectionFiles(in: items),
+                            selectionFiles: files,
                             onQuickLook: quickLook,
                             onFolderTap: handleRowTap
                         )
@@ -390,8 +381,7 @@ struct DiskAnalysisView: View {
 
     private func quickLook(_ item: FolderItem) {
         guard !item.path.hasPrefix("::") else { return }
-        selectedPaths = [item.path]
-        selectionAnchor = item.path
+        selection.select(item)
         quickLookURL = URL(fileURLWithPath: item.path)
         centerQuickLookPanel()
     }
@@ -427,17 +417,7 @@ struct DiskAnalysisView: View {
     }
 
     private var quickLookTarget: URL? {
-        let items = visibleItems
-        if let selected = items.first(where: {
-            selectedPaths.contains($0.path) && !$0.path.hasPrefix("::")
-        }) {
-            return URL(fileURLWithPath: selected.path)
-        }
-        if let anchor = selectionAnchor, !anchor.hasPrefix("::"),
-           items.contains(where: { $0.path == anchor }) {
-            return URL(fileURLWithPath: anchor)
-        }
-        return nil
+        selection.quickLookTarget(in: visibleItems).map { URL(fileURLWithPath: $0.path) }
     }
 
     @ViewBuilder
@@ -478,38 +458,21 @@ struct DiskAnalysisView: View {
         let selectable = !item.path.hasPrefix("::")
 
         if selectable && modifiers.contains(.shift) {
-            let items = visibleItems
-            if let anchor = selectionAnchor,
-               let anchorIndex = items.firstIndex(where: { $0.path == anchor }),
-               let clickedIndex = items.firstIndex(where: { $0.path == item.path }) {
-                let range = min(anchorIndex, clickedIndex)...max(anchorIndex, clickedIndex)
-                selectedPaths = Set(
-                    items[range].map(\.path).filter { !$0.hasPrefix("::") }
-                )
-            } else {
-                selectedPaths = [item.path]
-                selectionAnchor = item.path
-            }
+            selection.extend(to: item, in: visibleItems)
             return
         }
         if selectable && modifiers.contains(.command) {
-            if selectedPaths.contains(item.path) {
-                selectedPaths.remove(item.path)
-            } else {
-                selectedPaths.insert(item.path)
-            }
-            selectionAnchor = item.path
+            selection.toggle(item)
             return
         }
 
-        selectedPaths.removeAll()
-        selectionAnchor = item.path
+        clearSelection()
         if isSearchActive {
             openSearchResult(item)
         } else if item.isDirectory {
             navigateToFolder(item)
         } else if selectable {
-            selectedPaths = [item.path]
+            selection.select(item)
         }
     }
 
@@ -525,10 +488,7 @@ struct DiskAnalysisView: View {
             currentPath = destination
         }
         closeSearch()
-        if !item.isDirectory {
-            selectedPaths = [item.path]
-            selectionAnchor = item.path
-        }
+        if !item.isDirectory { selection.select(item) }
     }
 
     @ViewBuilder
@@ -582,6 +542,8 @@ struct DiskAnalysisView: View {
     }
 
     private func refresh() {
+        clearSelection()
+        quickLookURL = nil
         Task {
             await analyzer.scanDirectory(currentPath)
         }

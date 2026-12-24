@@ -66,16 +66,46 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Python project caches require both AI instructions and a local pyproject.toml",
+          arguments: [".mypy_cache", ".ruff_cache"])
+    func pythonProjectCaches(_ name: String) async throws {
+        try await withFixture { root, service in
+            let projects = root.appendingPathComponent("projects")
+            let manifest = try write(projects, "python/pyproject.toml")
+            try write(projects, "python/AGENTS.override.md")
+            let cache = try write(projects, "python/\(name)/result").deletingLastPathComponent()
+            for other in ["plain", "missing", "linked"] { try write(projects, "\(other)/\(name)/unrelated") }
+            try write(projects, "plain/pyproject.toml")
+            try write(projects, "missing/CLAUDE.local.md")
+            try write(projects, "missing/requirements.txt")
+            try write(projects, "linked/.github/prompts/team.prompt.md")
+            try FileManager.default.createSymbolicLink(at: projects.appendingPathComponent("linked/pyproject.toml"),
+                                                       withDestinationURL: manifest)
+            let deep = await service.scan(deep: true)
+            let chosen = await service.scanFolders([projects.path])
+            for report in [deep, chosen] {
+                #expect(report.items.map(\.path) == [cache.path])
+                let item = try #require(report.items.first)
+                #expect(item.kind == .caches && item.project == "python" && item.protection != nil)
+                #expect(item.discovery?.contains("pyproject.toml") == true)
+            }
+        }
+    }
+
     @Test("Nested project instructions protect related sessions and identify the containing project")
     func projectInstructionVariants() async throws {
         try await withFixture { root, service in
             let instructions = [
                 "anthropic/.claude/CLAUDE.md", "windsurf/.windsurf/rules/team.md",
-                "cline/.clinerules/team.md", "github/.github/instructions/swift.instructions.md"
+                "cline/.clinerules/team.md", "github/.github/instructions/swift.instructions.md",
+                "prompts/.github/prompts/team.prompt.md", "agents/.github/agents/team.agent.md",
+                "override/AGENTS.override.md", "local/CLAUDE.local.md"
             ]
             try write(root, ".claude/CLAUDE.md")
             try write(root, "plain/.windsurf/rules")
             try write(root, "plain/.github/instructions.md")
+            try write(root, "plain/.github/prompts")
+            try write(root, "plain/.github/agents-old/team.agent.md")
             let plain = try write(root, "plain/.codex/history.jsonl")
             let projects = instructions.map { String($0.prefix { $0 != "/" }) }
             for project in projects {
@@ -1751,6 +1781,118 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Relocated Copilot, vLLM and OpenClaw homes share only their named read-only stores")
+    func sharedAgentHomes() async throws {
+        try await withFixture { root, _ in
+            let shared = root.appendingPathComponent("shared")
+            let environment = ["COPILOT_HOME": shared.path, "VLLM_CACHE_ROOT": shared.path,
+                               "OPENCLAW_STATE_DIR": shared.path]
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: environment) { _ in Issue.record("Configured storage reached Trash.") }
+            let agent = shared.appendingPathComponent("agents/agents")
+            let sessions = try write(agent, "sessions/session.jsonl").deletingLastPathComponent()
+            let store = try write(agent, "agent/openclaw-agent.sqlite")
+            let journal = try write(agent, "agent/openclaw-agent.sqlite-wal")
+            let unrelated = try write(agent, "config/.codex/cache/private").deletingLastPathComponent()
+            let cache = try write(shared, "torch_compile_cache/output").deletingLastPathComponent()
+            let active = try write(shared, "session-state/run/events.jsonl").deletingLastPathComponent()
+            let archived = try write(shared, "history-session-state/old/history").deletingLastPathComponent()
+            let commands = try write(shared, "command-history-state/index").deletingLastPathComponent()
+            let log = try write(shared, "logs/old.log")
+            let db = try ["", "-wal", "-shm", "-journal"].map { try write(shared, "session-store.db" + $0) }
+            for path in ["auth.json", "settings.json", "session-store.db.old", "cache/other", "torch_compile_cache-old/file",
+                         "agents/agents/agent/auth.json", "agents/agents/config/private.gguf", "agents/main/token",
+                         "other/agent/openclaw-agent.sqlite", "other/session-store.db"] {
+                try write(shared, path)
+            }
+            let expected = [sessions, store, journal, cache, active, archived, commands, log] + db
+            let quick = await service.scan()
+            let roots = [shared.path, agent.path, cache.path]
+            let deep = await service.scan(deep: true, additionalRoots: roots)
+            let chosen = await service.scanFolders(roots)
+            for report in [quick, deep, chosen] {
+                #expect(report.warnings.isEmpty && report.items.count == expected.count)
+                #expect(Set(report.items.map(\.path)) == Set(expected.map(\.path)))
+                #expect(report.items.totalBytes == Int64(expected.count * 4096))
+                #expect(Set(report.items.map(\.tool)) == ["GitHub Copilot", "OpenClaw", "vLLM"])
+                #expect(report.items.allSatisfy { $0.protection != nil })
+            }
+            let oneAgent = await service.scanFolders([agent.path])
+            #expect(Set(oneAgent.items.map(\.path)) == [sessions.path, store.path, journal.path])
+            #expect(oneAgent.items.allSatisfy { $0.fingerprint.isEmpty })
+            let settings = await service.scanFolders([unrelated.path])
+            #expect(settings.items.isEmpty)
+        }
+    }
+
+    @Test("Nested agent and XDG cache overrides do not duplicate transcripts or compiled caches")
+    func nestedAgentHomes() async throws {
+        try await withFixture { root, _ in
+            let sessions = root.appendingPathComponent(".codex/sessions")
+            let custom = sessions.appendingPathComponent("copied")
+            let original = try write(sessions, "ordinary.jsonl")
+            let run = try write(custom, "session-state/run/event.jsonl").deletingLastPathComponent()
+            let state = try write(custom, "state/agents/demo/sessions/chat.jsonl").deletingLastPathComponent()
+            let cache = try write(custom, "cache/vllm/torch_compile_cache/data").deletingLastPathComponent()
+            try write(custom, "state/agents/demo/metadata/private.jsonl")
+            try write(custom, "other.jsonl")
+            let environment = ["COPILOT_HOME": custom.path, "OPENCLAW_STATE_DIR": custom.path + "/state",
+                               "XDG_CACHE_HOME": custom.path + "/cache", "VLLM_CACHE_ROOT": custom.path + "/cache/vllm"]
+            let service = MacAIService(home: root.path, temporaryDirectories: [], deepRoots: [root.path],
+                                       environment: environment) { _ in Issue.record("Nested storage reached Trash.") }
+            let quick = await service.scan()
+            let deep = await service.scan(deep: true)
+            let chosen = await service.scanFolders([sessions.path, custom.path])
+            for report in [quick, deep, chosen] {
+                #expect(report.items.count == 4 && report.items.totalBytes == 4 * 4096)
+                #expect(Set(report.items.map(\.path)) == [original.path, run.path, state.path, cache.path])
+                #expect(report.items.allSatisfy { $0.path == original.path || $0.protection != nil })
+            }
+            #expect(quick.items.first { $0.path == original.path }?.blockedReason == nil)
+        }
+    }
+
+    @Test("Agent home overrides reject unsafe paths and use distinct comparable history scopes")
+    func agentHomeScopes() async throws {
+        try await withFixture { root, _ in
+            let home = root.appendingPathComponent("home")
+            let shared = root.appendingPathComponent("store")
+            let alias = root.appendingPathComponent("link")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            try write(shared, "session-store.db")
+            try write(shared, "agents/demo/sessions/transcript.jsonl")
+            try write(shared, "torch_compile_cache/data")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: shared)
+            let variables = [("COPILOT_HOME", ".copilot"), ("VLLM_CACHE_ROOT", ".cache/vllm"),
+                             ("OPENCLAW_STATE_DIR", ".openclaw")]
+            func scanner(_ env: [String: String]) -> MacAIService {
+                MacAIService(home: home.path, temporaryDirectories: [], environment: env) { _ in
+                    Issue.record("An invalid override must not enable removal.")
+                }
+            }
+            func key(_ service: MacAIService) -> String {
+                AIHistory.key(for: .mac, mode: .quick, roots: [], overrides: service.historyOverrides)
+            }
+            let baseline = key(scanner([:]))
+            var keys = Set<String>()
+            for (variable, standard) in variables {
+                let custom = key(scanner([variable: shared.path]))
+                keys.insert(custom)
+                #expect(custom != baseline && !custom.contains(shared.path))
+                #expect(custom == key(scanner([variable: MacAIService.physicalPath(shared.path) + "/"])))
+                #expect(baseline == key(scanner([variable: home.path + "/" + standard])))
+                for path in ["relative", root.path + "/foo/../store", root.path + "/./store", shared.path + "\0",
+                             root.path + "/.GiT/store", root.path + "/.Trash/store", root.path + "/.Trashes/store"] {
+                    #expect(key(scanner([variable: path])) == baseline)
+                }
+            }
+            #expect(keys.count == variables.count)
+            let linked = scanner(Dictionary(uniqueKeysWithValues: variables.map { ($0.0, alias.path) }))
+            let report = await linked.scan()
+            #expect(report.items.isEmpty && report.coverage.contains { $0.state == .excluded })
+        }
+    }
+
     @Test("A temporary directory used as an agent home never exposes all its children")
     func temporaryToolHome() async throws {
         try await withFixture { root, _ in
@@ -1763,6 +1905,29 @@ struct MacAIServiceTests {
             ) { _ in Issue.record("Must not move a credential.") }
             let report = await service.scan(deep: true)
             #expect(report.items.map(\.path) == [history.path])
+        }
+    }
+
+    @Test("An override above the user home cannot hide unrelated projects or classify shared folders")
+    func broadAgentOverrides() async throws {
+        try await withFixture { root, _ in
+            let shared = root.appendingPathComponent("shared")
+            let home = shared.appendingPathComponent("home")
+            let alias = root.appendingPathComponent("linked")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: shared)
+            let history = try write(shared, "project/.codex/history.jsonl")
+            try write(shared, "session-state/other/data")
+            try write(shared, "agents/example/sessions/data")
+            try write(shared, "torch_compile_cache/data")
+            for path in [shared.path, alias.path] {
+                let environment = ["COPILOT_HOME": path, "OPENCLAW_STATE_DIR": path, "VLLM_CACHE_ROOT": path]
+                let service = MacAIService(home: home.path, temporaryDirectories: [], deepRoots: [root.path],
+                                           environment: environment) { _ in Issue.record("Unexpected removal.") }
+                let report = await service.scan(deep: true)
+                #expect(service.historyOverrides.isEmpty)
+                #expect(report.items.map(\.path) == [history.path])
+            }
         }
     }
 

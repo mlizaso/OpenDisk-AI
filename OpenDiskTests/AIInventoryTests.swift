@@ -108,6 +108,17 @@ struct AIInventoryTests {
         #expect(rules.contains { $0.relativePath == ".codex/state_5.sqlite-wal" && $0.recognizesLooseDatabase })
     }
 
+    @Test("Instruction markers identify projects without appearing in the artifact catalog")
+    func projectCatalog() {
+        let markers = AIRule.projectMarkers.union(AIRule.projectInstructionFiles).union(AIRule.projectInstructionDirectories)
+        let inventory = AIRule.homeRules + AIRule.projectRules + AIRule.macRules + AIRule.linuxRules
+        #expect(markers.isDisjoint(with: inventory.map(\.relativePath)))
+        #expect(!markers.contains(".github") && !markers.contains(".claude"))
+        let python = AIRule.projectCaches.filter { $0.manifest == "pyproject.toml" }
+        #expect(Set(python.map(\.rule.relativePath)) == [".pytest_cache", ".mypy_cache", ".ruff_cache"])
+        #expect(python.allSatisfy { $0.rule.layout == .directory && $0.rule.reviewOnly && $0.rule.kind == .caches })
+    }
+
     @Test func sessionsExcludeProjectMemoryAndCredentials() throws {
         let rule = try #require(AIRule.homeRules.first { $0.relativePath == ".claude/projects" })
         #expect(rule.layout == .files)

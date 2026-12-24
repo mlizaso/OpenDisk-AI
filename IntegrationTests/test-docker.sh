@@ -21,6 +21,7 @@ container=$(docker --host "$host" run --pull=never --rm -d --network none \
     --tmpfs /app/team/repo/.claude/projects/shared \
     --tmpfs /root/.openclaw/agents/shared \
     --env HF_HOME=/app --env TORCH_HOME=/opt/models/pt \
+    --env COPILOT_HOME=/app/team --env OPENCLAW_STATE_DIR=/app/team/ --env VLLM_CACHE_ROOT=/app/team \
     --env OLLAMA_MODELS=/app/team/ --env HF_HUB_CACHE=/app/team --tmpfs /app/team/models--mounted \
     --env XDG_DATA_HOME=/opt/data ubuntu:22.04 sleep 120)
 docker --host "$host" exec "$container" /bin/sh -ec '
@@ -57,6 +58,12 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > "$agent/agent/openclaw-agent.sqlite-wal"
     echo excluded > "$agent/agent/unrelated.gguf"
     echo excluded > /root/.openclaw/agents/shared/sessions/remote.jsonl
+    mkdir -p /app/team/agents/team/sessions /app/team/torch_compile_cache /app/team/session-state/task
+    echo fixture > /app/team/agents/team/sessions/chat.jsonl
+    echo fixture > /app/team/session-state/task/events.jsonl
+    echo fixture > /app/team/session-store.db
+    echo included-in-cache > /app/team/torch_compile_cache/weights.gguf
+    echo excluded > /app/team/agents/team/unrelated.safetensors
     echo weights > /root/.codex/sessions/run/checkpoints/trained.SAFETENSORS
     mkdir -p /workspaces/team/.repo/.codex/log /workspaces/team/mounted/.codex/log \
         "/workspaces/team/.bad-$invalid/.codex/log" \
@@ -91,6 +98,13 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > /app/team/repo/.github/copilot-instructions.md
     echo fixture > /app/team/repo/Package.swift
     echo fixture > /app/team/repo/.build/build.db
+    mkdir -p /src/python/.github/prompts /src/python/.ruff_cache /src/python/.mypy_cache /src/plain/.ruff_cache
+    echo fixture > /src/python/.github/prompts/task.prompt.md
+    echo fixture > /src/python/pyproject.toml
+    echo fixture > /src/python/.ruff_cache/weights.gguf
+    echo fixture > /src/python/.mypy_cache/index
+    echo unrelated > /src/plain/pyproject.toml
+    echo unrelated > /src/plain/.ruff_cache/weights.gguf
     echo fixture > "$results/output.jsonl"
     echo fixture > "$results/output.txt"
     echo fixture > /app/team/.hidden/.claude/history.jsonl

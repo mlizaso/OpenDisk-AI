@@ -55,22 +55,31 @@ struct MacAIService: Sendable {
         var configured = Set<String>()
         var custom = Set<String>()
         var history: [String] = []
-        // Register outer stores first so the nested-home policy is independent of tool order.
-        let overrides = [
-            ("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude"),
-            ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
-            ("HF_HOME", ".cache/huggingface"), ("TORCH_HOME", ".cache/torch")
-        ].compactMap {
-            key, prefix -> (String, String)? in
-            guard let raw = environment[key], raw.hasPrefix("/"), !raw.utf8.contains(0) else { return nil }
-            return (URL(filePath: raw).standardizedFileURL.path, prefix)
+        // Reserve outer stores first. A whole home or its parent would hide
+        // unrelated projects in deep scans. Never follow aliases for discovery.
+        func validatedOverrides(_ variables: [(String, String)]) -> [(URL, String, Set<String>)] {
+            variables.compactMap { key, value -> (URL, String, Set<String>)? in
+                guard let raw = environment[key], let path = Self.normalizedFolder(raw, allowRoot: false) else { return nil }
+                let url = URL(filePath: path).standardizedFileURL
+                let resolved = Self.physicalPath(url.resolvingSymlinksInPath().path)
+                let aliases = Set([Self.physicalPath(url.path), resolved])
+                guard Self.normalizedFolder(resolved, allowRoot: false) != nil,
+                      !standardBases.contains(where: { base in
+                          aliases.contains { Self.sameLocation(base, $0) || Self.isDescendant(base, of: $0) }
+                      }) else { return nil }
+                return (url, value, aliases)
+            }.sorted { Self.physicalPath($0.0.path).count < Self.physicalPath($1.0.path).count }
         }
-        for (path, prefix) in overrides.sorted(by: { Self.physicalPath($0.0).count < Self.physicalPath($1.0).count }) {
-            let physical = Self.physicalPath(path)
-            // Resolve aliases only to reserve them. Discovery still refuses symlink traversal.
-            let reserved = Self.physicalPath(URL(filePath: path).resolvingSymlinksInPath().path).lowercased()
-            configured.insert(reserved)
-            configured.insert(physical.lowercased())
+        let overrides = validatedOverrides([
+            ("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude"),
+            ("COPILOT_HOME", ".copilot"), ("OPENCLAW_STATE_DIR", ".openclaw"),
+            ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
+            ("HF_HOME", ".cache/huggingface"), ("TORCH_HOME", ".cache/torch"),
+            ("VLLM_CACHE_ROOT", ".cache/vllm")
+        ])
+        for (url, prefix, aliases) in overrides {
+            let physical = Self.physicalPath(url.path)
+            configured.formUnion(aliases.map { $0.lowercased() })
             // A temporary workspace can itself be the tool's home. Apply only
             // dedicated subpaths there, never the catch-all children rule.
             for index in locations.indices {
@@ -84,14 +93,13 @@ struct MacAIService: Sendable {
             let existing = locations.flatMap { base, rules in
                 rules.map { (path: Self.physicalPath(base + "/" + $0.relativePath), layout: $0.layout) }
             }
-            guard path != "/", physical != Self.physicalPath(home + "/" + prefix),
-                  !standardBases.contains(physical),
+            guard !Self.sameLocation(physical, Self.physicalPath(home + "/" + prefix)),
                   !existing.contains(where: { $0.layout != .files && Self.isDescendant(physical, of: $0.path) })
             else { continue }
             history.append(prefix + "=" + physical)
             // The environment can point at an arbitrary directory. A generic name like
             // "cache" is not sufficient evidence to make a relocated entry removable.
-            let rules = AIRule.homeRules.filter { $0.relativePath.hasPrefix(prefix + "/") }.map {
+            let rules = Self.macRules.filter { $0.relativePath.hasPrefix(prefix + "/") }.map {
                 AIRule($0.tool, $0.kind, String($0.relativePath.dropFirst(prefix.count + 1)),
                        $0.layout, reviewOnly: true)
             }.filter { rule in
@@ -101,29 +109,15 @@ struct MacAIService: Sendable {
                         ($0.layout != .files && Self.isDescendant(candidate, of: $0.path))
                 }
             }
-            locations.append((path, rules))
-            custom.insert(physical.lowercased())
-            custom.insert(reserved)
+            locations.append((url.path, rules))
+            custom.formUnion(aliases.map { $0.lowercased() })
         }
         // Direct model overrides point at the store itself. An override can
         // name a shared directory, so only identify dedicated children there.
         var models: [String: Set<String>] = [:]
-        let stores = [("OLLAMA_MODELS", "Ollama"), ("HF_HUB_CACHE", "Hugging Face")].compactMap {
-            key, tool -> (URL, String)? in
-            guard let raw = environment[key], raw.hasPrefix("/"), !raw.utf8.contains(0),
-                  !raw.split(separator: "/").contains(where: {
-                      [".", "..", ".git", ".trash", ".trashes"].contains($0.lowercased())
-                  }) else { return nil }
-            return (URL(filePath: raw).standardizedFileURL, tool)
-        }
-        for (url, tool) in stores.sorted(by: { Self.physicalPath($0.0.path).count < Self.physicalPath($1.0.path).count }) {
+        let stores = validatedOverrides([("OLLAMA_MODELS", "Ollama"), ("HF_HUB_CACHE", "Hugging Face")])
+        for (url, tool, aliases) in stores {
             let path = Self.physicalPath(url.path)
-            let reserved = Self.physicalPath(url.resolvingSymlinksInPath().path)
-            let aliases = Set([path, reserved])
-            guard !aliases.contains("/"), !standardBases.contains(where: { base in
-                aliases.contains { Self.sameLocation(base, $0) || Self.isDescendant(base, of: $0) }
-            })
-            else { continue }
             let defaultPath = tool == "Ollama" ? ".ollama/models" : ".cache/huggingface/hub"
             if !Self.sameLocation(path, Self.physicalPath(home + "/" + defaultPath)) {
                 history.append(tool + "=" + path)
@@ -205,6 +199,10 @@ struct MacAIService: Sendable {
 
     private enum Skip: Error { case repository }
     private static let openClaw = AIRule("OpenClaw", .sessions, AIRule.openClawRoot, .directory, reviewOnly: true)
+    private static let agentFolder = (AIRule.openClawRoot as NSString).lastPathComponent
+    private static func isAgentRoot(_ rule: AIRule) -> Bool {
+        rule == openClaw || (rule.tool == openClaw.tool && rule.relativePath == agentFolder)
+    }
     private static let macRules = AIRule.homeRules + AIRule.macRules + AIRule.projectRules + [openClaw]
     private static let ignored: Set<String> = [".git", ".trash", ".trashes"]
     private static let addedReason = "Added scan location. Review only."
@@ -354,7 +352,7 @@ struct MacAIService: Sendable {
     private func collect(_ root: Entry, rule: AIRule, only selected: String?,
                          parents: [Entry] = [], protection: String? = nil, project: String? = nil,
                          discovery: String? = nil, added: Set<String> = [], deep: Bool = false,
-                         foldersOnly: Bool = false, transcriptRoot: String? = nil,
+                         foldersOnly: Bool = false, storeRoot: String? = nil,
                          into report: inout AIReport) throws {
         // Check each aggregate separately. Its siblings need not overlap the added folder.
         func overlapsAdded(_ entry: Entry) -> Bool {
@@ -390,6 +388,8 @@ struct MacAIService: Sendable {
             }
         }
 
+        let storePath = storeRoot ?? root.path
+        let agentRoot = Self.isAgentRoot(rule)
         var ancestors = parents
         var sessionProjects: [String: String] = [:]
         var transcriptParent: (path: Substring.UTF8View, protected: Bool, added: Bool)?
@@ -447,19 +447,17 @@ struct MacAIService: Sendable {
                 report.warnings.append("Skipped a mount or another user's item in \(root.path).")
                 continue
             }
-            if rule == Self.openClaw {
+            if agentRoot {
                 // Only enumerate agent IDs and the prefixes of the named stores.
                 // The rest of the agent's configuration is outside the inventory.
                 guard selected == nil else { return }
-                if entry.path.hasSuffix("/" + AIRule.openClawRoot) {
+                if entry.path == storePath {
                     pending += try candidates(in: entry) { name, type in
                         type != DT_REG && !Self.ignored.contains(name.lowercased())
                     } ?? []
                     continue
                 }
-                guard let prefix = entry.path.range(of: "/" + AIRule.openClawRoot + "/", options: .backwards)
-                else { continue }
-                let parts = entry.path[prefix.upperBound...].split(separator: "/", maxSplits: 1)
+                let parts = entry.path.dropFirst(storePath.count + 1).split(separator: "/", maxSplits: 1)
                 guard let agent = parts.first else { continue }
                 let path = parts.count == 2 ? String(parts[1]) : ""
                 if let store = AIRule.openClawStores.first(where: { $0.relativePath == path }) {
@@ -519,7 +517,7 @@ struct MacAIService: Sendable {
                     // Saved tool outputs sit beside the session transcript. Some
                     // are JSONL themselves, but they belong to the same result set.
                     if rule.tool == "Claude Code", entry.name == "tool-results" {
-                        let parts = entry.path.dropFirst((transcriptRoot ?? root.path).count + 1).split(separator: "/")
+                        let parts = entry.path.dropFirst(storePath.count + 1).split(separator: "/")
                         if parts.count == 3, UUID(uuidString: String(parts[1])) != nil {
                             let outputs = AIRule(rule.tool, .sessions, entry.name, .directory, reviewOnly: true)
                             try collect(entry, rule: outputs, only: selected, project: currentProject ?? String(parts[0]),
@@ -688,9 +686,19 @@ struct MacAIService: Sendable {
         // A person can select a single task or transcript folder on a backup
         // drive. Match complete catalog suffixes in the supplied path without
         // opening a parent directory or inspecting the other projects there.
-        func addedMatch(_ root: Entry) -> (rule: AIRule, transcriptRoot: String?, project: String?)? {
+        func addedMatch(_ root: Entry) -> (rule: AIRule, storeRoot: String?, project: String?)? {
             let path = Self.physicalPath(root.path)
-            if path.contains("/" + AIRule.openClawRoot + "/") { return (Self.openClaw, nil, nil) }
+            // A selected path in agent configuration can itself resemble a
+            // different tool's cache. Retain the agent's narrow store list.
+            let components = root.path.split(separator: "/")
+            for part in components.dropLast() where part.lowercased() == Self.agentFolder {
+                let base = String(root.path[..<part.endIndex])
+                let physical = Self.physicalPath(base)
+                let key = catalogPath(physical, key: physical.lowercased(), in: root)
+                if base.hasSuffix("/" + AIRule.openClawRoot) || catalog[key].map(Self.isAgentRoot) == true {
+                    return (Self.openClaw, base, nil)
+                }
+            }
             let location = catalogPath(path, key: path.lowercased(), in: root)
             if let rule = catalog[location] ?? root.matchingRule(in: byName[root.name] ?? []) {
                 return rule.layout == .file ? nil : (rule, nil, nil)
@@ -754,7 +762,7 @@ struct MacAIService: Sendable {
                     let rule = match.rule
                     try collect(root, rule: rule, only: nil, protection: addedReason, project: match.project,
                                 discovery: "Added location · \(rule.relativePath)", added: added,
-                                foldersOnly: foldersOnly, transcriptRoot: match.transcriptRoot, into: &report)
+                                foldersOnly: foldersOnly, storeRoot: match.storeRoot, into: &report)
                     reserve(root, in: root)
                     report.coverage.append(AICoverage(path: path, state: before < report.warnings.count ? .limited : .checked,
                                                       detail: "Added \(rule.tool) location"))

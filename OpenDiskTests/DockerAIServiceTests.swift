@@ -1007,7 +1007,7 @@ struct DockerAIServiceTests {
     func nestedProjectInstructions() async throws {
         let fixture = try Fixture()
         let markers = AIRule.projectInstructionFiles + AIRule.projectInstructionDirectories.map { $0 + "/guide.md" }
-            + [".clinerules"]
+            + [".clinerules", "AGENTS.override.md", "CLAUDE.local.md"]
         var expected = Set<String>()
         for (index, marker) in markers.enumerated() {
             let project = "workspaces/project-\(index)"
@@ -1039,6 +1039,58 @@ struct DockerAIServiceTests {
         #expect(report.warnings.isEmpty)
         #expect(Set(report.items.map(\.path)) == expected)
         #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+    }
+
+    @Test("Python caches share one manifest check and never double count nested artifacts")
+    func projectBuildCaches() async throws {
+        let fixture = try Fixture()
+        let markers = ["AGENTS.override.md", "CLAUDE.local.md", ".github/prompts/task.prompt.md", ".github/agents/agent.md"]
+        let caches = [".pytest_cache": "pytest", ".mypy_cache": "mypy", ".ruff_cache": "Ruff"]
+        var expected: [String: String] = [:]
+        for (index, marker) in markers.enumerated() {
+            let base = "workspaces/python-\(index)"
+            try fixture.write("\(base)/\(marker)")
+            try fixture.write("\(base)/pyproject.toml")
+            for (folder, tool) in caches {
+                let cache = try fixture.write("\(base)/\(folder)/weights.gguf").deletingLastPathComponent()
+                try fixture.write("\(base)/\(folder)/nested/.codex/history.jsonl")
+                expected[cache.path] = tool
+            }
+            try fixture.write("\(base)/.build/no-package")
+        }
+        let unrelated = try fixture.write("workspaces/python-0/.ruff_cache-copy/notes")
+        for name in ["plain", "no-manifest", "mounted", "wrong-type"] {
+            let base = "workspaces/\(name)"
+            for folder in caches.keys { try fixture.write("\(base)/\(folder)/untagged.gguf") }
+            if name != "plain" && name != "wrong-type" { try fixture.write("\(base)/AGENTS.override.md") }
+            if name != "no-manifest" { try fixture.write("\(base)/pyproject.toml") }
+        }
+        try fixture.write("workspaces/wrong-type/.github/agents")
+        try fixture.link("workspaces/wrong-type/.github/prompts", to: fixture.root.appendingPathComponent("workspaces/python-2/.github/prompts"))
+        let work = fixture.root.appendingPathComponent("workspaces/python-0/.ruff_cache/nested")
+        let base = fixture.root.path + "/workspaces/"
+        try fixture.inspect(workingDirectory: work, mounts: [
+            ["bind", base + "mounted/pyproject.toml", ""], ["tmpfs", base + "python-0/temp", ""],
+            ["tmpfs", base + "no-manifest/temp", ""],
+        ])
+        try fixture.age()
+        let probes = try fixture.write("probes", "")
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty && report.items.count == expected.count)
+            #expect(Set(report.items.map(\.path)) == Set(expected.keys))
+            #expect(report.items.allSatisfy {
+                $0.kind == .caches && $0.tool == expected[$0.path] && $0.protection != nil && $0.fingerprint.isEmpty
+            })
+            #expect(report.coverage.contains { $0.path == work.path && $0.state == .excluded })
+            if !deep {
+                let paths = try String(contentsOf: probes, encoding: .utf8).split(separator: "\n")
+                #expect(paths.filter { $0 == base + "python-0/pyproject.toml" }.count == 1)
+                #expect(paths.filter { $0 == base + "python-0/AGENTS.override.md" }.count == 1)
+                #expect(!paths.contains { $0 == base + "no-manifest/AGENTS.override.md" })
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
     }
 
     @Test("A project that is also the container home is counted once and stays read-only", arguments: [false, true])
@@ -1365,6 +1417,119 @@ struct DockerAIServiceTests {
         #expect(report.warnings.isEmpty)
         #expect(Set(report.items.filter { $0.blockedReason == nil }.map(\.path)) == repositories)
         #expect(Set(report.items.filter { $0.protection != nil && $0.fingerprint.isEmpty }.map(\.path)) == protected)
+    }
+
+    @Test("Copilot, OpenClaw and vLLM can share a workspace while reporting only dedicated stores")
+    func sharedConfiguredHomes() async throws {
+        let fixture = try Fixture()
+        let base = "service data"
+        for setting in ["copilot-home", "vllm-cache", "openclaw-state"] { try fixture.write(setting, base + "/") }
+        let session = try fixture.write("\(base)/session-state/run/events.jsonl").deletingLastPathComponent()
+        let archive = try fixture.write("\(base)/history-session-state/old/backup").deletingLastPathComponent()
+        let commands = try fixture.write("\(base)/command-history-state/data").deletingLastPathComponent()
+        let logs = try fixture.write("\(base)/logs/run.log")
+        let database = try fixture.write("\(base)/session-store.db-shm")
+        let cache = try fixture.write("\(base)/torch_compile_cache/model.gguf").deletingLastPathComponent()
+        let chat = try fixture.write("\(base)/agents/local/sessions/chat").deletingLastPathComponent()
+        let journal = try fixture.write("\(base)/agents/local/agent/openclaw-agent.sqlite-journal")
+        let project = try fixture.write("\(base)/repo/.codex/history.jsonl")
+        let loose = try fixture.write("\(base)/repo/weights.gguf")
+        try fixture.write("\(base)/session-state/run/embedded.gguf")
+        try fixture.write("\(base)/command-history-state/.codex/log/embedded")
+        try fixture.write("\(base)/torch_compile_cache/.claude/history.jsonl")
+        try fixture.write("\(base)/agents/local/config/ignored.gguf")
+        for unrelated in ["auth.json", "session-store.db-save", "chat.jsonl", "other.db", "agents/local/agent/settings.json"] {
+            try fixture.write("\(base)/\(unrelated)")
+        }
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent(base))
+        try fixture.age()
+        let copilot = Set([session.path, archive.path, commands.path, logs.path, database.path])
+        for deep in [false, true] {
+            let expected = copilot.union([chat.path, journal.path, cache.path, project.path] + (deep ? [loose.path] : []))
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty && report.items.count == expected.count)
+            #expect(Set(report.items.map(\.path)) == expected)
+            let coverage = report.coverage.filter { $0.path == fixture.root.path + "/" + base && $0.state == .checked }
+            #expect(coverage.count == 1 && coverage.first?.detail.contains("workspace") == true)
+            #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+            #expect(Set(report.items.filter { $0.tool == "GitHub Copilot" }.map(\.path)) == copilot)
+            #expect(report.items.first { $0.path == cache.path }?.tool == "vLLM")
+            #expect(Set(report.items.filter { $0.tool == "OpenClaw" }.map(\.path)) == [chat.path, journal.path])
+        }
+    }
+
+    @Test("New tool homes protect previous transcripts, enclosing scratch, and colliding logs")
+    func nestedConfiguredHomes() async throws {
+        let fixture = try Fixture()
+        let state = "root/.codex/sessions/saved"
+        let old = try fixture.write("\(state)/private.jsonl")
+        let session = try fixture.write("\(state)/session-state/local/events.jsonl").deletingLastPathComponent()
+        let job = "tmp/codex/training"
+        let cache = try fixture.write("\(job)/torch_compile_cache/cache").deletingLastPathComponent()
+        let chat = try fixture.write("\(job)/state/agents/main/sessions/chat").deletingLastPathComponent()
+        let log = try fixture.write("root/.config/Cursor/logs/run")
+        try fixture.age()
+        let before = await fixture.service.scan(target)
+        let previous = try #require(before.items.first { $0.path == old.path })
+        let staleJob = try #require(before.items.first { $0.path.hasSuffix("/" + job) })
+        let staleLog = try #require(before.items.first { $0.path == log.path })
+        #expect([previous, staleJob, staleLog].allSatisfy { $0.blockedReason == nil })
+        try fixture.write("copilot-home", state)
+        try fixture.write("vllm-cache", job)
+        try fixture.write("openclaw-state", job + "/state")
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(Set(report.items.map(\.path)) == [session.path, cache.path, chat.path, log.path])
+        #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [log.path])
+        for item in [previous, staleJob] {
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: item.path))
+        }
+        try fixture.write("copilot-home", "root/.config/Cursor")
+        let overlap = await fixture.service.scan(target)
+        let logs = overlap.items.filter { $0.path == log.path }
+        #expect(logs.count == 1 && logs.first?.protection != nil && logs.first?.fingerprint.isEmpty == true)
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(staleLog) }
+        #expect(FileManager.default.fileExists(atPath: log.path))
+    }
+
+    @Test("Invalid, linked or mounted custom homes never become inventory roots")
+    func excludedConfiguredHomes() async throws {
+        let fixture = try Fixture()
+        for path in ["data", "custom user"] {
+            try fixture.write("\(path)/logs/output")
+            try fixture.write("\(path)/torch_compile_cache/data")
+            try fixture.write("\(path)/agents/id/sessions/private")
+        }
+        let data = fixture.root.appendingPathComponent("data")
+        try fixture.link("alias", to: data)
+        let watched = try fixture.write("find-roots", "")
+        for path in ["custom user", "data/../data", "alias", "data"] {
+            if path == "data" { try fixture.inspect(mounts: [["volume", data.path, "external"]]) }
+            for setting in ["copilot-home", "vllm-cache", "openclaw-state"] { try fixture.write(setting, path) }
+            let report = await fixture.service.scan(target, deep: true)
+            #expect(report.warnings.isEmpty && report.items.isEmpty)
+        }
+        let probes = try String(contentsOf: watched, encoding: .utf8)
+        #expect(probes.isEmpty)
+    }
+
+    @Test("Default homes and an indirect vLLM cache keep one measurement per location")
+    func defaultConfiguredHomes() async throws {
+        let fixture = try Fixture()
+        try fixture.write("copilot-home", "root/.copilot/")
+        try fixture.write("openclaw-state", "root/.openclaw")
+        try fixture.write("vllm-cache", "caches/vllm/")
+        let copilot = try fixture.write("root/.copilot/logs/run")
+        let chat = try fixture.write("root/.openclaw/agents/local/sessions/data").deletingLastPathComponent()
+        let cache = try fixture.write("caches/vllm/torch_compile_cache/data").deletingLastPathComponent()
+        let expected = [copilot.path, chat.path, cache.path].sorted()
+        let watched = try fixture.write("find-roots", "")
+        try fixture.age()
+        let report = await fixture.service.scan(target)
+        #expect(report.warnings.isEmpty && report.items.map(\.path).sorted() == expected)
+        #expect(report.items.filter { $0.blockedReason == nil }.map(\.path) == [copilot.path])
+        let roots = try String(contentsOf: watched, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(roots.sorted() == expected)
     }
 
     @Test("Relocated models and OpenCode data report only dedicated stores, always read-only")
@@ -2196,6 +2361,10 @@ struct DockerAIServiceTests {
             export CODEX_HOME="$fixture/codex state" CLAUDE_CONFIG_DIR="$fixture/claude state"
             export XDG_CACHE_HOME="$fixture/caches"
             HF_HOME= TORCH_HOME= XDG_DATA_HOME= HF_HUB_CACHE= OLLAMA_MODELS=
+            export COPILOT_HOME= VLLM_CACHE_ROOT= OPENCLAW_STATE_DIR=
+            if [ -f "$fixture/copilot-home" ]; then COPILOT_HOME="$fixture/$(cat "$fixture/copilot-home")"; fi
+            if [ -f "$fixture/vllm-cache" ]; then VLLM_CACHE_ROOT="$fixture/$(cat "$fixture/vllm-cache")"; fi
+            if [ -f "$fixture/openclaw-state" ]; then OPENCLAW_STATE_DIR="$fixture/$(cat "$fixture/openclaw-state")"; fi
             if [ -f "$fixture/hf-home" ]; then HF_HOME="$fixture/$(cat "$fixture/hf-home")"; fi
             if [ -f "$fixture/torch-home" ]; then TORCH_HOME="$fixture/$(cat "$fixture/torch-home")"; fi
             if [ -f "$fixture/data-home" ]; then XDG_DATA_HOME="$fixture/$(cat "$fixture/data-home")"; fi

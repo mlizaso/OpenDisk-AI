@@ -228,11 +228,13 @@ struct AIRule: Hashable, Sendable {
     }
 
     static let projectMarkers: Set<String> = [
-        "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules"
+        "AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md",
+        ".cursorrules", ".windsurfrules", ".clinerules"
     ]
     static let projectInstructionFiles = [".github/copilot-instructions.md", ".claude/CLAUDE.md"]
     static let projectInstructionDirectories = [
-        ".claude/rules", ".cursor/rules", ".windsurf/rules", ".clinerules", ".github/instructions"
+        ".claude/rules", ".cursor/rules", ".windsurf/rules", ".clinerules",
+        ".github/instructions", ".github/prompts", ".github/agents"
     ]
     static let projectRules = [
         AIRule("Cursor", .scratch, ".cursor/worktrees", reviewOnly: true),
@@ -242,7 +244,9 @@ struct AIRule: Hashable, Sendable {
     static let projectCaches: [(rule: AIRule, manifest: String)] = [
         (AIRule("Swift build", .caches, ".build", .directory, reviewOnly: true), "Package.swift"),
         (AIRule("Turborepo", .caches, ".turbo", .directory, reviewOnly: true), "turbo.json"),
-        (AIRule("pytest", .caches, ".pytest_cache", .directory, reviewOnly: true), "pyproject.toml")
+        (AIRule("pytest", .caches, ".pytest_cache", .directory, reviewOnly: true), "pyproject.toml"),
+        (AIRule("mypy", .caches, ".mypy_cache", .directory, reviewOnly: true), "pyproject.toml"),
+        (AIRule("Ruff", .caches, ".ruff_cache", .directory, reviewOnly: true), "pyproject.toml")
     ]
 
     static let temporaryRules: [Self] = [

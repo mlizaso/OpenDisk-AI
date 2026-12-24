@@ -15,6 +15,7 @@ struct DockerScan {
                 "/app/team/repo/.claude/projects/other/01234567-89ab-cdef-0123-456789abcdef/tool-results",
                 "/app/team/repo/.build", "/root/.cache/huggingface/hub/.locks",
                 "/src/client/.claude/history.jsonl", "/code/lib/.aider.chat.history.md",
+                "/src/python/.ruff_cache", "/src/python/.mypy_cache",
                 "/tmp/jobs/local/scratch", "/app/hub/models--demo",
                 "/opt/models/pt/hub/checkpoints/model.pt", "/opt/data/opencode/log/run",
                 "/root/.vscode-server/data/User/workspaceStorage/abc/chatSessions",
@@ -26,6 +27,8 @@ struct DockerScan {
                 "/root/.codex/sessions/run/messages.jsonl",
                 "/root/.openclaw/agents/main/sessions", "/root/.openclaw/agents/main/agent/openclaw-agent.sqlite",
                 "/app/team/repo/.openclaw/agents/work/agent/openclaw-agent.sqlite-wal",
+                "/app/team/agents/team/sessions", "/app/team/torch_compile_cache",
+                "/app/team/session-state/task", "/app/team/session-store.db",
             ]
             if deep {
                 expected.insert("/workspaces/team/.repo/.codex/log/example")
@@ -57,7 +60,8 @@ struct DockerScan {
                   report.items.allSatisfy({ $0.protection != nil && $0.fingerprint.isEmpty }),
                   report.items.contains(where: { $0.path == "/app/team/blobs" && $0.tool == "Ollama" }),
                   report.items.contains(where: { $0.path == "/app/team/models--demo" && $0.tool == "Hugging Face" }),
-                  report.items.filter({ $0.tool == "OpenClaw" && $0.bytes > 0 }).count == 3,
+                  report.items.filter({ $0.tool == "OpenClaw" && $0.bytes > 0 }).count == 4,
+                  report.items.contains(where: { $0.path == "/app/team/torch_compile_cache" && $0.tool == "vLLM" }),
                   coveredOnce("/workspaces/team/mounted", .excluded), coveredOnce("/app/team/mounted", .excluded),
                   coveredOnce("/app/team/models--mounted", .excluded),
                   coveredOnce("/tmp/jobs/mounted", .excluded),

@@ -243,7 +243,8 @@ struct DiskAnalyzerTests {
         let root = UserHome.path + "/.cache"
         var tree = FileTree(rootName: root)
         let models = tree.addNode(name: "huggingface", parent: FileTree.rootID, size: 0, isDirectory: true)
-        let hub = tree.addNode(name: "hub", parent: models, size: 0, isDirectory: true)
+        let key = FileTree.HardLinkKey(device: UInt64(1), fileID: 42)
+        let hub = tree.addScannedDirectory(name: "hub", under: models, key: key)
         tree.addNode(name: "model", parent: hub, size: 42_000, isDirectory: false)
         tree.rollUpDirectorySizes()
         let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root, tree: tree)))
@@ -252,9 +253,46 @@ struct DiskAnalyzerTests {
         #expect(analyzer.folderItemCount == 1)
         #expect(analyzer.displayedTotalBytes == 42_000)
         #expect(analyzer.cacheCandidates.map(\.path) == [root + "/huggingface/hub"])
+        #expect(analyzer.cacheCandidates.first?.scanIdentity == key)
         #expect(CleanableCacheCatalog.defaultSelection(in: analyzer.cacheCandidates).isEmpty)
         #expect(analyzer.navigateToPath(root + "/huggingface"))
         #expect(analyzer.cacheCandidates.isEmpty)
+    }
+
+    @Test("a replacement folder cannot enter the Collector from a stale list, path hit or ring")
+    func staleCollectorEntry() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("reports")
+        let file = folder.appendingPathComponent("draft")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data(count: 4096).write(to: file)
+        var tree = await TraversalScanner.scan(
+            path: root.path, rootName: root.path, metrics: ScanMetrics(), isCancelled: { false }
+        )
+        tree.rollUpDirectorySizes()
+        let analyzer = makeAnalyzer(scanner: FakeScanner(result: ScanResult(rootPath: root.path, tree: tree)))
+        await analyzer.scanDirectory(root.path)
+        let row = try #require(analyzer.rootItems.first)
+        analyzer.updateSearch(query: folder.path, scope: .folders)
+        await waitUntil { !analyzer.isSearchRunning && analyzer.chartRoot != nil }
+        let hit = try #require(analyzer.searchResults.first)
+        let chart = try #require(analyzer.chartRoot)
+        let layout = RingsChartLayout.layout(root: chart, in: CGSize(width: 400, height: 400))
+        let ring = try #require(layout.segments.first { $0.path == folder.path })
+        let identity = try #require(VolumeAttributes.directoryIdentity(ofPath: folder.path))
+        try fm.moveItem(at: folder, to: root.appendingPathComponent("old"))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data(repeating: 1, count: 4096).write(to: file)
+        let collector = Collector()
+        for entry in [CollectedFile(row), CollectedFile(hit), ring.collectedFile] {
+            #expect(entry.scanIdentity == identity.key)
+            #expect(!collector.add(entry))
+        }
+        #expect(collector.isEmpty && !collector.canUndo)
+        #expect(collector.blockedNotice?.contains("Rescan") == true)
+        #expect(try Data(contentsOf: file) == Data(repeating: 1, count: 4096))
     }
 
     @Test("navigates into a directory and back from the completed tree")
@@ -524,6 +562,59 @@ struct DiskAnalyzerTests {
         await scan
         await waitUntil { !analyzer.searchResultsArePartial && !analyzer.isSearchRunning }
         #expect(analyzer.searchResults.isEmpty && analyzer.searchTotalMatches == 0)
+    }
+
+    @Test("a browsed folder replaced by a file returns to the scan root")
+    func folderBecomesFile() async {
+        let root = "/Volumes/Test"
+        let path = root + "/Documents"
+        var final = FileTree(rootName: root)
+        final.addNode(name: "Documents", parent: FileTree.rootID, size: 8192, isDirectory: false)
+        final.rollUpDirectorySizes()
+        let scanner = GatedScanner(partial: Self.makeResult(rootPath: root).tree,
+                                   final: ScanResult(rootPath: root, tree: final))
+        let analyzer = makeAnalyzer(scanner: scanner)
+        async let scan: Void = analyzer.scanDirectory(root)
+        await waitUntil { !analyzer.rootItems.isEmpty }
+        #expect(analyzer.navigateToPath(path))
+        scanner.release()
+        await scan
+        #expect(analyzer.currentPath == root)
+        #expect(analyzer.rootItems.map(\.path) == [path])
+        #expect(analyzer.rootItems.first?.isDirectory == false)
+    }
+
+    @Test("a tracked file replacement invalidates an earlier search hit and its reveal")
+    func staleSearchReveal() async throws {
+        let root = "/Volumes/Test"
+        func tree(_ key: UInt64) -> FileTree {
+            var tree = FileTree(rootName: root)
+            tree.addScannedFile(DirectoryFileEntry(name: "report", size: 8192, fileID: key, linkCount: 2),
+                                under: FileTree.rootID, device: 1)
+            tree.rollUpDirectorySizes()
+            return tree
+        }
+        let scanner = GatedScanner(partial: tree(10), final: ScanResult(rootPath: root, tree: tree(20)))
+        let analyzer = makeAnalyzer(scanner: scanner)
+        async let scan: Void = analyzer.scanDirectory(root)
+        analyzer.updateSearch(query: root + "/report", scope: .files)
+        await waitUntil { !analyzer.searchResults.isEmpty }
+        guard let hit = analyzer.searchResults.first else {
+            scanner.release()
+            await scan
+            Issue.record("The initial search did not return the tracked file")
+            return
+        }
+        #expect(analyzer.openSearchResult(hit))
+        analyzer.updateSearch(DiskSearch())
+        #expect(analyzer.revealedFilePath == hit.path)
+        scanner.release()
+        await scan
+        #expect(analyzer.revealedFilePath == nil)
+        #expect(!analyzer.openSearchResult(hit))
+        let replacement = try #require(analyzer.rootItems.first)
+        #expect(replacement.path == hit.path && replacement.scanIdentity != hit.scanIdentity)
+        #expect(analyzer.openSearchResult(replacement))
     }
 
     @Test("An active search updates for collection, rescans and undo without retyping")

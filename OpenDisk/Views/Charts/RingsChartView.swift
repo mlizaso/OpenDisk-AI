@@ -43,7 +43,7 @@ struct RingsChartView: View {
                 }
             )
             .fileDrag { location in
-                draggableSegment(at: location).map { [collectedFile(for: $0)] } ?? []
+                draggableSegment(at: location).map { [$0.collectedFile] } ?? []
             } onBegin: { files in
                 collector.flagDraggedProtected(protectedReason(for: files))
             } onEnd: { _ in
@@ -51,7 +51,7 @@ struct RingsChartView: View {
             }
             .contextMenu {
                 if let segment = draggableSegment {
-                    FileActionsMenu(file: collectedFile(for: segment), collector: collector)
+                    FileActionsMenu(file: segment.collectedFile, collector: collector)
                 }
             }
             .accessibilityLabel(chartAccessibilityLabel)
@@ -107,13 +107,6 @@ struct RingsChartView: View {
 
     private func isDraggable(_ segment: RingsChartLayout.Segment) -> Bool {
         segment.depth >= 1 && (segment.kind == .directory || segment.kind == .file)
-    }
-
-    private func collectedFile(for segment: RingsChartLayout.Segment) -> CollectedFile {
-        CollectedFile(
-            path: segment.path, name: segment.name,
-            size: segment.size, isDirectory: segment.kind == .directory
-        )
     }
 
     private func protectedReason(for files: [CollectedFile]) -> String? {

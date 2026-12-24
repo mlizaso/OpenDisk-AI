@@ -208,6 +208,12 @@ struct DiskAnalysisView: View {
         .onChange(of: currentPath) {
             if analyzer.revealedFilePath == nil { clearSelection() }
         }
+        .onChange(of: analyzer.revealedFilePath) { previous, current in
+            if let previous, current == nil {
+                selectedPaths.remove(previous)
+                if selectionAnchor == previous { selectionAnchor = nil }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: FileDragSource.filesMovedNotification)) { _ in
             refresh()
         }
@@ -571,11 +577,8 @@ struct DiskAnalysisView: View {
             return true
         }
         collector.flagDraggedProtected(nil)
-        let allowed = files.filter { ProtectedPaths.reason(for: $0.path) == nil }
-        guard !allowed.isEmpty else { return false }
-        collector.add(allowed)
-        selectedPaths.subtract(allowed.map(\.path))
-        return true
+        // The pathSet observer clears only selections that were actually queued.
+        return collector.add(files)
     }
 
     private func refresh() {

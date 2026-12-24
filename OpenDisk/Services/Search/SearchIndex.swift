@@ -130,8 +130,7 @@ struct SearchIndex: Sendable {
 
     func search(query: String, scope: SearchScope, excluding paths: Set<String> = [],
                 within folder: String? = nil, minimumSize: Int64 = 0, browse: Bool = false) async -> Results {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard browse || !query.isEmpty, tree.nodeCount > 1, !query.utf8.contains(0) else { return .empty }
+        guard tree.nodeCount > 1, !query.utf8.contains(0) else { return .empty }
         let root = tree.name(of: FileTree.rootID)
         let searchPath = folder ?? root
         let prefix = searchPath.directoryPrefix
@@ -143,16 +142,18 @@ struct SearchIndex: Sendable {
         let candidates: Range<Int>
         let tokens: [[UInt8]]
         if query.hasPrefix("/") || query.hasPrefix("~/") {
-            // Copy Path can include spaces. Resolve the exact name in this
-            // snapshot, then apply the same scope and Collector checks as usual.
+            // A copied name can end in whitespace. Preserve it verbatim so we
+            // never substitute a similarly named sibling.
             let path = query.hasPrefix("~/") ? UserHome.path + query.dropFirst() : query
-            guard let id = tree.nodeID(forPath: path, rootPath: root) else { return .empty }
+            guard let id = tree.nodeID(forPath: path, rootPath: root),
+                  !path.hasSuffix("/") || tree.isDirectory(id) else { return .empty }
             candidates = Int(id)..<(Int(id) + 1)
             tokens = []
         } else {
             candidates = 0..<tree.nodeCount
             tokens = Self.fold(query).split(whereSeparator: \.isWhitespace)
                 .map { Array($0.utf8) }.sorted { $0.count > $1.count }
+            guard browse || !tokens.isEmpty else { return .empty }
         }
         let primary = tokens.first ?? []
         let secondary = Array(tokens.dropFirst())
@@ -194,7 +195,7 @@ struct SearchIndex: Sendable {
                 size: entry.size,
                 isDirectory: tree.isDirectory(entry.id),
                 itemCount: tree.isDirectory(entry.id) ? tree.childCount(of: entry.id) : 0,
-                isIncomplete: tree.isUnreadable(entry.id)
+                isIncomplete: tree.isUnreadable(entry.id), scanIdentity: tree.identity(of: entry.id)
             )
         }
         return Results(items: items, totalMatches: total)

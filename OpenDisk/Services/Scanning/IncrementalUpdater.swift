@@ -84,16 +84,20 @@ enum IncrementalUpdater {
         // the cached listing gains or loses the entire branch.
         var candidate = path
         while candidate != rootPath && candidate.hasPrefix(prefix) {
-            let id = tree.withLock { current -> FileTree.NodeID? in
+            let cached = tree.withLock { current -> (FileTree.NodeID, FileTree.HardLinkKey?)? in
                 guard let id = current.nodeID(forPath: candidate, rootPath: rootPath),
                       current.isDirectory(id) else { return nil }
-                return id
+                return (id, current.identity(of: id))
             }
-            if let id {
+            if let (id, expected) = cached {
                 guard !VolumeAttributes.isVolumeRoot(candidate) else { return nil }
                 var info = stat()
                 if lstat(candidate, &info) == 0 {
-                    if info.st_mode & S_IFMT == S_IFDIR { return (id, candidate) }
+                    let observed = FileTree.HardLinkKey(device: info.st_dev, fileID: info.st_ino)
+                    // At a firmlink, bulk listings can report the parent's
+                    // device. The reader enforces the allowed devices there.
+                    let replaced = expected?.device == observed.device && expected != observed
+                    if info.st_mode & S_IFMT == S_IFDIR && !replaced { return (id, candidate) }
                 } else if errno != ENOENT && errno != ENOTDIR {
                     // Let the reader report permission failures for retry.
                     return (id, candidate)

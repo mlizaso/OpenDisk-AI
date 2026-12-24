@@ -13,6 +13,7 @@ enum RingsChartLayout {
         let name: String
         let size: Int64
         let kind: ChartItem.Kind
+        let scanIdentity: FileTree.HardLinkKey?
         let depth: Int
         let fractionOfRoot: Double
         let hasHiddenChildren: Bool
@@ -21,6 +22,11 @@ enum RingsChartLayout {
         let innerRadius: CGFloat
         let outerRadius: CGFloat
         let colorPosition: Double
+
+        var collectedFile: CollectedFile {
+            CollectedFile(path: path, name: name, size: size, isDirectory: kind == .directory,
+                          scanIdentity: scanIdentity)
+        }
     }
 
     struct Layout: Equatable {
@@ -70,7 +76,7 @@ enum RingsChartLayout {
         let innerRadius = CGFloat(item.depth) * thickness
         segments.append(Segment(
             path: item.path, name: item.name, size: item.size,
-            kind: item.kind, depth: item.depth,
+            kind: item.kind, scanIdentity: item.scanIdentity, depth: item.depth,
             fractionOfRoot: item.fractionOfRoot,
             hasHiddenChildren: item.hasHiddenChildren,
             startAngle: startAngle, sweep: sweep,

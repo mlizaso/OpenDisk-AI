@@ -215,6 +215,78 @@ struct CollectorTests {
         #expect(!collector.canUndo)
     }
 
+    @Test("stale tracked files are refused without blocking unchanged hard links or unrelated files")
+    func staleTrackedFiles() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try makeFile("record", in: root, bytes: 4096)
+        let link = root.appendingPathComponent("copy")
+        try FileManager.default.linkItem(at: original.url, to: link)
+        var info = stat()
+        try #require(lstat(original.path, &info) == 0)
+        let key = FileTree.HardLinkKey(device: info.st_dev, fileID: info.st_ino)
+        let scanned = CollectedFile(path: original.path, name: original.name, size: info.st_blocks * 512,
+                                    isDirectory: false, scanIdentity: key)
+        let alias = CollectedFile(path: link.path, name: "copy", size: 0, isDirectory: false, scanIdentity: key)
+        let payload = try JSONEncoder().encode(scanned)
+        #expect(try JSONDecoder().decode(CollectedFile.self, from: payload).scanIdentity == nil)
+        let collector = Collector()
+        #expect(collector.add([scanned, alias]))
+        #expect(collector.totalBytes == info.st_blocks * 512)
+        collector.undo()
+
+        try FileManager.default.moveItem(at: original.url, to: root.appendingPathComponent("previous"))
+        let replacement = try makeFile("record", in: root, bytes: 4096)
+        let other = try makeFile("other", in: root)
+        #expect(!collector.add(scanned))
+        #expect(collector.isEmpty && !collector.canUndo)
+        #expect(collector.add([scanned, other]))
+        #expect(collector.items == [other])
+        #expect(FileManager.default.fileExists(atPath: replacement.path))
+    }
+
+    @Test("a small file that outgrows its scan allocation needs a fresh row before collection")
+    func staleUntrackedFileSize() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try makeFile("small", in: root, bytes: 4096)
+        let scanned = CollectedFile(path: file.path, name: file.name, size: try allocation(of: file),
+                                    isDirectory: false)
+        let collector = Collector()
+        #expect(collector.add(scanned))
+        collector.undo()
+        try Data(repeating: 1, count: 131_073).write(to: file.url)
+        #expect(!collector.add(scanned))
+        #expect(collector.isEmpty && !collector.canUndo)
+        #expect(collector.blockedNotice?.contains("Rescan") == true)
+
+        let fresh = CollectedFile(path: file.path, name: file.name, size: try allocation(of: file),
+                                  isDirectory: false)
+        #expect(collector.add(fresh))
+        #expect(collector.totalBytes == fresh.size)
+    }
+
+    @Test("folder review replaces a preview or partial size with the measured allocation", arguments: [false, true])
+    func partialFolderSize(tracked: Bool) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try makeDir("in-progress", in: root)
+        let file = try makeFile("data", in: folder.url, bytes: 8192)
+        let bytes = try allocation(of: file)
+        let key = try #require(VolumeAttributes.directoryIdentity(ofPath: folder.path))
+        let partial = CollectedFile(path: folder.path, name: folder.name, size: tracked ? 4096 : 0,
+                                    isDirectory: true, scanIdentity: tracked ? key.key : nil)
+        let collector = Collector()
+        #expect(collector.add(partial))
+        let review = await collector.folderReview(in: [partial])
+        #expect(review.unavailable.isEmpty)
+        #expect(collector.totalBytes == bytes)
+        #expect(collector.formattedSize(for: partial) == ByteFormatter.formatFileSize(bytes))
+        let unchecked = await collector.deleteAll(includedPaths: [])
+        #expect(unchecked.deletedCount == 0 && collector.items == [partial])
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test("contains(path:) matches exactly the collected paths")
     func containsPath() throws {
         let root = try makeTempRoot()
@@ -842,6 +914,33 @@ struct CollectorTests {
         #expect(CleanableCacheCatalog.defaultSelection(in: models + others) == Set(others.map(\.path)))
     }
 
+    @Test("Hugging Face data stores and enclosing folders require explicit selection",
+          arguments: ["datasets", "xet"])
+    func dataDownloadReview(storeName: String) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backup = try makeDir("backup", in: root)
+        let store = try makeDir(".cache/huggingface/\(storeName)", in: backup.url)
+        let data = try makeFile("chunk", in: store.url)
+        let similar = try makeDir(".cache/huggingface/\(storeName)-old", in: root)
+        let kept = try makeFile("keep", in: similar.url)
+        #expect(CleanableCacheCatalog.kind(for: store) == .download)
+        #expect(CleanableCacheCatalog.defaultSelection(in: [store, data, similar]) == [similar.path])
+        #expect(!CleanableCacheCatalog.locations.contains { $0.path.hasSuffix("/huggingface/\(storeName)") })
+
+        let collector = Collector()
+        #expect(collector.add([store, backup, similar]))
+        let review = await collector.folderReview(in: collector.items)
+        #expect(review.downloadFolders == [backup.path])
+        #expect(review.modelFolders.isEmpty && review.unavailable.isEmpty)
+        #expect(review.selected == [similar.path])
+        #expect(FileManager.default.fileExists(atPath: data.path))
+        let result = await collector.deleteAll(includedPaths: [backup.path])
+        #expect(result.deletedCount == 1 && result.failures.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: data.path))
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+    }
+
     @Test("A collapsed parent with a nested model stays unchecked and can still be selected explicitly")
     func standaloneModelFolderReview() async throws {
         let root = try makeTempRoot()
@@ -988,7 +1087,7 @@ struct CollectorTests {
         withObservationTracking {
             _ = collector.deletionProgress
         } onChange: {
-            MainActor.assumeIsolated { collector.add(added) }
+            MainActor.assumeIsolated { _ = collector.add(added) }
         }
 
         let result = await collector.deleteAll()

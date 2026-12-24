@@ -15,6 +15,7 @@ struct CollectorReviewSheet: View {
     @State private var checking: Bool
     @State private var unavailable = Set<String>()
     @State private var modelFolders = Set<String>()
+    @State private var downloadFolders = Set<String>()
     @State private var confirming = false
     @State private var started = false
 
@@ -60,6 +61,7 @@ struct CollectorReviewSheet: View {
             guard !Task.isCancelled else { return }
             unavailable = folders.unavailable
             modelFolders = folders.modelFolders
+            downloadFolders = folders.downloadFolders
             selected.formUnion(folders.selected)
             checking = false
         }
@@ -94,6 +96,9 @@ struct CollectorReviewSheet: View {
                         } else if modelFolders.contains(file.path) {
                             Text("This folder may contain model weights.")
                                 .font(.caption).foregroundStyle(.orange)
+                        } else if downloadFolders.contains(file.path) {
+                            Text("This folder contains data you may need to download again.")
+                                .font(.caption).foregroundStyle(.orange)
                         } else if let kind = CleanableCacheCatalog.kind(for: file) {
                             Text(kind == .model || kind == .download
                                  ? "\(kind.rawValue) · may require downloading again" : kind.rawValue)
@@ -113,6 +118,9 @@ struct CollectorReviewSheet: View {
             Text("Shared files, snapshots and other disk activity can affect free space.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if !review.isDeletion, let notice = collector.blockedNotice {
+                Text(notice).font(.callout).foregroundStyle(.orange)
+            }
             HStack {
                 if checking {
                     ProgressView().controlSize(.small)
@@ -145,8 +153,7 @@ struct CollectorReviewSheet: View {
                         }
                 } else {
                     Button("Add to Collector") {
-                        collector.add(files)
-                        dismiss()
+                        if collector.add(files) { dismiss() }
                     }
                     .disabled(files.isEmpty)
                 }

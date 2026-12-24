@@ -43,12 +43,19 @@ enum CleanableCacheCatalog {
     // layouts as AI discovery without adding them to bulk cache suggestions.
     private static let modelRoots = AIRule.homeRules.filter { $0.kind == .models }
         .map { "/" + $0.relativePath.lowercased() + "/" }
-    private static let modelRootNames = Set(modelRoots.compactMap { $0.split(separator: "/").last.map(String.init) })
+    private static let dataDownloads = AIRule.homeRules.filter {
+        $0.tool == "Hugging Face" && $0.kind == .caches && $0.reviewOnly
+    }.map { "/" + $0.relativePath.lowercased() + "/" }
+    private static let downloadNames = Set((modelRoots + dataDownloads).compactMap {
+        $0.split(separator: "/").last.map(String.init)
+    })
 
-    static func isModelRoot(_ path: String, named name: String) -> Bool {
-        guard modelRootNames.contains(name.lowercased()) else { return false }
+    static func downloadRoot(_ path: String, named name: String) -> Kind? {
+        guard downloadNames.contains(name.lowercased()) else { return nil }
         let directory = path.lowercased().directoryPrefix
-        return modelRoots.contains { directory.hasSuffix($0) }
+        if modelRoots.contains(where: { directory.hasSuffix($0) }) { return .model }
+        if dataDownloads.contains(where: { directory.hasSuffix($0) }) { return .download }
+        return nil
     }
 
     private static let modelParents = Set(modelRoots.flatMap { root in
@@ -68,6 +75,7 @@ enum CleanableCacheCatalog {
         if !file.isDirectory, AIRule.standaloneModel(named: (file.path as NSString).lastPathComponent) != nil {
             return .possibleModel
         }
+        if dataDownloads.contains(where: { directory.contains($0) }) { return .download }
         return locationPrefixes.first {
             directory.hasPrefix($0.path)
                 || (file.isDirectory && $0.kind != .cache && $0.path.hasPrefix(directory))

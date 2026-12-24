@@ -17,6 +17,7 @@ struct ChartItem: Equatable, Identifiable, Sendable {
     let relSize: Double
     let fractionOfRoot: Double
     let kind: Kind
+    let scanIdentity: FileTree.HardLinkKey?
     let hasHiddenChildren: Bool
     let children: [ChartItem]
 
@@ -79,6 +80,7 @@ struct ChartItem: Equatable, Identifiable, Sendable {
             depth: depth, relStart: relStart, relSize: relSize,
             fractionOfRoot: fractionOfRoot,
             kind: isDirectory ? .directory : .file,
+            scanIdentity: tree.identity(of: node),
             hasHiddenChildren: isDirectory && depth >= maxDepth && tree.childCount(of: node) > 0,
             children: children
         )

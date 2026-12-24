@@ -62,6 +62,18 @@ final class Collector {
             return info
         }
 
+        static func matchesScan(_ file: CollectedFile, info: stat) -> Bool {
+            let sameAllocation = file.size == info.st_blocks * 512
+            if let expected = file.scanIdentity {
+                guard expected == FileTree.HardLinkKey(device: info.st_dev, fileID: info.st_ino) else { return false }
+                // The scanner credits only one name of a hard-linked file.
+                return file.isDirectory || sameAllocation || (file.size == 0 && info.st_nlink > 1)
+            }
+            // Small files may have no saved ID. Reject a stale size even then.
+            // Manual callers can supply logical bytes, and links are remeasured.
+            return file.isDirectory || info.st_nlink > 1 || sameAllocation || file.size == info.st_size
+        }
+
         init?(_ file: CollectedFile) {
             guard let info = Self.metadata(for: file) else { return nil }
             self.init(info)
@@ -101,7 +113,7 @@ final class Collector {
 
     fileprivate struct FolderSummary {
         var fingerprint = 0
-        var containsModel = false
+        var downloadKind: CleanableCacheCatalog.Kind?
         var exclusiveBytes: Int64 = 0
         var links: [Identity: (count: Int, bytes: Int64)] = [:]
         var originalLinks: [Identity: Identity] = [:]
@@ -191,8 +203,8 @@ final class Collector {
             if queued == nil {
                 entries.append(CheckedEntry(path: entry.path, parent: parent, identity: identity))
             } else if entry.isFile {
-                if !summary.containsModel, AIRule.standaloneModel(named: entry.name) != nil {
-                    summary.containsModel = true
+                if summary.downloadKind != .model, AIRule.standaloneModel(named: entry.name) != nil {
+                    summary.downloadKind = .model
                 }
                 let bytes = entry.info.st_blocks * 512
                 if identity.linkCount > 1 {
@@ -202,11 +214,10 @@ final class Collector {
                 }
             }
             if entry.isDirectory {
-                // A manually queued ancestor can hide an entire model store,
-                // including extensionless Ollama blobs and Hugging Face files.
-                if queued != nil, !summary.containsModel,
-                   CleanableCacheCatalog.isModelRoot(entry.path, named: entry.name) {
-                    summary.containsModel = true
+                // A queued ancestor can hide an entire download store.
+                if queued != nil, summary.downloadKind != .model,
+                   let kind = CleanableCacheCatalog.downloadRoot(entry.path, named: entry.name) {
+                    summary.downloadKind = kind
                 }
                 let children = try entry.children().sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
                 for child in children { pending.append((child, index)) }
@@ -234,10 +245,11 @@ final class Collector {
     }
 
     func formattedSize(for file: CollectedFile) -> String {
-        // The scan may have credited a name removed in a previous batch.
-        // Recompute only for a surviving last name or a folder with verified link changes.
+        // A partial scan may have missed some bytes. Prefer the finished
+        // folder check, and account for names removed in earlier batches.
         guard let record = records[file.path],
               (record.linkedBytes != nil && record.identity.linkCount == 1)
+                || ((file.scanIdentity != nil || file.size == 0) && record.folder?.summary != nil)
                 || record.folder?.summary?.originalLinks.isEmpty == false else { return file.formattedSize }
         return ByteFormatter.formatFileSize(estimatedBytes(for: [file]))
     }
@@ -247,9 +259,10 @@ final class Collector {
         var total: Int64 = 0
         for file in files {
             let record = records[file.path]
-            if let summary = record?.folder?.summary, !summary.links.isEmpty {
+            if let summary = record?.folder?.summary,
+               file.scanIdentity != nil || file.size == 0 || !summary.links.isEmpty {
                 // The scanner credits one arbitrary name with each allocation.
-                // Split only affected folders using the existing baseline walk.
+                // Split shared allocations using the existing baseline walk.
                 total += summary.exclusiveBytes
                 for (identity, usage) in summary.links {
                     let count = links[identity]?.count ?? 0
@@ -273,9 +286,11 @@ final class Collector {
 
     var formattedTotal: String { ByteFormatter.formatFileSize(totalBytes) }
 
-    func add(_ file: CollectedFile) { add([file]) }
+    @discardableResult
+    func add(_ file: CollectedFile) -> Bool { add([file]) }
 
-    func add(_ files: [CollectedFile]) {
+    @discardableResult
+    func add(_ files: [CollectedFile]) -> Bool {
         recordingUndo {
             var folders = Set(items.lazy.filter(\.isDirectory).map(\.path))
             let previousCount = folders.count
@@ -289,9 +304,13 @@ final class Collector {
                     continue
                 }
                 guard let info = Identity.metadata(for: file) else {
-                    if FileManager.default.fileExists(atPath: file.path) {
+                    if file.scanIdentity != nil || FileManager.default.fileExists(atPath: file.path) {
                         flagBlocked("“\(file.name)” changed or is a link. Rescan to check it.")
                     }
+                    continue
+                }
+                guard Identity.matchesScan(file, info: info) else {
+                    flagBlocked("“\(file.name)” changed since the scan. Rescan before collecting it.")
                     continue
                 }
                 if file.isDirectory {
@@ -367,15 +386,17 @@ final class Collector {
     func remove(_ file: CollectedFile) { recordingUndo { items.removeAll { $0.path == file.path } } }
     func clear() { recordingUndo { items.removeAll() } }
 
-    private func recordingUndo(_ change: () -> Void) {
+    @discardableResult
+    private func recordingUndo(_ change: () -> Void) -> Bool {
         let before = items
         let previous = records
         change()
-        guard items != before else { return }
+        guard items != before else { return false }
         let retained = pathSet
         records = records.filter { retained.contains($0.key) }
         undoStack.append((before, previous))
         if undoStack.count > Self.maxUndo { undoStack.removeFirst() }
+        return true
     }
 
     func undo() {
@@ -404,16 +425,21 @@ final class Collector {
     }
 
     func folderReview(in files: [CollectedFile]) async
-        -> (selected: Set<String>, unavailable: Set<String>, modelFolders: Set<String>) {
+        -> (selected: Set<String>, unavailable: Set<String>, modelFolders: Set<String>, downloadFolders: Set<String>) {
         let folders = files.filter(\.isDirectory)
         let unavailable = await incompleteFolders(in: folders)
-        let modelFolders = Set(folders.compactMap { folder in
-            records[folder.path]?.folder?.summary?.containsModel == true ? folder.path : nil
-        })
+        var modelFolders = Set<String>()
+        var downloadFolders = Set<String>()
+        for folder in folders {
+            let kind = records[folder.path]?.folder?.summary?.downloadKind
+            if kind == .model { modelFolders.insert(folder.path) }
+            if kind == .download { downloadFolders.insert(folder.path) }
+        }
         var selected = CleanableCacheCatalog.defaultSelection(in: folders)
         selected.subtract(unavailable)
         selected.subtract(modelFolders)
-        return (selected, unavailable, modelFolders)
+        selected.subtract(downloadFolders)
+        return (selected, unavailable, modelFolders, downloadFolders)
     }
 
     struct Failure: Sendable {

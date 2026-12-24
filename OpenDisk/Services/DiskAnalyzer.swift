@@ -11,7 +11,8 @@ final class DiskAnalyzer {
     private(set) var sortField: SortField = .size
     private(set) var sortAscending = false
     private(set) var cacheCandidates: [CollectedFile] = []
-    private(set) var revealedFilePath: String?
+    private var revealedFile: FolderItem?
+    var revealedFilePath: String? { revealedFile?.path }
     private var orderedChildren: [FileTree.NodeID] = []
     private var orderingTask: Task<Void, Never>?
     private var expandedLimit: Int?
@@ -101,7 +102,7 @@ final class DiskAnalyzer {
         orderedChildren = []
         pageStart = 0
         expandedLimit = nil
-        revealedFilePath = nil
+        revealedFile = nil
         cacheCandidates = []
         chartRoot = nil
         pendingChartNode = nil
@@ -178,7 +179,7 @@ final class DiskAnalyzer {
     @discardableResult
     func navigateToPath(_ path: String) -> Bool {
         guard let node = nodeID(forPath: path), scanResult?.tree.isDirectory(node) == true else { return false }
-        revealedFilePath = nil
+        revealedFile = nil
         currentPath = path
         display(node: node)
         return true
@@ -186,14 +187,23 @@ final class DiskAnalyzer {
 
     @discardableResult
     func openSearchResult(_ item: FolderItem) -> Bool {
+        guard let tree = scanResult?.tree,
+              let node = Self.matchingNode(item, in: tree, root: scanRootPath) else { return false }
         if item.isDirectory { return navigateToPath(item.path) }
-        guard let tree = scanResult?.tree, let node = nodeID(forPath: item.path),
-              !tree.isDirectory(node) else { return false }
         let parent = tree.parent(of: node)
         currentPath = tree.path(of: parent)
-        revealedFilePath = item.path
+        revealedFile = item
         display(node: parent)
         return true
+    }
+
+    private nonisolated static func matchingNode(
+        _ item: FolderItem, in tree: FileTree, root: String
+    ) -> FileTree.NodeID? {
+        guard let node = tree.nodeID(forPath: item.path, rootPath: root),
+              tree.isDirectory(node) == item.isDirectory,
+              item.scanIdentity == nil || item.scanIdentity == tree.identity(of: node) else { return nil }
+        return node
     }
 
     private func cacheEntries(in tree: FileTree) -> [CollectedFile] {
@@ -201,7 +211,7 @@ final class DiskAnalyzer {
             guard let node = nodeID(forPath: location.path), tree.isDirectory(node),
                   !tree.isUnreadable(node), tree.size(of: node) > 0 else { return nil }
             return CollectedFile(path: location.path, name: location.name,
-                                 size: tree.size(of: node), isDirectory: true)
+                                 size: tree.size(of: node), isDirectory: true, scanIdentity: tree.identity(of: node))
         }.sorted { $0.size > $1.size }
     }
 
@@ -229,10 +239,10 @@ final class DiskAnalyzer {
     }
 
     private func refreshDisplayedItems() {
-        if let node = nodeID(forPath: currentPath) {
+        if let node = nodeID(forPath: currentPath), scanResult?.tree.isDirectory(node) == true {
             display(node: node, refreshing: true)
         } else {
-            revealedFilePath = nil
+            revealedFile = nil
             currentPath = scanRootPath
             display(node: FileTree.rootID)
         }
@@ -254,7 +264,7 @@ final class DiskAnalyzer {
         guard let tree = scanResult?.tree, let node = nodeID(forPath: currentPath) else { return }
         sortAscending = field == sortField ? !sortAscending : field == .name
         sortField = field
-        revealedFilePath = nil
+        revealedFile = nil
         expandedLimit = max(Self.pageSize, expandedLimit ?? rootItems.count)
         loadChildren(tree.children(of: node), in: tree)
     }
@@ -263,6 +273,7 @@ final class DiskAnalyzer {
         let ordered: [FileTree.NodeID]
         let start: Int
         let items: [FolderItem]
+        let staleReveal: Bool
     }
 
     private func loadChildren(_ children: [FileTree.NodeID], in tree: FileTree,
@@ -271,7 +282,7 @@ final class DiskAnalyzer {
         orderingTask = nil
         let field = sortField, ascending = sortAscending
         let limit = expandedLimit, previousStart = pageStart
-        let path = currentPath, reveal = revealedFilePath, root = scanRootPath
+        let path = currentPath, reveal = revealedFile, root = scanRootPath
         let sequence = lastAppliedPartialSequence
         let compact = !resultIsPartial && field == .size && !ascending && limit == nil
 
@@ -285,8 +296,8 @@ final class DiskAnalyzer {
             let count = min(ordered.count, limit ?? Self.pageSize)
             var start = 0
             var end = count
-            if limit != .max, let reveal, let target = tree.nodeID(forPath: reveal, rootPath: root),
-               let rank = ordered.firstIndex(of: target) {
+            let target = reveal.flatMap { Self.matchingNode($0, in: tree, root: root) }
+            if limit != .max, let target, let rank = ordered.firstIndex(of: target) {
                 let targetStart = rank / Self.pageSize * Self.pageSize
                 if limit == nil || rank < previousStart || rank >= previousStart + count {
                     start = targetStart
@@ -299,7 +310,7 @@ final class DiskAnalyzer {
                 if !large.isEmpty { end = large.count }
             }
             let items = try Self.folderItems(ordered[start..<end], in: tree, prefix: path.directoryPrefix)
-            return Page(ordered: ordered, start: start, items: items)
+            return Page(ordered: ordered, start: start, items: items, staleReveal: reveal != nil && target == nil)
         }
 
         if children.count <= 4_096 {
@@ -322,6 +333,7 @@ final class DiskAnalyzer {
         guard !Task.isCancelled else { return }
         orderingTask = nil
         orderedChildren = page.ordered
+        if page.staleReveal { revealedFile = nil }
         pageStart = page.start
         rootItems = page.items
         displayVersion += 1
@@ -411,7 +423,7 @@ final class DiskAnalyzer {
             searchTotalMatches = 0
             searchResultsArePartial = false
         }
-        if request.isActive { revealedFilePath = nil }
+        if request.isActive { revealedFile = nil }
         search = request
         runActiveSearch()
     }
@@ -504,7 +516,7 @@ final class DiskAnalyzer {
             return FolderItem(
                 name: name, path: prefix + name, size: tree.size(of: child),
                 isDirectory: tree.isDirectory(child), itemCount: tree.childCount(of: child),
-                isIncomplete: tree.isUnreadable(child)
+                isIncomplete: tree.isUnreadable(child), scanIdentity: tree.identity(of: child)
             )
         }
     }

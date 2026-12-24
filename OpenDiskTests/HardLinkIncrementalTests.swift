@@ -199,6 +199,35 @@ struct HardLinkIncrementalTests {
         }
     }
 
+    @Test("an event on the replacement itself refreshes its cached directory identity",
+          arguments: [false, true])
+    func directReplacementIdentity(subtree: Bool) async throws {
+        try await withTemporaryTree { fixture in
+            let root = fixture.appendingPathComponent("root")
+            let folder = root.appendingPathComponent("reports")
+            try makeDirectory(folder)
+            try writeFile(folder.appendingPathComponent("old"), bytes: 4096)
+            let initial = await scan(root)
+            let oldID = try #require(initial.nodeID(forPath: folder.path, rootPath: root.path))
+            let oldKey = try #require(initial.identity(of: oldID))
+            try fileManager.moveItem(at: folder, to: fixture.appendingPathComponent("previous"))
+            try makeDirectory(folder)
+            let replacement = folder.appendingPathComponent("new")
+            try writeFile(replacement, bytes: 8192)
+
+            let result = try await applyChanges(changedDirectories: subtree ? [] : [folder],
+                                                subtreesToRescan: subtree ? [folder] : [], to: initial, root: root)
+            #expect(result.applied)
+            let cached = try #require(FileTree(serializedData: result.tree.serializedData()))
+            let id = try #require(cached.nodeID(forPath: folder.path, rootPath: root.path))
+            let observed = try #require(VolumeAttributes.directoryIdentity(ofPath: folder.path))
+            #expect(observed.key != oldKey)
+            #expect(cached.identity(of: id) == observed.key)
+            #expect(cached.nodeID(forPath: replacement.path, rootPath: root.path) != nil)
+            #expect(cached.child(of: id, named: "old") == nil)
+        }
+    }
+
     @Test("a journal event for only a new or removed child reconciles its missing branch",
           arguments: [false, true])
     func childOnlyEvent(subtree: Bool) async throws {

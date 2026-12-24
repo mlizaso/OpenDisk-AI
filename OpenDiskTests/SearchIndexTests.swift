@@ -92,6 +92,20 @@ struct SearchIndexTests {
         #expect(blank.totalMatches == 0)
     }
 
+    @Test("pasting a path preserves trailing spaces and an explicit directory suffix")
+    func exactPathWhitespace() async {
+        var tree = FileTree(rootName: "/Volumes/Test")
+        for name in ["report", "report "] {
+            tree.addNode(name: name, parent: FileTree.rootID, size: 8192, isDirectory: false)
+        }
+        let index = SearchIndex(tree: tree)
+        let file = "/Volumes/Test/report "
+        let result = await index.search(query: file, scope: .all)
+        #expect(result.items.map(\.path) == [file])
+        #expect(await index.search(query: file + "/", scope: .all).items.isEmpty)
+        #expect(await index.search(query: file + " ", scope: .all).items.isEmpty)
+    }
+
     @Test("folder and Collector filters apply before limiting the largest results")
     func browseWithinFolder() async {
         let root = "/Volumes/Test"

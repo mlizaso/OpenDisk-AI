@@ -20,12 +20,15 @@ struct DockerScan {
                 "/root/.vscode-server/data/User/workspaceStorage/abc/chatSessions",
                 "/root/.vscode-server/data/User/workspaceStorage/abc/GitHub.copilot-chat/transcripts",
                 "/root/.copilot/history-session-state/session",
+                "/root/.codex/tmp/training",
             ]
             if deep {
                 expected.insert("/workspaces/team/.repo/.codex/log/example")
                 expected.insert("/app/team/.hidden/.claude/history.jsonl")
                 expected.insert("/app/team/repo/standalone.gguf")
                 expected.insert("/app/team/repo/weights.SAFETENSORS")
+                expected.insert("/app/team/repo/.vscode-server-insiders/data/User/workspaceStorage/id/chatEditingSessions")
+                expected.insert("/root/.codex/sessions/run/checkpoints/trained.SAFETENSORS")
             }
             let standalone = report.items.filter { $0.tool == "Standalone models" }
             let links = report.items.filter { $0.path.hasPrefix("/root/.codex/log/") }
@@ -36,8 +39,9 @@ struct DockerScan {
             guard unsupported.count == (deep ? 1 : 0), report.warnings == unsupported,
                   report.items.count == expected.count,
                   Set(report.items.map(\.path)) == expected,
-                  standalone.count == (deep ? 2 : 0),
-                  standalone.allSatisfy({ $0.kind == .models && $0.project == "repo" && $0.bytes > 0 }),
+                  standalone.count == (deep ? 3 : 0),
+                  standalone.allSatisfy({ $0.kind == .models && $0.bytes > 0 }),
+                  standalone.filter({ $0.project == "repo" }).count == (deep ? 2 : 0),
                   report.items.allSatisfy({ $0.protection != nil && $0.fingerprint.isEmpty }),
                   report.items.contains(where: { $0.path == "/app/team/blobs" && $0.tool == "Ollama" }),
                   report.items.contains(where: { $0.path == "/app/team/models--demo" && $0.tool == "Hugging Face" }),

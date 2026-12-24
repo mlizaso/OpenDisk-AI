@@ -78,6 +78,63 @@ struct DockerAIServiceTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.root.path + "/called"))
     }
 
+    @Test("Deep scans find dedicated project editor chats without repeating a home that is also WORKDIR")
+    func projectEditorChats() async throws {
+        let fixture = try Fixture()
+        let base = "workspaces/repo/.vscode-server/data/User/workspaceStorage/id"
+        let session = try fixture.write("\(base)/chatSessions/data").deletingLastPathComponent()
+        let logs = try fixture.write("\(base)/GitHub.copilot-chat/debug-logs/data").deletingLastPathComponent()
+        let bind = try fixture.write("\(base)/GitHub.copilot-chat/transcripts/data").deletingLastPathComponent()
+        let mount = try fixture.write("\(base)/chatEditingSessions/mounted/data").deletingLastPathComponent()
+        try fixture.write("\(base)/chatSessions/weights.gguf")
+        try fixture.write("\(base)/state.vscdb")
+        try fixture.write("\(base)/extension/transcripts/other")
+        let storage = ".config/Code - Insiders/User/workspaceStorage/id/chatEditingSessions"
+        let nested = try fixture.write("app/team/client/\(storage)/data").deletingLastPathComponent()
+        let home = try fixture.write("custom user/\(storage)/data").deletingLastPathComponent()
+        try fixture.link("app/team/linked/\(storage)", to: home)
+        try fixture.mount(mount)
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("custom user"),
+                            mounts: [["bind", bind.path, ""]])
+        try fixture.age()
+        let quick = await fixture.service.scan(target)
+        #expect(quick.items.map(\.path) == [home.path])
+        let probes = try fixture.write("probes", "")
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(report.warnings.isEmpty && report.items.count == 4)
+        #expect(Set(report.items.map(\.path)) == [home.path, session.path, logs.path, nested.path])
+        #expect(report.items.allSatisfy { $0.protection != nil && $0.fingerprint.isEmpty })
+        #expect(report.items.first { $0.path == session.path }?.project == "repo")
+        #expect(report.items.first { $0.path == nested.path }?.project == "client")
+        let copilot = try #require(report.items.first { $0.path == logs.path })
+        #expect(copilot.kind == .logs && copilot.tool == "GitHub Copilot" && copilot.project == "repo")
+        for excluded in [bind, mount.deletingLastPathComponent()] {
+            #expect(report.coverage.contains { $0.path == excluded.path && $0.state == .excluded })
+        }
+        let checks = try String(contentsOf: probes, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(checks.filter { $0 == home.path }.count == 1)
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(copilot) }
+    }
+
+    @Test("A project editor limit leaves the enclosing workspace open for later projects and model files")
+    func projectEditorLimit() async throws {
+        let fixture = try Fixture()
+        try fixture.write("editor-limit")
+        let base = "workspaces/first/.vscode-server-insiders/data/User/workspaceStorage"
+        let session = try fixture.write("\(base)/a/chatSessions/data").deletingLastPathComponent()
+        try fixture.write("\(base)/b/chatSessions/data")
+        let model = try fixture.write("workspaces/last/weights.gguf")
+        let history = try fixture.write("workspaces/last/.codex/history.jsonl")
+        try fixture.write("custom user/.git/config")
+        let home = try fixture.write("custom user/.vscode-server/data/User/workspaceStorage/id/chatSessions/data")
+        try fixture.inspect(workingDirectory: fixture.root.appendingPathComponent("custom user"))
+        let report = await fixture.service.scan(target, deep: true)
+        #expect(Set(report.items.map(\.path)) == [session.path, model.path, history.path, home.deletingLastPathComponent().path])
+        #expect(report.warnings.count == 1 && !AIHistory.complete(report))
+        #expect(report.coverage.contains { $0.path.hasSuffix("/" + base) && $0.state == .limited })
+        #expect(report.coverage.contains { $0.path.hasSuffix("/workspaces") && $0.state == .checked })
+    }
+
     @Test("Mounted or linked editor data leaves adjacent local chats visible")
     func editorChatBoundaries() async throws {
         let fixture = try Fixture()
@@ -400,6 +457,62 @@ struct DockerAIServiceTests {
         #expect(report.coverage.contains { $0.path == changed.path && $0.state == .limited })
         #expect(report.coverage.contains { $0.path == failed.path && $0.state == .denied })
         #expect(!AIHistory.complete(report))
+    }
+
+    @Test("Deep scans keep weights beside transcripts distinct and read-only without repeating nested walks")
+    func modelsAlongsideSessions() async throws {
+        let fixture = try Fixture()
+        let base = "root/.codex/sessions/run"
+        let chat = try fixture.write(base + "/session.jsonl")
+        let weights = try fixture.write(base + "/checkpoints/weights.Safetensors")
+        let another = try fixture.write("root/.claude/projects/example/result.gguf")
+        let linked = try fixture.write("root/.codex/archived_sessions/sub/history.jsonl")
+        try fixture.link(base + "/alias.gguf", to: weights)
+        try fixture.write(base + "/checkpoints/notes.md")
+        try fixture.write(base + "/checkpoints/.gguf")
+        try fixture.write(base + "/git/.git/ignored.gguf")
+        try fixture.age()
+        let quick = await fixture.service.scan(target)
+        let deep = await fixture.service.scan(target, deep: true)
+        #expect(quick.warnings.isEmpty && deep.warnings.isEmpty)
+        #expect(Set(quick.items.map(\.path)) == [chat.path, linked.path])
+        #expect(Set(deep.items.filter { $0.kind == .sessions }) == Set(quick.items))
+        let models = deep.items.filter { $0.kind == .models }
+        #expect(Set(models.map(\.path)) == [weights.path, another.path])
+        #expect(models.allSatisfy {
+            $0.tool == AIRule.standaloneModelTool && $0.protection != nil && $0.fingerprint.isEmpty
+        })
+        for model in models {
+            await #expect(throws: (any Error).self) { try await fixture.service.remove(model) }
+        }
+        #expect(FileManager.default.fileExists(atPath: weights.path))
+    }
+
+    @Test("Model weights protect temporary folders and their siblings retain normal eligibility")
+    func nestedWeights() async throws {
+        let fixture = try Fixture()
+        let logs = try fixture.write("root/.codex/tmp/job/output.txt")
+        let ordinary = try fixture.write("root/.codex/tmp/other/summary.gguf.txt").deletingLastPathComponent()
+        let known = try fixture.write("root/.lmstudio/models/version/weights.gguf").deletingLastPathComponent()
+        try fixture.age()
+        let baseline = await fixture.service.scan(target)
+        let job = try #require(baseline.items.first { $0.path == logs.deletingLastPathComponent().path })
+        #expect(job.blockedReason == nil)
+        let added = try fixture.write("root/.codex/tmp/job/files/trained.SAFETENSORS")
+        let other = try fixture.write("tmp/codex/experiment/checkpoint.GgUf")
+        try fixture.age()
+        for deep in [false, true] {
+            let report = await fixture.service.scan(target, deep: deep)
+            #expect(report.warnings.isEmpty)
+            #expect(report.items.count == 4)
+            let available = report.items.filter { $0.blockedReason == nil }
+            #expect(Set(available.map(\.path)) == [ordinary.path, known.path])
+            let protected = report.items.filter { $0.protection != nil && $0.fingerprint.isEmpty }
+            #expect(Set(protected.map(\.path)) == [job.path, other.deletingLastPathComponent().path])
+        }
+        await #expect(throws: (any Error).self) { try await fixture.service.remove(job) }
+        #expect(FileManager.default.fileExists(atPath: added.path))
+        #expect(FileManager.default.fileExists(atPath: logs.path))
     }
 
     @Test("Application roots and a custom working directory discover review-only projects")

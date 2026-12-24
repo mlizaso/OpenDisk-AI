@@ -247,7 +247,7 @@ private struct CollectedRow: View {
 
             Spacer()
 
-            Text(file.formattedSize)
+            Text(collector.formattedSize(for: file))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
         }

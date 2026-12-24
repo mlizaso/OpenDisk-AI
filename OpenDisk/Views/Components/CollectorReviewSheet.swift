@@ -85,7 +85,8 @@ struct CollectorReviewSheet: View {
                         HStack {
                             Text(verbatim: file.name).fontWeight(.medium).lineLimit(1)
                             Spacer()
-                            Text(file.formattedSize).monospacedDigit()
+                            Text(review.isDeletion ? collector.formattedSize(for: file) : file.formattedSize)
+                                .monospacedDigit()
                         }
                         if unavailable.contains(file.path) {
                             Text("Folder changed or could not be checked. Remove it from the Collector and rescan.")

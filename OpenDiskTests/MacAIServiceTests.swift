@@ -749,6 +749,72 @@ struct MacAIServiceTests {
         }
     }
 
+    @Test("Transcript trees expose standalone weights only in Deep or explicitly added folders")
+    func transcriptModels() async throws {
+        try await withFixture { root, service in
+            let run = root.appendingPathComponent(".codex/sessions/run")
+            let transcript = try write(run, "session.jsonl")
+            let weights = try write(run, "checkpoints/model.SafeTensors")
+            let checkpoints = weights.deletingLastPathComponent()
+            let sibling = try write(run, "other/model.gguf")
+            let claude = try write(root, ".claude/projects/team/demo.GGUF")
+            let copied = try write(root, "drive/.codex/archived_sessions/old/model.safetensors")
+            try write(checkpoints, "incomplete.gguf.partial")
+            try FileManager.default.createSymbolicLink(at: checkpoints.appendingPathComponent("alias.gguf"),
+                                                       withDestinationURL: sibling)
+            try FileManager.default.createSymbolicLink(at: checkpoints.appendingPathComponent("linked"),
+                                                       withDestinationURL: sibling.deletingLastPathComponent())
+            let quick = await service.scan()
+            #expect(quick.items.map(\.path) == [transcript.path])
+            let added = await service.scan(additionalRoots: [checkpoints.path])
+            #expect(Set(added.items.map(\.path)) == [transcript.path, weights.path])
+            #expect(added.items.first { $0.path == transcript.path }?.blockedReason == nil)
+            let both = [checkpoints.path, run.path, copied.deletingLastPathComponent().path]
+            let expected = [weights.path, sibling.path, claude.path, copied.path]
+            for roots in [[], both] {
+                let report = await service.scan(deep: true, additionalRoots: roots)
+                let models = report.items.filter { $0.kind == .models }
+                #expect(report.warnings.isEmpty && report.items.count == 5 && report.items.totalBytes == 5 * 4096)
+                #expect(Set(models.map(\.path)) == Set(expected))
+                #expect(models.allSatisfy { $0.tool == "Standalone models" && $0.protection != nil && $0.fingerprint.isEmpty })
+            }
+            let item = try #require(added.items.first { $0.path == weights.path })
+            #expect(item.protection != nil && item.fingerprint.isEmpty)
+            await #expect(throws: (any Error).self) { try await service.remove(item) }
+            #expect(FileManager.default.fileExists(atPath: weights.path))
+        }
+    }
+
+    @Test("Standalone weights protect enclosing scratch on scan and recheck without changing model stores")
+    func modelsInScratch() async throws {
+        try await withFixture { root, service in
+            let mixed = try write(root, ".codex/tmp/job/sub/weights.GgUf").deletingLastPathComponent()
+            let job = mixed.deletingLastPathComponent()
+            let second = try write(root, ".codex/tmp/training/data.SAFEtensors").deletingLastPathComponent()
+            let other = try write(root, ".codex/tmp/other/notes.gguf.txt").deletingLastPathComponent()
+            let catalog = try write(root, ".lmstudio/models/team/known.gguf").deletingLastPathComponent()
+            for folder in [mixed, job, second, other, catalog] { try age(folder) }
+            for deep in [false, true] {
+                let report = await service.scan(deep: deep)
+                #expect(report.items.count == 4 && report.items.totalBytes == 4 * 4096)
+                for path in [other.path, catalog.path] {
+                    let item = try #require(report.items.first { $0.path == path })
+                    #expect(item.blockedReason == nil)
+                }
+                for path in [job.path, second.path] {
+                    let item = try #require(report.items.first { $0.path == path })
+                    #expect(item.protection != nil)
+                    let prior = AIItem(target: .mac, tool: item.tool, kind: item.kind, path: path,
+                                       bytes: item.bytes, modified: item.modified, fingerprint: item.fingerprint,
+                                       protection: nil, project: item.project, discovery: item.discovery)
+                    try #require(prior.blockedReason == nil)
+                    await #expect(throws: (any Error).self) { try await service.remove(prior) }
+                    #expect(FileManager.default.fileExists(atPath: path))
+                }
+            }
+        }
+    }
+
     @Test("Two direct model overrides can share a directory without counting the blob store twice")
     func sharedDirectModelCache() async throws {
         try await withFixture { root, _ in
@@ -996,6 +1062,30 @@ struct MacAIServiceTests {
                     await #expect(throws: (any Error).self) { try await service.remove(item) }
                 }
             }
+        }
+    }
+
+    @Test("Adding a folder protects exactly the enclosing scratch item even when Deep reaches its parent first")
+    func addedFolderInsideScratch() async throws {
+        try await withFixture { root, service in
+            let scratch = root.appendingPathComponent("drive/project/.codex/tmp")
+            let notes = try write(scratch, "job/reports/notes.txt")
+            let reports = notes.deletingLastPathComponent()
+            let job = reports.deletingLastPathComponent()
+            let sibling = try write(scratch, "other/data").deletingLastPathComponent()
+            let standard = try write(root, ".codex/tmp/standard/data").deletingLastPathComponent()
+            for folder in [reports, job, sibling, standard] { try age(folder) }
+            let original = await service.scan(deep: true)
+            #expect(original.items.count == 3 && original.items.allSatisfy { $0.blockedReason == nil })
+            for added in [job, reports, standard] {
+                let report = await service.scan(deep: true, additionalRoots: [added.path])
+                #expect(report.items.count == 3 && report.items.totalBytes == 3 * 4096)
+                let protected = added == standard ? standard.path : job.path
+                #expect(report.items.filter { $0.blockedReason != nil }.map(\.path) == [protected])
+                let item = try #require(report.items.first { $0.path == protected })
+                await #expect(throws: (any Error).self) { try await service.remove(item) }
+            }
+            #expect(FileManager.default.fileExists(atPath: notes.path))
         }
     }
 

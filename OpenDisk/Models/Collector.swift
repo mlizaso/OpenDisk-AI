@@ -233,6 +233,15 @@ final class Collector {
         Self.estimate(files, records: records)
     }
 
+    func formattedSize(for file: CollectedFile) -> String {
+        // The scan may have credited a name removed in a previous batch.
+        // Recompute only for a surviving last name or a folder with verified link changes.
+        guard let record = records[file.path],
+              (record.linkedBytes != nil && record.identity.linkCount == 1)
+                || record.folder?.summary?.originalLinks.isEmpty == false else { return file.formattedSize }
+        return ByteFormatter.formatFileSize(estimatedBytes(for: [file]))
+    }
+
     private static func estimate(_ files: [CollectedFile], records: [String: Record]) -> Int64 {
         var links: [Identity: (count: Int, bytes: Int64, measured: Bool)] = [:]
         var total: Int64 = 0

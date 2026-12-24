@@ -561,8 +561,10 @@ struct CollectorTests {
         let result = await collector.deleteAll(includedPaths: [first.path])
         #expect(result.deletedCount == 1 && result.estimatedBytes == exclusiveBytes)
         #expect(collector.items == [other] && collector.totalBytes == sharedBytes)
+        #expect(collector.formattedSize(for: other) == ByteFormatter.formatFileSize(sharedBytes))
         collector.clear()
         collector.undo()
+        #expect(collector.formattedSize(for: other) == ByteFormatter.formatFileSize(sharedBytes))
         let retry = await collector.deleteAll()
         #expect(retry.deletedCount == 1 && retry.failures.isEmpty)
         #expect(retry.estimatedBytes == sharedBytes)
@@ -592,6 +594,27 @@ struct CollectorTests {
             #expect(result.deletedCount == 2 && result.failures.isEmpty)
             #expect(result.estimatedBytes == bytes)
         }
+    }
+
+    @Test("The surviving hard-link row shows its allocation whichever name was credited by the scan",
+          arguments: [false, true])
+    func retainedLinkSize(removeCredited: Bool) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let credited = try makeFile("original", in: root, bytes: 8_192)
+        let alias = CollectedFile(path: root.appendingPathComponent("weights.gguf").path,
+                                  name: "weights.gguf", size: 0, isDirectory: false)
+        try FileManager.default.linkItem(at: credited.url, to: alias.url)
+        let bytes = try allocation(of: credited)
+        let collector = Collector()
+        collector.add([credited, alias])
+        let removed = removeCredited ? credited : alias
+        let retained = removeCredited ? alias : credited
+        let result = await collector.deleteAll(includedPaths: [removed.path])
+        #expect(result.deletedCount == 1 && result.estimatedBytes == 0)
+        #expect(collector.items == [retained])
+        #expect(collector.totalBytes == (removeCredited ? bytes : credited.size))
+        #expect(collector.formattedSize(for: retained) == collector.formattedTotal)
     }
 
     @Test("a zero-size alias and a stale standalone size cannot credit a truncated file")
@@ -688,6 +711,7 @@ struct CollectorTests {
         let resumed = await collector.deleteAll(includedPaths: [second.path, third.path])
         #expect(resumed.deletedCount == 2 && resumed.failures.isEmpty && resumed.estimatedBytes == 0)
         #expect(collector.items == [alias] && collector.totalBytes == bytes)
+        #expect(collector.formattedSize(for: alias) == ByteFormatter.formatFileSize(bytes))
         let last = await collector.deleteAll()
         #expect(last.deletedCount == 1 && last.estimatedBytes == bytes)
     }

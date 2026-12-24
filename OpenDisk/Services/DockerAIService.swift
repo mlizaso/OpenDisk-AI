@@ -10,6 +10,7 @@ struct DockerAIService: Sendable {
     }
     private static let agentScratch = AIRule("AI Agent", .scratch, "scratch", .directory, reviewOnly: true)
     private static let homeRules = AIRule.homeRules + AIRule.projectRules
+    private static let modelRoots = homeRules.filter { $0.kind == .models }.map(\.relativePath).joined(separator: ":")
     private static let rules = homeRules + AIRule.temporaryRules + numberedWorkspaces + [agentScratch]
         + AIRule.projectCaches.map(\.rule)
     private static let protectedDirectories = AIRule.protectedDirectoryPaths + AIRule.linuxEditorStorage.map(\.relativePath) + [
@@ -155,7 +156,7 @@ struct DockerAIService: Sendable {
                     inspection.excludedPaths, inspection.workingDirectory, Self.projectMarkers,
                     Self.projectInstructions.joined(separator: ":"), deep ? "deep" : "quick",
                     AIRule.editorChatFolders.joined(separator: ":"),
-                    AIRule.copilotChatFolders.keys.sorted().joined(separator: ":")]
+                    AIRule.copilotChatFolders.keys.sorted().joined(separator: ":"), Self.modelRoots]
         for (index, rule) in Self.rules.enumerated() {
             if item != nil && rule.reviewOnly { continue }
             let scope: String
@@ -308,7 +309,7 @@ struct DockerAIService: Sendable {
                 guard let text = String(data: field, encoding: .utf8) else {
                     // Linux directory names can contain arbitrary bytes. Discard only
                     // standalone coverage paths, never counts, framing or metadata.
-                    guard ["checked", "models", "skip", "denied"].contains(tag) else { throw Failure.invalid }
+                    guard ["checked", "models", "skip", "denied", "editor-limit"].contains(tag) else { throw Failure.invalid }
                     unsupportedName()
                     self.tag = nil
                     return
@@ -322,6 +323,9 @@ struct DockerAIService: Sendable {
                 case "workspace":
                     guard workspace == nil, validPath(text) else { throw Failure.invalid }
                     workspace = text
+                case "editor-limit":
+                    // A nested chat search can end before its enclosing project walk.
+                    note(text, .limited, "The editor search reached its workspace limit.")
                 case "quick", "deep", "limit":
                     // A missing completion must never turn a partial inventory into eligible items.
                     guard workspace?.utf8.elementsEqual(text.utf8) == true || (tag == "limit" && workspace == nil)
@@ -371,8 +375,11 @@ struct DockerAIService: Sendable {
                 else { throw Failure.invalid }
                 rule = file
             } else if tag == "editor" {
-                guard count == 1, workspace == nil else { throw Failure.invalid }
+                guard count == 1 else { throw Failure.invalid }
                 guard let path = paths[0] else { unsupportedName(); return }
+                if let workspace {
+                    guard deep, path.utf8.starts(with: (workspace + "/").utf8) else { throw Failure.invalid }
+                }
                 guard let chat = AIRule.editorChatRule(at: path, storage: AIRule.linuxEditorStorage)
                 else { throw Failure.invalid }
                 rule = chat
@@ -403,6 +410,15 @@ struct DockerAIService: Sendable {
                     warn("Skipped invalid or protected container paths.")
                     continue
                 }
+                // The session walk also sees adjacent checkpoints in Deep
+                // mode. Preserve batch offsets and keep these out of cleanup.
+                var itemRule = rule
+                if layout == .files, !rule.acceptsFile(path) {
+                    guard deep, let weights = AIRule.standaloneModel(named: String(path.split(separator: "/").last ?? ""))
+                    else { throw Failure.invalid }
+                    itemRule = weights
+                }
+                let standalone = itemRule.tool == AIRule.standaloneModelTool
                 let lines = layout == .files ? records[offset...offset] : records[...]
                 var bytes: Int64 = 0, latest: Int64 = 0
                 var measured = false
@@ -410,13 +426,21 @@ struct DockerAIService: Sendable {
                 var protection: String? = rule.reviewOnly ? "Review only. May contain work or recovery data." : nil
                 var projectName: String?
                 var discovery: String?
-                if tag == "model" {
+                if standalone {
                     protection = "Review only. Possible standalone model."
                     discovery = "Deep scan · model filename and metadata only"
-                    projectName = path.split(separator: "/").dropLast().last.map(String.init)
+                    if tag == "model" { projectName = path.split(separator: "/").dropLast().last.map(String.init) }
                 }
                 if tag == "editor" {
                     discovery = "VS Code workspace · \(rule.relativePath)"
+                    if workspace != nil {
+                        for storage in AIRule.linuxEditorStorage {
+                            if let range = path.range(of: "/\(storage.relativePath)/", options: .backwards) {
+                                projectName = path[..<range.lowerBound].split(separator: "/").last.map(String.init)
+                                break
+                            }
+                        }
+                    }
                 }
                 if project {
                     protection = "Review only. Inside a project workspace."
@@ -449,7 +473,7 @@ struct DockerAIService: Sendable {
                 for (lineIndex, line) in lines.enumerated() {
                     if lineIndex > 0 && lineIndex.isMultiple(of: 512) { try Task.checkCancellation() }
                     if line == "store" {
-                        if protection == nil { protection = "Contains protected app data or a project marker" }
+                        if protection == nil { protection = "Contains protected app data, project files or model weights" }
                         continue
                     }
                     if line == "sensitive" {
@@ -471,7 +495,7 @@ struct DockerAIService: Sendable {
                         continue items
                     }
                     measured = true
-                    if tag == "model", type != 0x8000 {
+                    if standalone, type != 0x8000 {
                         note(path, .limited, "Skipped a model path that was no longer a regular file.")
                         continue items
                     }
@@ -492,7 +516,7 @@ struct DockerAIService: Sendable {
                     latest = max(latest, modified)
                     if protection == nil { hash.update(data: Data("\(line)\n".utf8)) }
                 }
-                guard (tag != "model" && tag != "editor") || measured else { throw Failure.invalid }
+                guard (!standalone && tag != "editor") || measured else { throw Failure.invalid }
                 if rule.relativePath == "apptec-agent" && path.hasSuffix("/worktrees") {
                     protection = "Reserved for Git worktrees"
                 }
@@ -506,7 +530,7 @@ struct DockerAIService: Sendable {
                     hash.update(data: Data("complete".utf8))
                     fingerprint = hash.finalize().map { String(format: "%02x", $0) }.joined()
                 }
-                let item = AIItem(target: target, tool: rule.tool, kind: rule.kind, path: path,
+                let item = AIItem(target: target, tool: itemRule.tool, kind: itemRule.kind, path: path,
                                   bytes: bytes, modified: Date(timeIntervalSince1970: TimeInterval(latest)),
                                   fingerprint: fingerprint, protection: protection, project: projectName,
                                   discovery: discovery, linkedBytes: sharedFiles)
@@ -537,8 +561,10 @@ struct DockerAIService: Sendable {
     host=$1 id=$2 wanted=$3 expected=$4 store_markers=$5 docker_mounts=$6 working_dir=$7 project_markers=$8
     instruction_names=$9
     shift 9
-    scan_mode=$1 chat_folders=$2 copilot_folders=$3
-    shift 3
+    scan_mode=$1 chat_folders=$2 copilot_folders=$3 model_roots=:$4:
+    shift 4
+    gguf= safetensors=
+    if [ "$scan_mode" = deep ]; then gguf='?*.gguf' safetensors='?*.safetensors'; fi
     fmt='%d %i %f %h %b %s %Y %Z'
     export fmt
     for tool in stat find sha256sum; do command -v "$tool" >/dev/null || exit 44; done
@@ -611,10 +637,16 @@ struct DockerAIService: Sendable {
             esac
         done
         shift # Drop the leading -o.
+        # A temporary folder can hold the only copy of trained weights.
+        # Keep the dedicated model stores on their existing review policy.
+        case "$model_roots" in
+            *":${relative:-}:"*) ;;
+            *) set -- "$@" -o -type f -iname '?*.gguf' -o -type f -iname '?*.safetensors' ;;
+        esac
         # Emit protection markers in addition to the metadata. Even a protected
         # file needs its own size and timestamp in the inventory.
         find "$candidate" -xdev \( ! -name .git -o -exec /bin/sh -c 'echo git' \; \) \
-            \( ! \( "$@" \) -o -exec /bin/sh -c 'echo store' \; \) \
+            \( ! \( "$@" \) -o -exec /bin/sh -c 'echo store' sh {} + \) \
             \( ! \( -iname auth.json -o -iname .credentials.json -o -iname credentials.json \
                   -o -iname .claude.json -o -iname config.toml -o -iname settings.json \
                   -o -iname .env -o -iname .ssh -o -iname .gnupg -o -iname .aws \) \
@@ -789,7 +821,7 @@ struct DockerAIService: Sendable {
         return 0
     }
     editor_chats() {
-        if [ "$editor_remaining" -le 0 ]; then printf 'limit\0%s\0' "$base"; return 1; fi
+        if [ "$editor_remaining" -le 0 ]; then printf 'editor-limit\0%s\0' "$base"; return 1; fi
         editor_remaining=$((editor_remaining - 1))
         chat_names=$2:
         while [ -n "$chat_names" ]; do
@@ -833,7 +865,9 @@ struct DockerAIService: Sendable {
         while [ "$#" -gt 0 ]; do
             index=$1 scope=$2 base="$home/$3" layout=$4 relative=$3
             shift 4
-            if [ "$layout" = editor ] && [ "$area" != home ]; then continue; fi
+            if [ "$layout" = editor ] && [ "$area" != home ]; then
+                [ "$area" = project ] && [ "$scan_mode" = deep ] || continue
+            fi
             case "$area" in
                 .codex|.claude|.cache|.local/share|.cache/huggingface|.cache/torch)
                     [ "$scope" = home ] || continue
@@ -883,7 +917,8 @@ struct DockerAIService: Sendable {
                     else
                         [ "$scope" = home ] || continue
                     fi
-                    index=!$index ;;
+                    # Editor batches have their own read-only tag in both scopes.
+                    if [ "$layout" != editor ]; then index=!$index; fi ;;
                 *) [ "$scope" = "$area" ] || continue ;;
             esac
             # A direct model root is checked one named child at a time.
@@ -934,7 +969,16 @@ struct DockerAIService: Sendable {
                 # rules. Only a matching, eligible fingerprint can remove it.
                 if contains_home "$wanted" || overlaps_model "$wanted"; then continue; fi
             fi
-            if [ "$area" != project ] && ! eligible_root; then skipped; continue; fi
+            if [ "$area" != project ]; then
+                if ! eligible_root; then skipped; continue; fi
+            elif [ "$layout" = editor ]; then
+                # Revisit an overlapping home only when the home pass skipped a Git checkout.
+                case "$home" in
+                    "$HOME") eligible_root && continue ;;
+                    /home/.*|/home/*/*) ;;
+                    /home/*) eligible_root && continue ;;
+                esac
+            fi
             boundary=$base
             if [ "$layout" = file ]; then
                 [ -f "$base" ] && [ ! -L "$base" ] || { skipped; continue; }
@@ -1001,7 +1045,7 @@ struct DockerAIService: Sendable {
                             printf "\0"
                         ' sh {} "$base" "$outputs" "$user_home_path" "$codex_home" "$claude_home" "$cache_home" \
                             "$data_home" "$hf_home" "$torch_home" "$ollama_models" "$hf_hub" \; \
-                        -prune -o -type f -name '*.jsonl' \
+                        -prune -o -type f \( -name '*.jsonl' -o -iname "$gguf" -o -iname "$safetensors" \) \
                         -exec /bin/sh -c '
                             index=$1
                             shift

@@ -29,6 +29,13 @@ docker --host "$host" exec "$container" /bin/sh -ec '
     echo fixture > "$editor/GitHub.copilot-chat/transcripts/log"
     echo unrelated > "$editor/state.vscdb"
     echo fixture > /root/.copilot/history-session-state/session/events.jsonl
+    remote=/app/team/repo/.vscode-server-insiders/data/User/workspaceStorage/id
+    mkdir -p "$remote/chatEditingSessions" /root/.codex/tmp/training/checkpoints
+    echo fixture > "$remote/chatEditingSessions/session"
+    echo unrelated > "$remote/state.vscdb"
+    echo weights > /root/.codex/tmp/training/checkpoints/final.GGUF
+    mkdir -p /root/.codex/sessions/run/checkpoints
+    echo weights > /root/.codex/sessions/run/checkpoints/trained.SAFETENSORS
     mkdir -p /workspaces/team/.repo/.codex/log /workspaces/team/mounted/.codex/log \
         "/workspaces/team/.bad-$invalid/.codex/log" \
         /app/team/.codex /app/team/repo/.codex/log /app/team/.hidden/.claude \
